@@ -190,7 +190,7 @@ From `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` P
 ## 6. Suggested Reading Order
 
 - **For a human catching up in 10 minutes:**
-  1. Walk through the visual overview artifact generated beside this session (or scan Section 3 above).
+  1. Open the self-contained visual walkthrough [./2026-12-20_research_walkthrough.html](./2026-12-20_research_walkthrough.html) in a browser (or scan Section 3 above).
   2. Read the **Executive Matrix** in `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` (Part 1.1) and **Part 3.1** (open bugs).
   3. Skim [./active/shared-prefix-batch-decode.md](./active/shared-prefix-batch-decode.md) (**Open Decisions** + **Waves 0–3**).
   4. Skim [../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md) Section 4 (**Top 10 / Bottom 10**).

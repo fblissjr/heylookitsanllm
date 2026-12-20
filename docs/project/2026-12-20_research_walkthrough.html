@@ -1,0 +1,1671 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>2026-12-20 Research &amp; Engineering Walkthrough — heylookitsanllm</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-alt: #f0f2f5;
+      --surface-soft: #e6eaf0;
+      --fg: #14181f;
+      --fg-muted: #525d6d;
+      --border: #d0d7e2;
+      --border-soft: #e3e8ef;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --accent: #dbeafe;
+      --link: #1d4ed8;
+      --code-fg: #334155;
+      --success: #15803d;
+      --warning: #b45309;
+      --error: #b91c1c;
+      --chart-1: #2563eb;
+      --chart-2: #0d9488;
+      --chart-3: #7c3aed;
+      --chart-4: #d97706;
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0f1217;
+        --surface: #171c24;
+        --surface-alt: #1e2430;
+        --surface-soft: #262e3d;
+        --fg: #e8ecf3;
+        --fg-muted: #98a4b8;
+        --border: #2f384a;
+        --border-soft: #252c3b;
+        --primary: #60a5fa;
+        --primary-fg: #0b1220;
+        --accent: #1e3a5f;
+        --link: #7cb4ff;
+        --code-fg: #cbd5e1;
+        --success: #4ade80;
+        --warning: #fbbf24;
+        --error: #f87171;
+        --chart-1: #60a5fa;
+        --chart-2: #2dd4bf;
+        --chart-3: #a78bfa;
+        --chart-4: #fbbf24;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0f1217;
+      --surface: #171c24;
+      --surface-alt: #1e2430;
+      --surface-soft: #262e3d;
+      --fg: #e8ecf3;
+      --fg-muted: #98a4b8;
+      --border: #2f384a;
+      --border-soft: #252c3b;
+      --primary: #60a5fa;
+      --primary-fg: #0b1220;
+      --accent: #1e3a5f;
+      --link: #7cb4ff;
+      --code-fg: #cbd5e1;
+      --success: #4ade80;
+      --warning: #fbbf24;
+      --error: #f87171;
+      --chart-1: #60a5fa;
+      --chart-2: #2dd4bf;
+      --chart-3: #a78bfa;
+      --chart-4: #fbbf24;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    code { color: var(--code-fg); font-size: 0.92em; }
+    strong { color: var(--fg); }
+
+    .container { max-width: 1240px; margin: 0 auto; padding: 20px 18px 40px; }
+    .stack-lg > * + * { margin-top: 20px; }
+    .stack-md > * + * { margin-top: 14px; }
+    .stack-sm > * + * { margin-top: 8px; }
+    .hidden { display: none !important; }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 14px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+    }
+    .header-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--fg-muted);
+    }
+    .header h1 {
+      margin: 4px 0 6px;
+      font-size: clamp(20px, 2.8vw, 26px);
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+    .header p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--fg-muted);
+      max-width: 780px;
+    }
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      background: var(--surface-soft);
+      color: var(--fg);
+    }
+    .badge-ok { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success); }
+    .badge-info { background: color-mix(in srgb, var(--chart-1) 16%, transparent); color: var(--chart-1); }
+    .badge-teal { background: color-mix(in srgb, var(--chart-2) 16%, transparent); color: var(--chart-2); }
+    .badge-warn { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning); }
+    .badge-err { background: color-mix(in srgb, var(--error) 16%, transparent); color: var(--error); }
+
+    .btn, .tab-btn, .pill-btn, .step-dot {
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      border-radius: 8px;
+      padding: 6px 12px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .btn:hover, .tab-btn:hover, .pill-btn:hover { border-color: var(--primary); }
+    .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+    .btn-secondary { background: var(--surface-soft); }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      scrollbar-width: none;
+    }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab-btn { white-space: nowrap; flex-shrink: 0; }
+    .tab-btn[aria-selected="true"] {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+
+    .pill-group { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pill-btn {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+    }
+    .pill-btn[aria-pressed="true"] {
+      background: var(--accent);
+      border-color: var(--primary);
+      color: var(--fg);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      box-shadow: var(--shadow);
+      min-width: 0;
+    }
+    .subcard {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-soft);
+      border-radius: 10px;
+      padding: 12px 14px;
+      min-width: 0;
+    }
+    .card h2 { margin: 0; font-size: 16px; line-height: 1.3; }
+    .card h3 { margin: 0; font-size: 14px; line-height: 1.35; }
+    .card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .muted { color: var(--fg-muted); }
+    .xs { font-size: 12px; }
+    .sm { font-size: 13px; }
+    .policy-note {
+      border-left: 3px solid var(--primary);
+      background: color-mix(in srgb, var(--primary) 8%, transparent);
+      border-radius: 0 8px 8px 0;
+      padding: 8px 12px;
+      font-size: 12px;
+      color: var(--fg-muted);
+    }
+
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    @media (max-width: 960px) {
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-3 { grid-template-columns: 1fr; }
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 540px) {
+      .grid-4 { grid-template-columns: 1fr; }
+    }
+
+    .kpi-label { font-size: 12px; color: var(--fg-muted); }
+    .kpi-val { font-size: 24px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    .kpi-sub { font-size: 12px; color: var(--fg-muted); margin-top: 3px; }
+
+    .tour-dots { display: flex; gap: 6px; align-items: center; }
+    .step-dot {
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      background: var(--surface-alt);
+    }
+    .step-dot[data-active="true"] {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+    .step-dot[data-done="true"] {
+      background: var(--surface-soft);
+      border-color: var(--success);
+    }
+    .tour-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--surface-soft);
+      color: var(--code-fg);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      word-break: break-all;
+    }
+    .chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--fg-muted);
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .dot { width: 10px; height: 10px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+
+    .scroll-x { width: 100%; overflow-x: auto; }
+    svg.diagram { width: 100%; height: auto; display: block; }
+    .track-node { cursor: pointer; }
+    .track-node:hover rect:first-child { stroke-width: 2.8; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 680px; }
+    th, td { text-align: left; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
+    th { color: var(--fg-muted); font-weight: 600; border-bottom-color: var(--border); }
+    tr:last-child td { border-bottom: 0; }
+
+    .timeline-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 8px 12px;
+      padding: 8px 12px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .tl-left { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .tl-ver { font-family: var(--font-mono); font-weight: 600; min-width: 68px; }
+
+    .bar-track {
+      width: 100%;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--surface-soft);
+      overflow: hidden;
+      margin-top: 6px;
+    }
+    .bar-fill { height: 100%; border-radius: 999px; transition: width 0.2s ease; }
+    .callout {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .batch-strip {
+      display: grid;
+      grid-template-columns: repeat(16, minmax(0, 1fr));
+      gap: 4px;
+    }
+    @media (max-width: 720px) {
+      .batch-strip { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+    }
+    .batch-cell {
+      padding: 6px 0;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--fg);
+      cursor: pointer;
+    }
+
+    input[type="search"] {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--fg);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      width: 240px;
+    }
+    input[type="search"]:focus { outline: none; border-color: var(--primary); }
+    input[type="range"] { width: 160px; accent-color: var(--primary); }
+
+    .cite-card {
+      display: block;
+      background: var(--surface-alt);
+      border: 1px solid var(--border-soft);
+      border-radius: 10px;
+      padding: 11px 13px;
+      color: inherit;
+      text-decoration: none;
+      transition: border-color 0.15s ease;
+    }
+    .cite-card:hover { border-color: var(--primary); text-decoration: none; }
+    .cite-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    ul.clean-list { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: var(--fg-muted); }
+    ul.clean-list li + li { margin-top: 6px; }
+    .foot-note {
+      border-top: 1px solid var(--border-soft);
+      padding-top: 8px;
+      font-size: 12px;
+      color: var(--fg-muted);
+    }
+    .regime-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @media (max-width: 600px) {
+      .regime-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .footer {
+      border-top: 1px solid var(--border);
+      padding-top: 14px;
+      font-size: 12px;
+      color: var(--fg-muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container stack-lg">
+
+    <header class="header">
+      <div>
+        <div class="header-meta">
+          <span class="badge">2026-12-20</span>
+          <span class="mono">main @ afcd16ad</span>
+          <span>&bull;</span>
+          <span>Apple GPU gen 14 (<code>applegpu_g14d</code>) &bull; 192 GB unified RAM &bull; MLX 0.34.0 overlay</span>
+        </div>
+        <h1>Research, Audits &amp; Plans Walkthrough</h1>
+        <p>
+          Self-contained offline visual map across all four tracks produced on 2026-12-20 in <code>heylookitsanllm</code>,
+          companion to <a href="./2026-12-20_research_and_plans_index.md"><code>docs/project/2026-12-20_research_and_plans_index.md</code></a>.
+        </p>
+      </div>
+      <div class="header-actions">
+        <button id="theme-toggle" class="btn" type="button">Theme: Auto</button>
+        <button id="copy-index-btn" class="btn" type="button">Copy Index Path</button>
+      </div>
+    </header>
+
+    <div class="policy-note">
+      <strong>Tracked-doc policy (<code>AGENTS.md</code>):</strong> This git-tracked edition carries <strong>no measured throughput, latency, or benchmark numbers</strong> and no external CDN scripts. Raw measurements, KL tables, eval JSONL, and <code>D=512</code> SDPA timings live locally in <code>internal/log/log_2026-12-20.md</code>, <code>internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md</code>, and <code>data/perf/</code>.
+    </div>
+
+    <nav aria-label="Walkthrough sections" class="tabs">
+      <button class="tab-btn" type="button" data-tab="overview" aria-selected="true">1. Overview &amp; Tour</button>
+      <button class="tab-btn" type="button" data-tab="docs" aria-selected="false">2. Docs &amp; Timeline</button>
+      <button class="tab-btn" type="button" data-tab="quant" aria-selected="false">3. Quant &amp; Gemma 4</button>
+      <button class="tab-btn" type="button" data-tab="batch" aria-selected="false">4. Batching (B&gt;1)</button>
+      <button class="tab-btn" type="button" data-tab="samplers" aria-selected="false">5. Samplers, Templates &amp; UI</button>
+      <button class="tab-btn" type="button" data-tab="bugs" aria-selected="false">6. Bugs &amp; Citations</button>
+    </nav>
+
+    <!-- =========================== TAB 1: OVERVIEW =========================== -->
+    <section id="tab-overview" class="stack-lg">
+      <div class="grid-4">
+        <div class="card">
+          <div class="kpi-label">Releases Shipped</div>
+          <div class="kpi-val">16</div>
+          <div class="kpi-sub mono">v2.0.534 &rarr; v2.0.549</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Research &amp; Plan Docs</div>
+          <div class="kpi-val">7 <span class="muted xs">(+1 closed)</span></div>
+          <div class="kpi-sub">3 active &bull; 1 blueprint &bull; 1 index &bull; 1 local</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Gemma 4 Lossless QAT</div>
+          <div class="kpi-val" style="color:var(--success)">2 / 2</div>
+          <div class="kpi-sub">31B &amp; 26B-A4B + nested <code>mtp/</code></div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Bundled Templates</div>
+          <div class="kpi-val">17</div>
+          <div class="kpi-sub">pruned from 22 in v2.0.548 (5 families)</div>
+        </div>
+      </div>
+
+      <div class="card stack-md">
+        <div class="card-head">
+          <div>
+            <h2>Guided Walkthrough of 2026-12-20 Work</h2>
+            <p class="xs muted" style="margin:4px 0 0">Step through how the four tracks connect and what matters next for a single-user 192 GB workstation.</p>
+          </div>
+          <div class="tour-dots" id="tour-dots"></div>
+        </div>
+
+        <div id="tour-card" class="subcard stack-sm" style="min-height:124px">
+          <div class="chip-row">
+            <span id="tour-badge" class="badge"></span>
+            <h3 id="tour-title"></h3>
+          </div>
+          <p id="tour-body" class="sm muted" style="margin:0"></p>
+          <div id="tour-links" class="chip-row" style="padding-top:4px"></div>
+        </div>
+
+        <div class="tour-foot">
+          <button id="tour-prev" class="btn btn-secondary" type="button">&larr; Previous</button>
+          <span id="tour-counter" class="xs mono muted">Step 1 of 5</span>
+          <button id="tour-next" class="btn btn-primary" type="button">Next &rarr;</button>
+        </div>
+      </div>
+
+      <div class="card stack-md">
+        <div class="card-head">
+          <div>
+            <h2>4-Track Constellation &amp; Coordination Edges</h2>
+            <p class="xs muted" style="margin:4px 0 0">Click any track node to jump directly to its deep-dive tab.</p>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="dot" style="background:var(--success)"></span> Closed today</span>
+            <span class="legend-item"><span class="dot" style="background:var(--chart-1)"></span> Active plan</span>
+            <span class="legend-item"><span class="dot" style="background:var(--warning)"></span> Shared file edge</span>
+          </div>
+        </div>
+        <div class="scroll-x">
+          <svg viewBox="0 0 880 312" class="diagram" style="min-width:660px" role="img" aria-label="4-track dependency map">
+            <line x1="255" y1="100" x2="625" y2="100" stroke="var(--warning)" stroke-width="2" stroke-dasharray="6,4" opacity="0.85"/>
+            <rect x="358" y="83" width="164" height="22" rx="6" fill="var(--bg)" stroke="var(--warning)" stroke-width="1"/>
+            <text x="440" y="98" text-anchor="middle" fill="var(--fg)" font-size="12">samplers.py / probe</text>
+
+            <line x1="255" y1="215" x2="625" y2="215" stroke="var(--warning)" stroke-width="2" stroke-dasharray="6,4" opacity="0.85"/>
+            <rect x="348" y="198" width="184" height="22" rx="6" fill="var(--bg)" stroke="var(--warning)" stroke-width="1"/>
+            <text x="440" y="213" text-anchor="middle" fill="var(--fg)" font-size="12">loom/{runner,index}.js</text>
+
+            <line x1="145" y1="142" x2="145" y2="176" stroke="var(--border)" stroke-width="2"/>
+            <text x="156" y="164" fill="var(--fg-muted)" font-size="12">MTP baseline &amp; kernel limits</text>
+
+            <line x1="735" y1="142" x2="735" y2="176" stroke="var(--border)" stroke-width="2"/>
+            <text x="588" y="164" fill="var(--fg-muted)" font-size="12">PARAM_META parity</text>
+
+            <g class="track-node" data-jump="quant">
+              <rect x="30" y="30" width="230" height="112" rx="14" fill="var(--surface-alt)" stroke="var(--success)" stroke-width="2"/>
+              <rect x="46" y="44" width="112" height="20" rx="10" fill="var(--success)" opacity="0.18"/>
+              <text x="102" y="58" text-anchor="middle" fill="var(--success)" font-size="12" font-weight="600">CLOSED v2.0.547</text>
+              <text x="46" y="84" fill="var(--fg)" font-size="14" font-weight="600">Quant &amp; Gemma 4 Runtime</text>
+              <text x="46" y="104" fill="var(--fg-muted)" font-size="12">convert_mlx.py &bull; _quant_ops.py</text>
+              <text x="46" y="122" fill="var(--fg-muted)" font-size="12">D=512 chunk &bull; dense prefill 256..131k</text>
+            </g>
+
+            <g class="track-node" data-jump="samplers">
+              <rect x="620" y="30" width="230" height="112" rx="14" fill="var(--surface-alt)" stroke="var(--chart-1)" stroke-width="2"/>
+              <rect x="636" y="44" width="84" height="20" rx="10" fill="var(--chart-1)" opacity="0.18"/>
+              <text x="678" y="58" text-anchor="middle" fill="var(--chart-1)" font-size="12" font-weight="600">ACTIVE W0–4</text>
+              <text x="636" y="84" fill="var(--fg)" font-size="14" font-weight="600">Templates &amp; Samplers</text>
+              <text x="636" y="104" fill="var(--fg-muted)" font-size="12">thinking_prefix &bull; Muse budget</text>
+              <text x="636" y="122" fill="var(--fg-muted)" font-size="12">SS_XTC &bull; Top-NSigma &bull; 17 variants</text>
+            </g>
+
+            <g class="track-node" data-jump="batch">
+              <rect x="30" y="176" width="230" height="112" rx="14" fill="var(--surface-alt)" stroke="var(--chart-2)" stroke-width="2"/>
+              <rect x="46" y="190" width="84" height="20" rx="10" fill="var(--chart-2)" opacity="0.18"/>
+              <text x="88" y="204" text-anchor="middle" fill="var(--chart-2)" font-size="12" font-weight="600">ACTIVE W0–3</text>
+              <text x="46" y="230" fill="var(--fg)" font-size="14" font-weight="600">Shared-Prefix Batching</text>
+              <text x="46" y="250" fill="var(--fg-muted)" font-size="12">branch_runner.py &bull; B=4..8 sweet spot</text>
+              <text x="46" y="268" fill="var(--fg-muted)" font-size="12">/v1/messages/branches &bull; Cascade LSE</text>
+            </g>
+
+            <g class="track-node" data-jump="samplers">
+              <rect x="620" y="176" width="230" height="112" rx="14" fill="var(--surface-alt)" stroke="var(--chart-3)" stroke-width="2"/>
+              <rect x="636" y="190" width="84" height="20" rx="10" fill="var(--chart-3)" opacity="0.18"/>
+              <text x="678" y="204" text-anchor="middle" fill="var(--chart-3)" font-size="12" font-weight="600">ACTIVE W0–4</text>
+              <text x="636" y="230" fill="var(--fg)" font-size="14" font-weight="600">Frontend Unification</text>
+              <text x="636" y="250" fill="var(--fg-muted)" font-size="12">PRIMITIVES.md &bull; ctx.shell oracle</text>
+              <text x="636" y="268" fill="var(--fg-muted)" font-size="12">core/ui/* &bull; 4 monolith splits</text>
+            </g>
+
+            <g class="track-node" data-jump="docs">
+              <rect x="352" y="130" width="176" height="50" rx="12" fill="var(--surface-soft)" stroke="var(--primary)" stroke-width="1.5"/>
+              <text x="440" y="151" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="600">Master Index (afcd16ad)</text>
+              <text x="440" y="169" text-anchor="middle" fill="var(--fg-muted)" font-size="12">docs/project/ &bull; 15 papers</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3 style="color:var(--success)">High-ROI Priorities (192 GB, Single User)</h3>
+          <ul class="clean-list">
+            <li><strong>Bandwidth over capacity:</strong> stay on <code>affine</code> + <code>bfloat16</code> scales (QAT 4b g32, 8b g64, <code>oQe</code> 4/5/6b) so fused MoE, dense prefill, and sibling fusion stay active.</li>
+            <li><strong>Loom multi-branch batching (<code>B=4..8</code>):</strong> read weights once across sibling branches via <code>branch_runner.py</code> + Cascade LSE while keeping <code>b1_runner.py</code> untouched.</li>
+            <li><strong>Reply-gated <code>SS_XTC</code> + <code>thinking_prefix</code> + Muse budget:</strong> deterministic, zero-RNG, lossless with MTP/DFlash speculative decode.</li>
+            <li><strong>Fix Part 3 open bugs when touching those areas:</strong> especially Qwen 3.5/4 <code>mtp.*</code> extraction before <code>sanitize()</code> and <code>pack_factor</code> verification on 3/5/6-bit CT.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3 style="color:var(--warning)">Consciously Parked / Skip</h3>
+          <ul class="clean-list">
+            <li><strong><code>w4a16-ct</code> re-downloads:</strong> redundant — both 31B and 26B-A4B are already losslessly packed.</li>
+            <li><strong>Mid-session vision-shard eviction:</strong> modest RAM savings on 192 GB unified memory; defer for smaller Macs / iOS.</li>
+            <li><strong>KVarN / TurboQuant KV compression below extreme context:</strong> most Gemma 4 31B layers use 1,024-token SWA; global BF16 KV remains modest at 32k.</li>
+            <li><strong>Local <code>qmv_fast K%256</code> fork patch:</strong> undrafted <code>T=1</code> only (MTP verify runs <code>qmv_mma</code>); belongs as a 1-line upstream MLX PR.</li>
+            <li><strong>Coalescing timer on <code>/v1/messages</code> &amp; CFG / GUI Jinja builder:</strong> add latency or complexity with poor creative/reasoning returns.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================== TAB 2: DOCS & TIMELINE =========================== -->
+    <section id="tab-docs" class="hidden stack-lg">
+      <div class="card stack-md">
+        <div class="card-head">
+          <div>
+            <h2>Document Catalog (All Sessions, 2026-12-20)</h2>
+            <p class="xs muted" style="margin:4px 0 0">Filter by lifecycle type. Tracked docs link directly; gitignored <code>internal/</code> files hold raw measurements locally.</p>
+          </div>
+          <div class="pill-group" id="doc-filters">
+            <button class="pill-btn" type="button" data-filter="all" aria-pressed="true">All</button>
+            <button class="pill-btn" type="button" data-filter="active" aria-pressed="false">Active Plans</button>
+            <button class="pill-btn" type="button" data-filter="permanent" aria-pressed="false">Permanent / Guides</button>
+            <button class="pill-btn" type="button" data-filter="local" aria-pressed="false">Local-Only</button>
+            <button class="pill-btn" type="button" data-filter="closed" aria-pressed="false">Closed</button>
+          </div>
+        </div>
+        <div id="doc-grid" class="grid-2"></div>
+      </div>
+
+      <div class="card stack-md">
+        <div class="card-head">
+          <div>
+            <h2 id="tl-heading">2026-12-20 Commit Spine</h2>
+            <p class="xs muted" style="margin:4px 0 0">Filter commits by engineering track from <code>v2.0.534</code> through <code>afcd16ad</code>.</p>
+          </div>
+          <div class="pill-group" id="tl-filters">
+            <button class="pill-btn" type="button" data-track="all" aria-pressed="true">All</button>
+            <button class="pill-btn" type="button" data-track="quant" aria-pressed="false">Quant / Gemma 4</button>
+            <button class="pill-btn" type="button" data-track="templates" aria-pressed="false">Templates / Samplers</button>
+            <button class="pill-btn" type="button" data-track="frontend" aria-pressed="false">Frontend</button>
+            <button class="pill-btn" type="button" data-track="batch" aria-pressed="false">Batch / Index</button>
+          </div>
+        </div>
+        <div id="timeline-list" class="stack-sm"></div>
+      </div>
+    </section>
+
+    <!-- =========================== TAB 3: QUANT & GEMMA 4 =========================== -->
+    <section id="tab-quant" class="hidden stack-lg">
+      <div class="grid-2">
+        <div class="card stack-md">
+          <div>
+            <h2>Gemma 4 26B-A4B Parity Ladder (Qualitative)</h2>
+            <p class="xs muted" style="margin:4px 0 0">Ordered from worst to best logit agreement vs BF16 QAT source. Raw KL medians and top-1/top-5 rates live in local JSON logs.</p>
+          </div>
+          <div id="kl-ladder" class="stack-sm"></div>
+          <div class="foot-note">
+            Raw evidence: <code>internal/log/log_2026-12-20.md</code> &amp; <code>data/perf/logit_parity_26b_{old_rtn,qat}_vs_bf16_chat.json</code>. Post-swap <code>dense_prefill</code> matches <code>qmm</code> exactly.
+          </div>
+        </div>
+
+        <div class="card stack-md">
+          <div class="card-head">
+            <div>
+              <h2>Global <code>D=512</code> Verify SDPA Regimes</h2>
+              <p class="xs muted" style="margin:4px 0 0">MLX 0.34.0 overlay, <code>applegpu_g14d</code>, BF16. Compare chunked pure-MLX (<code>ch3</code>) vs stock and custom Metal across context sizes.</p>
+            </div>
+            <div class="pill-group" id="ctx-buttons">
+              <button class="pill-btn mono" type="button" data-ctx="1024" aria-pressed="false">1k</button>
+              <button class="pill-btn mono" type="button" data-ctx="4096" aria-pressed="false">4k</button>
+              <button class="pill-btn mono" type="button" data-ctx="16384" aria-pressed="true">16k</button>
+              <button class="pill-btn mono" type="button" data-ctx="32768" aria-pressed="false">32k</button>
+            </div>
+          </div>
+          <div id="sdpa-regimes" class="regime-grid"></div>
+          <div id="sdpa-note" class="foot-note"></div>
+        </div>
+      </div>
+
+      <div class="card stack-md">
+        <div>
+          <h2>Native Pure-MLX Converter (<code>scripts/convert_mlx.py</code> + <code>_quant_ops.py</code>)</h2>
+          <p class="xs muted" style="margin:4px 0 0">Zero <code>mlx-vlm</code> dependency. Isolates BF16 vision/audio/MTP shards and copies sidecars verbatim.</p>
+        </div>
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>Mode</th>
+                <th>Target Input</th>
+                <th>Output &amp; Guardrails</th>
+                <th>Live Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono"><strong>--mode qat</strong></td>
+                <td class="muted">Google <code>*-qat-q4_0-unquantized</code> &amp; assistants</td>
+                <td class="muted">Exact <code>k=8..1</code> + FP32 LSQ &rarr; affine 4b g32 (<code>biases=-8*scales</code> BF16). Fails closed on off-grid decoder projections.</td>
+                <td><span class="badge badge-ok">Live-proven (4 ckpts)</span></td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>--mode ct</strong></td>
+                <td class="muted"><code>compressed-tensors</code> (WNA16 2–8b, MXFP4/8, NVFP4)</td>
+                <td class="muted">Zero-search repack; fails closed on ambiguous <code>zp==0</code>, MX NaN byte 255, non-unit NVFP4 <code>nn.Linear</code>; keeps <code>global_scale</code> on MoE.</td>
+                <td><span class="badge badge-info">Unit-tested (check 3/5/6b)</span></td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>--mode oqe</strong></td>
+                <td class="muted">Non-QAT BF16 dense &amp; MoE checkpoints</td>
+                <td class="muted">Per-module/expert <code>E[x&sup2;]</code> imatrix + BF16-aware Metal LSQ + optional <code>--oqe-refine</code> MACaQ Flip-Refinement. <code>HEYLOOK_OQE_METAL=0</code> switch.</td>
+                <td><span class="badge badge-info">Unit-tested on Metal</span></td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>--mode quantize</strong></td>
+                <td class="muted">BF16 / FP8 (fast data-free)</td>
+                <td class="muted">Fusion-safe recipes (<code>moe_8_4_down6</code>, <code>4b_g64_body_8b_head</code>), <code>mxfp4_ceil_x</code>, NVFP4 <code>4over6</code>; blocks accidental RTN on QAT.</td>
+                <td><span class="badge badge-ok">Live-ready</span></td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>--hadamard-rotate</strong></td>
+                <td class="muted">Gemma 4 (R2-only) / Qwen 3.5 (R1-only)</td>
+                <td class="muted">Strictly opt-in offline weight rotation; fails closed on unverified families. Note Qwen3 R1+R2-only GSM8K caution.</td>
+                <td><span class="badge badge-warn">Opt-in / benchmark first</span></td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>mistral5 / int4</strong></td>
+                <td class="muted">Mistral 5 raw / Muse-Glimmer QAD INT4</td>
+                <td class="muted">Delegates to <code>pack_mistral5.py</code> / <code>pack_muse_glimmer_int4.py</code> (isolated vision &amp; MTP shards).</td>
+                <td><span class="badge badge-ok">Live-proven</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card stack-sm">
+          <div class="card-head">
+            <h3>gemma-4-31B-it-qat-4bit-g32 (+ <code>mtp/</code>)</h3>
+            <span class="badge badge-ok">Eval green</span>
+          </div>
+          <p class="xs muted" style="margin:0">
+            18.94 GiB (5 shards, isolated BF16 vision shard) + nested <code>mtp/</code>. All target and drafter decoder projections verified on-grid Q4_0; <code>chain_probe --vision</code> green. Raw eval scores and throughput comparison live in <code>data/perf/eval_31b_qat_vs_8bit.jsonl</code> and <code>internal/log/log_2026-12-20.md</code>.
+          </p>
+        </div>
+        <div class="card stack-sm">
+          <div class="card-head">
+            <h3>gemma-4-26B-A4B-it-qat-4bit-g32 (+ <code>mtp/</code>)</h3>
+            <span class="badge badge-ok">Eval green</span>
+          </div>
+          <p class="xs muted" style="margin:0">
+            15.76 GiB (4 shards, isolated BF16 vision shard) + nested <code>mtp/</code>. All target and drafter decoder projections verified on-grid Q4_0 with <code>8b g64</code> routers and fused MoE active; <code>chain_probe --vision</code> green. Raw eval scores live in <code>data/perf/eval_gemma-4-26B-A4B-it-qat-4bit-g32_20261220.jsonl</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================== TAB 4: BATCHING (B>1) =========================== -->
+    <section id="tab-batch" class="hidden stack-lg">
+      <div class="card stack-md">
+        <div class="card-head">
+          <div>
+            <h2>Apple GPU Gen 14 (<code>applegpu_g14d</code>) Dispatch Explorer</h2>
+            <p class="xs muted" style="margin:4px 0 0">Drag batch size <code>B</code> (<code>T=1</code> lockstep decode, <code>affine</code> 4/5/6/8b g32/g64) to inspect MLX&rsquo;s exact C++ kernel choice and tile utilization.</p>
+          </div>
+          <label for="batch-slider" class="xs muted" style="display:flex;align-items:center;gap:10px">
+            <span>Batch B = <strong id="batch-val" class="mono">8</strong></span>
+            <input id="batch-slider" type="range" min="1" max="16" value="8" />
+          </label>
+        </div>
+
+        <div class="grid-3">
+          <div class="subcard stack-sm">
+            <div class="xs muted">Dense Quantized Kernel</div>
+            <div id="disp-kernel" class="sm mono" style="font-weight:700"></div>
+            <div id="disp-tile" class="xs muted mono"></div>
+          </div>
+          <div class="subcard stack-sm">
+            <div class="xs muted">Tile Fill &amp; Weight Reuse</div>
+            <div class="bar-track"><div id="disp-bar" class="bar-fill"></div></div>
+            <div id="disp-fill-label" class="xs mono muted"></div>
+          </div>
+          <div class="subcard stack-sm">
+            <div class="xs muted">MoE &amp; GDN Behavior</div>
+            <div id="disp-moe" class="xs"></div>
+            <div id="disp-gdn" class="xs muted"></div>
+          </div>
+        </div>
+
+        <div id="disp-callout" class="callout"></div>
+        <div class="batch-strip" id="batch-strip" aria-label="Batch dispatch zones"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card stack-md">
+          <div>
+            <h2>Analytical Fork Memory: <code>B=8, P=16,384, S=512</code> (GiB)</h2>
+            <p class="xs muted" style="margin:4px 0 0">Derived from model shapes (BF16 KV / FP32 GDN): Wave 1 full-copy vs Wave 3 shared prefix + suffix.</p>
+          </div>
+          <div id="mem-chart" class="scroll-x"></div>
+          <div class="foot-note" style="color:var(--warning)">
+            <strong>Bandwidth trap:</strong> Naive 8&times; tiled Gemma 4 31B reads ~17.4 GB/step in KV alone (10.7 GB global + 6.7 GB SWA) &mdash; bandwidth pressure begins around <code>P &ge; 4k–8k</code>, well before 192 GB RAM fills.
+          </div>
+        </div>
+
+        <div class="card stack-md">
+          <div>
+            <h2>Wave 3: Shared-Prefix Cascade LSE Merge</h2>
+            <p class="xs muted" style="margin:4px 0 0">Exact FP32 combination (<a href="https://arxiv.org/abs/2501.01005" target="_blank" rel="noopener noreferrer">arXiv:2501.01005</a> &sect;2.2) reading prefix KV <strong>once</strong> across all B branches.</p>
+          </div>
+          <div class="scroll-x">
+            <svg viewBox="0 0 540 245" class="diagram" style="min-width:440px" role="img" aria-label="Cascade LSE merge diagram">
+              <rect x="12" y="16" width="235" height="86" rx="10" fill="var(--surface-alt)" stroke="var(--chart-1)" stroke-width="1.5"/>
+              <text x="26" y="38" fill="var(--chart-1)" font-size="12" font-weight="600">SHARED PREFIX (READ 1&times;)</text>
+              <text x="26" y="58" fill="var(--fg)" font-size="12" font-family="monospace">K_pre, V_pre: [1, Hkv, P, D]</text>
+              <text x="26" y="76" fill="var(--fg-muted)" font-size="12">shared_prefix_sdpa_lse (2-pass)</text>
+              <text x="26" y="93" fill="var(--fg-muted)" font-size="12">No sinks here &bull; D=512 own tile</text>
+
+              <rect x="12" y="138" width="235" height="86" rx="10" fill="var(--surface-alt)" stroke="var(--chart-2)" stroke-width="1.5"/>
+              <text x="26" y="160" fill="var(--chart-2)" font-size="12" font-weight="600">PER-BRANCH SUFFIX (PRIVATE)</text>
+              <text x="26" y="180" fill="var(--fg)" font-size="12" font-family="monospace">K_suf, V_suf: [B, Hkv, S, D]</text>
+              <text x="26" y="198" fill="var(--fg-muted)" font-size="12">Small ragged/masked suffix</text>
+              <text x="26" y="215" fill="var(--warning)" font-size="12" font-weight="600">s_aux sinks ONLY here!</text>
+
+              <path d="M 247 59 L 308 106" stroke="var(--chart-1)" stroke-width="2" fill="none"/>
+              <text x="255" y="74" fill="var(--fg)" font-size="12" font-family="monospace">(O_p, lse_p)</text>
+              <path d="M 247 181 L 308 134" stroke="var(--chart-2)" stroke-width="2" fill="none"/>
+              <text x="255" y="176" fill="var(--fg)" font-size="12" font-family="monospace">(O_s, lse_s)</text>
+
+              <rect x="308" y="64" width="220" height="112" rx="10" fill="var(--surface-soft)" stroke="var(--primary)" stroke-width="2"/>
+              <text x="418" y="88" text-anchor="middle" fill="var(--primary)" font-size="13" font-weight="600">EXACT FP32 LSE MERGE</text>
+              <text x="418" y="112" text-anchor="middle" fill="var(--fg)" font-size="12" font-family="monospace">&alpha; = &sigma;(lse_s &minus; lse_p)</text>
+              <text x="418" y="133" text-anchor="middle" fill="var(--fg)" font-size="12" font-family="monospace">O = O_p + &alpha;(O_s &minus; O_p)</text>
+              <text x="418" y="158" text-anchor="middle" fill="var(--fg-muted)" font-size="12">natural log &bull; +inf &rarr; &minus;inf guard</text>
+            </svg>
+          </div>
+          <div class="foot-note">
+            Realism check: baseline Wave 1 against <strong>sequential <code>B=1</code> with MTP enabled</strong> on each target model. Gate Loom <code>canBatchArms</code> on measured per-model <code>min_batch_size</code>.
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-4">
+        <div class="card stack-sm">
+          <div class="xs mono" style="color:var(--chart-2);font-weight:700">Wave 0 &bull; Fixes</div>
+          <div class="xs muted"><code>_run_mrope_kernel</code> contiguity, Qwen4 <code>delta</code> tile + MoE guard, <code>QSAKVCache</code> axis-1, <code>pad4</code> for <code>M=2,3</code>, <code>fork_cache</code>.</div>
+        </div>
+        <div class="card stack-sm">
+          <div class="xs mono" style="color:var(--chart-2);font-weight:700">Wave 1 &bull; Runner</div>
+          <div class="xs muted">Isolated <code>branch_runner.py</code>, per-row <code>inv_temp[row]</code>, 2D penalties, early-EOS compaction, <code>chat_templates.py probe</code> harness.</div>
+        </div>
+        <div class="card stack-sm">
+          <div class="xs mono" style="color:var(--chart-2);font-weight:700">Wave 2 &bull; API &amp; Loom</div>
+          <div class="xs muted"><code>POST /v1/messages/branches</code> + multiplexed SSE + Loom <code>canBatchArms</code> (fallback: <code>runSequentialForks</code>).</div>
+        </div>
+        <div class="card stack-sm">
+          <div class="xs mono" style="color:var(--chart-2);font-weight:700">Wave 3 &bull; Metal LSE</div>
+          <div class="xs muted">2-pass <code>shared_prefix_sdpa_lse</code> (dedicated D=512 tile) + shared SWA prefix window + optional fused GDN conv <code>grid.y=B</code>.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================== TAB 5: SAMPLERS, TEMPLATES & UI =========================== -->
+    <section id="tab-samplers" class="hidden stack-lg">
+      <div class="card stack-md">
+        <div>
+          <h2>Target Native MLX Temp-First Sampler Pipeline</h2>
+          <p class="xs muted" style="margin:4px 0 0">Reply-gated via extracted <code>ThinkingPhaseSession</code> so <code>&lt;think&gt;</code> / <code>to=self</code> blocks stay untouched. Green = lossless with MTP / DFlash.</p>
+        </div>
+        <div class="scroll-x">
+          <svg viewBox="0 0 880 120" class="diagram" style="min-width:700px" role="img" aria-label="Temp-first sampler pipeline">
+            <rect x="8" y="20" width="122" height="72" rx="10" fill="var(--surface-alt)" stroke="var(--success)" stroke-width="1.5"/>
+            <text x="69" y="42" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">1. Penalties</text>
+            <text x="69" y="60" text-anchor="middle" fill="var(--fg-muted)" font-size="12">Rep / Pres / DRY</text>
+            <text x="69" y="78" text-anchor="middle" fill="var(--success)" font-size="12">MTP-safe (hook)</text>
+
+            <path d="M 130 56 L 152 56" stroke="var(--fg-muted)" stroke-width="2"/>
+            <rect x="152" y="20" width="128" height="72" rx="10" fill="var(--surface-alt)" stroke="var(--success)" stroke-width="1.5"/>
+            <text x="216" y="42" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">2. Top-NSigma</text>
+            <text x="216" y="60" text-anchor="middle" fill="var(--fg-muted)" font-size="12">max &minus; n&sigma; cutoff</text>
+            <text x="216" y="78" text-anchor="middle" fill="var(--success)" font-size="12">MTP-safe</text>
+
+            <path d="M 280 56 L 302 56" stroke="var(--fg-muted)" stroke-width="2"/>
+            <rect x="302" y="20" width="112" height="72" rx="10" fill="var(--surface-alt)" stroke="var(--success)" stroke-width="1.5"/>
+            <text x="358" y="42" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">3. Temp Scale</text>
+            <text x="358" y="60" text-anchor="middle" fill="var(--fg-muted)" font-size="12">z &times; (1 / T)</text>
+            <text x="358" y="78" text-anchor="middle" fill="var(--success)" font-size="12">temp-first</text>
+
+            <path d="M 414 56 L 436 56" stroke="var(--fg-muted)" stroke-width="2"/>
+            <rect x="436" y="20" width="126" height="72" rx="10" fill="var(--surface-alt)" stroke="var(--success)" stroke-width="1.5"/>
+            <text x="499" y="42" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">4. Truncate</text>
+            <text x="499" y="60" text-anchor="middle" fill="var(--fg-muted)" font-size="12">top_k / p / min_p</text>
+            <text x="499" y="78" text-anchor="middle" fill="var(--success)" font-size="12">Metal top-k</text>
+
+            <path d="M 562 56 L 584 56" stroke="var(--fg-muted)" stroke-width="2"/>
+            <rect x="584" y="20" width="132" height="72" rx="10" fill="var(--surface-alt)" stroke="var(--success)" stroke-width="1.5"/>
+            <text x="650" y="42" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">5. SS_XTC</text>
+            <text x="650" y="60" text-anchor="middle" fill="var(--fg-muted)" font-size="12">0-RNG + renorm</text>
+            <text x="650" y="78" text-anchor="middle" fill="var(--success)" font-size="12">MTP-safe!</text>
+
+            <path d="M 716 56 L 738 56" stroke="var(--fg-muted)" stroke-width="2"/>
+            <rect x="738" y="20" width="134" height="72" rx="10" fill="var(--surface-alt)" stroke="var(--warning)" stroke-width="1.5"/>
+            <text x="805" y="42" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">6. Select</text>
+            <text x="805" y="60" text-anchor="middle" fill="var(--fg-muted)" font-size="12">cat / Adaptive-P</text>
+            <text x="805" y="78" text-anchor="middle" fill="var(--warning)" font-size="12">Adaptive-P: no MTP</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card stack-sm">
+          <div class="card-head">
+            <h3>Gemma 4 (26B-A4B / 31B)</h3>
+            <span class="xs mono muted">3 variants</span>
+          </div>
+          <p class="xs muted" style="margin:0">Clean stock base; <code>01-clean-creative</code> fixes block system content &amp; unlocks plain-chat <code>preserve_thinking</code>. Turn thinking <strong>off</strong> for fiction. Bump soft tokens to <strong>560 / 1120</strong> for OCR/UI; no system images (put image first in <code>user</code>).</p>
+        </div>
+        <div class="card stack-sm">
+          <div class="card-head">
+            <h3>Muse Glimmer 1.0 / 1.5</h3>
+            <span class="xs mono muted">2 / 6 variants</span>
+          </div>
+          <p class="xs muted" style="margin:0">Biggest template win: strips Meta identity, date stamp, and <code>xhigh</code> essay. Unlocks multi-token channel-hop <code>thinking.budget_tokens</code> + <code>thinking_prefix</code> to curb <code>to=self</code> overthinking &amp; loops. Supports system images.</p>
+        </div>
+        <div class="card stack-sm">
+          <div class="card-head">
+            <h3>Qwen 3.5 / 3.8 / 4</h3>
+            <span class="xs mono muted">3 / 3 variants</span>
+          </div>
+          <p class="xs muted" style="margin:0">Drops default effort <code>high &rarr; low</code> and removes <code>/slash</code> auto-tools. Watch the <strong><code>presence_penalty=1.5</code> trap:</strong> helpful for non-thinking prose, triggers oscillation loops when thinking is on (keep <code>0.0</code>). Qwen 4 supports system images.</p>
+        </div>
+      </div>
+
+      <div class="card stack-md">
+        <div class="card-head">
+          <div>
+            <h2>Frontend Unification: JS File Size Inventory (28,765 lines total)</h2>
+            <p class="xs muted" style="margin:4px 0 0">Purple bars are the 4 required monolith splits (<code>loom</code>, <code>presets</code>, <code>anatomy</code>, <code>model-config</code>) targeted toward ~500–700 lines/module.</p>
+          </div>
+          <span class="xs mono muted">Bundled templates pruned: 22 &rarr; 17 (v2.0.548)</span>
+        </div>
+        <div id="fe-chart" class="scroll-x"></div>
+      </div>
+    </section>
+
+    <!-- =========================== TAB 6: BUGS & CITATIONS =========================== -->
+    <section id="tab-bugs" class="hidden stack-lg">
+      <div class="card stack-md">
+        <div class="card-head">
+          <div>
+            <h2>Cross-Track Open Bugs, Traps &amp; Landmines</h2>
+            <p class="xs muted" style="margin:4px 0 0">Consolidated from Part 3 5-repo audit, <a href="./active/shared-prefix-batch-decode.md"><code>shared-prefix-batch-decode.md</code></a>, and <a href="./active/template-sampling-diversity.md"><code>template-sampling-diversity.md</code></a>.</p>
+          </div>
+          <div class="pill-group" id="bug-filters">
+            <button class="pill-btn" type="button" data-sev="all" aria-pressed="true">All</button>
+            <button class="pill-btn" type="button" data-sev="high" aria-pressed="false">High</button>
+            <button class="pill-btn" type="button" data-sev="medium" aria-pressed="false">Medium</button>
+            <button class="pill-btn" type="button" data-sev="landmine" aria-pressed="false">B&gt;1 Landmines</button>
+          </div>
+        </div>
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>Severity</th>
+                <th>Area / File</th>
+                <th>Finding</th>
+                <th>Recommended Fix</th>
+              </tr>
+            </thead>
+            <tbody id="bug-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card stack-md">
+        <div class="card-head">
+          <div>
+            <h2>Papers, Upstream PRs &amp; Reference Codebases</h2>
+            <p class="xs muted" style="margin:4px 0 0">Every arXiv ID and repository cited across the 2026-12-20 docs.</p>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+            <input id="cite-search" type="search" placeholder="Search papers, PRs, topics..." aria-label="Search citations" />
+            <div class="pill-group" id="cite-cats">
+              <button class="pill-btn" type="button" data-cat="all" aria-pressed="true">All</button>
+              <button class="pill-btn" type="button" data-cat="quant" aria-pressed="false">Quant</button>
+              <button class="pill-btn" type="button" data-cat="batch" aria-pressed="false">Attn/Spec</button>
+              <button class="pill-btn" type="button" data-cat="sampling" aria-pressed="false">Sampling/CoT</button>
+            </div>
+          </div>
+        </div>
+        <div id="cite-grid" class="grid-3"></div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>Companion to <a href="./2026-12-20_research_and_plans_index.md"><code>docs/project/2026-12-20_research_and_plans_index.md</code></a> &bull; Zero external dependencies</span>
+      <span>Snapshot: 2026-12-20 (<code>main @ afcd16ad</code>)</span>
+    </footer>
+  </div>
+
+  <script>
+    const TOUR_STEPS = [
+      {
+        badge: "Step 1 · Quantization & Gemma 4",
+        color: "var(--success)",
+        title: "Eliminated mlx-vlm conversion & packed Gemma 4 QAT losslessly",
+        body: "scripts/convert_mlx.py + scripts/_quant_ops.py (v2.0.544) added general compressed-tensors repacking, native pure-MLX oQe (Metal LSQ + MACaQ Flip-Refinement), microscale ceil_x / 4over6 observers, and opt-in offline Hadamard rotations. Both 31B and 26B-A4B QAT (+ nested mtp/) are swapped in losslessly, and D=512 verify chunking (v2.0.542) + bounded dense prefill 256..131072 (v2.0.547) closed the Gemma 4 track green.",
+        jump: "quant",
+        links: [
+          { label: "docs/mlx_conversion_guide.md", href: "../mlx_conversion_guide.md" },
+          { label: "internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md", href: null }
+        ]
+      },
+      {
+        badge: "Step 2 · Empirical Surprises",
+        color: "var(--chart-1)",
+        title: "Two real-model ablations overturned naive assumptions",
+        body: "On 26B-A4B, keeping router.proj at 8b g64 matched or beat exact BF16 against the BF16 QAT source, proving the residual floor is discrete 128-expert routing sensitivity rather than router quant noise. Bounding DensePrefillQuantizedLinear to 256 <= out_rows <= 131072 stopped 128-row routers from taking dense GEMM tiling and restored exact agreement between prefill and qmm.",
+        jump: "quant",
+        links: [
+          { label: "data/perf/logit_parity_26b_qat_vs_bf16_chat.json", href: null },
+          { label: "internal/log/log_2026-12-20.md", href: null }
+        ]
+      },
+      {
+        badge: "Step 3 · Single-User Batching (B>1)",
+        color: "var(--chart-2)",
+        title: "Shared-prefix multi-branch decode unlocks GPU gen 14's B=4..8 sweet spot",
+        body: "4-agent research mapped MLX's applegpu_g14d dispatch: B=2,3 is a dead zone (re-reading weights via qmv_fast), while B=4..8 hits affine_qmv_mma (peaking at B=8). Keeping b1_runner untouched, shared-prefix branch_runner.py + POST /v1/messages/branches + Wave 3 Cascade LSE attention solves Loom forks without duplicating prefix KV or reading 17.4 GB/step of tiled Gemma 4 31B KV.",
+        jump: "batch",
+        links: [
+          { label: "docs/project/active/shared-prefix-batch-decode.md", href: "./active/shared-prefix-batch-decode.md" }
+        ]
+      },
+      {
+        badge: "Step 4 · Samplers & Templates",
+        color: "var(--chart-4)",
+        title: "Reply-gated deterministic SS_XTC + Muse channel-hop budgets",
+        body: "A cross-engine audit across 7 engines found loop_cd.py is dead code and layer_cd.py omits Muse 1.5's output_multiplier (before softcap=20.0). Extracting ThinkingPhaseSession unlocks thinking_prefix, Muse multi-token channel-hop thinking budgets, and reply-gated deterministic SS_XTC (zero RNG, lossless with MTP/DFlash). Bundled templates were pruned from 22 to 17 structural variants.",
+        jump: "samplers",
+        links: [
+          { label: "docs/research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", href: "../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md" },
+          { label: "docs/project/active/template-sampling-diversity.md", href: "./active/template-sampling-diversity.md" }
+        ]
+      },
+      {
+        badge: "Step 5 · Frontend & Open Audits",
+        color: "var(--chart-3)",
+        title: "Unified zero-build frontend plan & 6 cross-repo bugs logged",
+        body: "Following mobile/Safari hardening, PARAM_META parity, sampler carry, and body-mounted template sheets (v2.0.534–v2.0.549), frontend-unification.md maps out PRIMITIVES.md, JS invariants, ctx.shell viewport oracle, core/ui/* widgets, and splitting the 4 monoliths. All open Part 3 5-repo bugs and 15 cited papers are indexed cleanly in afcd16ad.",
+        jump: "bugs",
+        links: [
+          { label: "docs/project/active/frontend-unification.md", href: "./active/frontend-unification.md" },
+          { label: "docs/project/2026-12-20_research_and_plans_index.md", href: "./2026-12-20_research_and_plans_index.md" }
+        ]
+      }
+    ];
+
+    const DOCS = [
+      { type: "permanent", badge: "Master Index", path: "docs/project/2026-12-20_research_and_plans_index.md", href: "./2026-12-20_research_and_plans_index.md", commit: "afcd16ad", desc: "Dual-audience routing table, full doc inventory, commit spine, consolidated open bugs, and 15+ citations." },
+      { type: "active", badge: "Active Plan", path: "docs/project/active/shared-prefix-batch-decode.md", href: "./active/shared-prefix-batch-decode.md", commit: "389f929b", desc: "Waves 0–3 native MLX/Metal shared-prefix multi-branch decode plan (branch_runner, /v1/messages/branches, Cascade LSE)." },
+      { type: "active", badge: "Active Plan", path: "docs/project/active/template-sampling-diversity.md", href: "./active/template-sampling-diversity.md", commit: "6765ad95", desc: "2025–2026 engine sampler/template synthesis + Waves 0–4 plan (probe --vision, thinking_prefix, Muse budget, SS_XTC)." },
+      { type: "active", badge: "Active Plan", path: "docs/project/active/frontend-unification.md", href: "./active/frontend-unification.md", commit: "9bbd90bc / b006c441", desc: "Waves 0–4 frontend modularity plan (PRIMITIVES.md, JS invariants, ctx.shell, core/ui/*, 4 monolith splits)." },
+      { type: "permanent", badge: "Blueprint", path: "docs/research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", href: "../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", commit: "d1df3753 / daf689d4", desc: "Advanced sampler audit (loop_cd dead, layer_cd Muse bug), 7-engine matrix, SS_XTC/DRY/Top-NSigma/Adaptive-P math, Top/Bottom 10." },
+      { type: "permanent", badge: "Guide", path: "docs/mlx_conversion_guide.md", href: "../mlx_conversion_guide.md", commit: "7e289193", desc: "Rewritten around native convert_mlx.py + _quant_ops.py (qat, ct, oqe, microscale observers, opt-in Hadamard)." },
+      { type: "permanent", badge: "Reference", path: "src/heylook_llm/data/chat_templates/README.md", href: "../../src/heylook_llm/data/chat_templates/README.md", commit: "048d63dd / daf689d4", desc: "Bundled creative chat-template library across 5 families (pruned from 22 to 17 structural variants)." },
+      { type: "local", badge: "Local-Only", path: "internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md", href: null, commit: "unversioned", desc: "3-part report: 20+ method quant survey, raw D=512 SDPA microbench tables, and 5-repo coderef gap audit (6 open bugs)." },
+      { type: "local", badge: "Session Log", path: "internal/log/log_2026-12-20.md", href: null, commit: "unversioned", desc: "Chronological raw measurements, KL/eval tables, checkpoint swaps, and cross-session handoff logs." },
+      { type: "closed", badge: "Closed v2.0.547", path: "docs/project/active/gemma4-31b-optimization.md", href: null, commit: "4ba0af70 -> fdbaadab", desc: "Completed Gemma 4 track; deferred watches moved to docs/project/BACKLOG.md. Retrieve via git show fdbaadab~1:<path>." }
+    ];
+
+    const TIMELINE = [
+      { sha: "51c1120c", ver: "v2.0.534", track: "frontend", text: "Mobile/iOS ergonomics, --vvh token, icon-only think toggle, CSS invariants, createTailFollower, open-fence fast path" },
+      { sha: "e5d5b067", ver: "v2.0.535", track: "frontend", text: "Wake-sync throttling, emit diffing, idle paint cuts, keyboard-aware --vvh dialogs" },
+      { sha: "21bdad7c", ver: "v2.0.536", track: "quant", text: "DensePrefillQuantizedLinear for M1/M2-class GPUs + moe_kernels._quantized_ok fix" },
+      { sha: "4ba0af70", ver: "v2.0.537", track: "quant", text: "Drafter SWA key_offset + full-window slice fix; opened gemma4-31b-optimization.md" },
+      { sha: "048d63dd", ver: "v2.0.538", track: "templates", text: "Bundled creative chat-template library (22 variants, 5 families) + scripts/chat_templates.py" },
+      { sha: "113fbb40", ver: "v2.0.539", track: "quant", text: "Native pure-MLX convert_mlx.py + logit_parity_probe.py + lossless Gemma 4 31B QAT & mtp/" },
+      { sha: "62171781", ver: "v2.0.540", track: "frontend", text: "Live-browser e2e fixes (open-fence newline, coarse .btn--sm specificity, pin() post-mutation)" },
+      { sha: "604d46c7", ver: "v2.0.541", track: "templates", text: "First-class preserve_thinking control + server-rendered template preview/diff/badges" },
+      { sha: "3e84d07a", ver: "v2.0.542", track: "quant", text: "Pure-MLX _d512_verify_chunk_size causal verify SDPA chunking (HEYLOOK_D512_VERIFY_CHUNK=0)" },
+      { sha: "cc3bc404", ver: "v2.0.543", track: "templates", text: "System-prefix cache key fix, Qwen4/tool-scope badges, one-click Apply/Reload, probe CLI" },
+      { sha: "7e289193", ver: "v2.0.544", track: "quant", text: "_quant_ops.py + convert_mlx.py: general --mode ct, pure-MLX --mode oqe, ceil_x/4over6, opt-in Hadamard" },
+      { sha: "3cd7e433", ver: "v2.0.545", track: "frontend", text: "PARAM_META parity across Settings/Presets/Loom, Dynamic Type widths, armed variant-only Apply" },
+      { sha: "6765ad95", ver: "docs", track: "templates", text: "Added template-sampling-diversity.md" },
+      { sha: "d1df3753", ver: "docs", track: "templates", text: "Added 2026-12-20_native_mlx_samplers_and_template_boundary_design.md" },
+      { sha: "e6e528e9", ver: "v2.0.546", track: "frontend", text: "Unified new-doc sampler carry + Reset bar, mobile Chat template sheet, Chat de-clutter" },
+      { sha: "5866519f", ver: "docs", track: "frontend", text: "Documented reconciled sampler carry and Carried Reset bar" },
+      { sha: "fdbaadab", ver: "v2.0.547", track: "quant", text: "Closed Gemma 4 track; 26B-A4B lossless swap; dense prefill 256..131072; HEYLOOK_OQE_METAL; softcap argmax skip" },
+      { sha: "9bbd90bc", ver: "docs", track: "frontend", text: "Added frontend-unification.md" },
+      { sha: "daf689d4", ver: "v2.0.548", track: "templates", text: "sources[].summary, preview depth selector, pruned 22 -> 17 variants, blueprint review fixes" },
+      { sha: "b006c441", ver: "docs", track: "frontend", text: "Tightened frontend-unification.md from cross-session review" },
+      { sha: "1fb58f87", ver: "v2.0.549", track: "frontend", text: "Moved .cfg-tmpl-sheet* out of @scope, closedby='closerequest', missing carriedBar.clear() calls" },
+      { sha: "389f929b", ver: "docs", track: "batch", text: "Added shared-prefix-batch-decode.md" },
+      { sha: "afcd16ad", ver: "docs", track: "batch", text: "Added 2026-12-20_research_and_plans_index.md & linked in CURRENT.md" }
+    ];
+
+    const KL_LADDER = [
+      { rank: "Baseline", label: "Prior RTN 4-bit", badge: "badge-err", note: "Highest divergence vs BF16 QAT source; replaced by lossless QAT packing." },
+      { rank: "Ablation", label: "QAT + BF16 router.proj", badge: "badge-warn", note: "Did not beat 8b g64 router against the BF16 QAT source; confirmed discrete routing sensitivity dominates residual floor." },
+      { rank: "Shipped", label: "QAT post-swap (8b g64 router)", badge: "badge-ok", note: "Major reduction in divergence and higher top-1/top-5 agreement over prior RTN; kept router at 8b g64." },
+      { rank: "Exact", label: "dense_prefill (256..131072) vs qmm", badge: "badge-ok", note: "Exact agreement after bounding 128-row MoE routers back onto qmm." }
+    ];
+
+    const SDPA_REGIMES = {
+      1024: {
+        summary: "Short context (1k): chunked pure-MLX (ch3) avoids the L=4 thread-cliff and removes unfused BF16 error seen in stock MLX at L=5..7.",
+        cells: [
+          { L: "L=4", winner: "ch3 shipped", tone: "badge-ok", note: "Avoids stock 1024-thread cliff; ahead of omlx custom Metal." },
+          { L: "L=5", winner: "ch3 shipped", tone: "badge-ok", note: "Fixes stock unfused BF16 inaccuracy; faster than omlx." },
+          { L: "L=6", winner: "ch3 shipped", tone: "badge-ok", note: "Fixes stock unfused BF16 inaccuracy; ahead of omlx." },
+          { L: "L=7", winner: "stock / ch3", tone: "badge-info", note: "ch3 eliminates stock unfused BF16 error; close latency regime." }
+        ]
+      },
+      4096: {
+        summary: "Medium context (4k): L=4 cliff in stock MLX widens relative to ch3; ch3 stays exact and faster than custom omlx Metal across L=4..7.",
+        cells: [
+          { L: "L=4", winner: "ch3 shipped", tone: "badge-ok", note: "Large gap over stock cliff; clearly ahead of omlx." },
+          { L: "L=5", winner: "ch3 shipped", tone: "badge-ok", note: "Exact + ahead of stock and omlx." },
+          { L: "L=6", winner: "ch3 shipped", tone: "badge-ok", note: "Exact + ahead of stock; edges omlx." },
+          { L: "L=7", winner: "ch3 shipped", tone: "badge-ok", note: "Exact + near-parity with stock, ahead of omlx." }
+        ]
+      },
+      16384: {
+        summary: "Long context (16k): widest gap at L=4 for pure-MLX ch3 over stock MLX; ch3 beats omlx custom Metal at every verify length L=4..7.",
+        cells: [
+          { L: "L=4", winner: "ch3 peak win", tone: "badge-ok", note: "Stock cliff dominates; ch3 decisively leads stock & omlx." },
+          { L: "L=5", winner: "ch3 shipped", tone: "badge-ok", note: "Exact + leads both stock and omlx." },
+          { L: "L=6", winner: "ch3 shipped", tone: "badge-ok", note: "Exact + leads stock and edges omlx." },
+          { L: "L=7", winner: "ch3 shipped", tone: "badge-ok", note: "Exact + leads both stock and omlx." }
+        ]
+      },
+      32768: {
+        summary: "32k context: L=4 cliff remains steep per global layer in stock MLX; ch3 keeps causal D=512 verify fast and exact with zero custom Metal.",
+        cells: [
+          { L: "L=4", winner: "ch3 peak win", tone: "badge-ok", note: "Steep stock cliff avoided; decisive lead over omlx." },
+          { L: "L=5", winner: "ch3 shipped", tone: "badge-ok", note: "Exact + clear lead over stock and omlx." },
+          { L: "L=6", winner: "ch3 shipped", tone: "badge-ok", note: "Exact + leads stock and omlx." },
+          { L: "L=7", winner: "ch3 shipped", tone: "badge-ok", note: "Exact + leads stock and omlx." }
+        ]
+      }
+    };
+
+    const MEM_DATA = [
+      { model: "Gemma 4 31B", naive: 16.25, shared: 7.77 },
+      { model: "Qwen 3.8 27B", naive: 9.15, shared: 2.37 },
+      { model: "Gemma 4 26B-A4B", naive: 4.06, shared: 1.94 },
+      { model: "Qwen 4 35B-A3B", naive: 3.39, shared: 0.92 },
+      { model: "Muse-Glimmer 30B", naive: 2.23, shared: 0.86 },
+      { model: "Mistral 5 Nano 95B", naive: 1.46, shared: 0.40 }
+    ];
+
+    const FE_DATA = [
+      { name: "loom/index.js", lines: 2755, split: true },
+      { name: "presets/index.js", lines: 2391, split: true },
+      { name: "anatomy/index.js", lines: 2270, split: true },
+      { name: "chat/index.js", lines: 2037, split: false },
+      { name: "model-config.js", lines: 1443, split: true },
+      { name: "preset-bar.js", lines: 1180, split: false },
+      { name: "audio/index.js", lines: 1136, split: false },
+      { name: "perf/index.js", lines: 933, split: false },
+      { name: "embeddings/index.js", lines: 744, split: false },
+      { name: "models/index.js", lines: 695, split: false }
+    ];
+
+    const BUGS = [
+      { sev: "high", area: "gemma4/language.py:1091", finding: "chunked_prefill_policy skips bidirectional vision when audio is present, but _make_masks still enables it (E2B/E4B).", fix: "Extract one shared _uses_bidirectional_vision helper after checking HF modeling_gemma4.py." },
+      { sev: "high", area: "gemma4/language.py:870", finding: "_ExactGemma4Verifier drops per_layer_inputs when exact_speculative_verify=True (E2B/E4B only).", fix: "Forward per_layer_inputs into _EXACT_VERIFIER and model.layers; add 2-layer parity test." },
+      { sev: "high", area: "convert_mlx.py / qwen3_5/model.py:67", finding: "model.sanitize() intentionally strips mtp.* before convert_mlx partitions model-mtp.safetensors.", fix: "Stash raw mtp.* keys before model.sanitize() inside convert_mlx.py." },
+      { sev: "high", area: "providers/common/layer_cd.py:264", finding: "_project_captured_hidden omits Muse 1.5 output_multiplier before softcap=20.0.", fix: "Replace hand-copied head block with lm.speculative_logits_from_hidden(h_last); prune dead mlx-vlm names." },
+      { sev: "high", area: "providers/common/loop_cd.py", finding: "Dead code post-mlx-vlm removal (only matches inkling2_loop*, not in native registry).", fix: "Delete module + add loop_contrast to _reject_retired_fields_payload (422) and scrub presets." },
+      { sev: "medium", area: "linear_kernels.py:165", finding: "pad4 hardcodes min_rows=4; non-Ultra gen 13/14 uses 3, NAX non-4b uses 6.", fix: "Add qmv_mma_min_rows(bits, mode) in capabilities.py." },
+      { sev: "medium", area: "scripts/_quant_ops.py:203", finding: "compressed-tensors pack_factor uses 32 // num_bits; 3/5/6-bit unverified against installed compressed_tensors.", fix: "Confirm compressed_tensors.pack_to_int32 source or fail closed on 3/5/6-bit." },
+      { sev: "medium", area: "llama-server adaptive_p", finding: "Silently ignored unless 'adaptive_p' is in samplers array; disables greedy at temp==0.0 if included.", fix: "Emit explicit samplers array ONLY when adaptive_target >= 0 and temperature > 0." },
+      { sev: "medium", area: "scripts/_quant_ops.py:428", finding: "Does not warn when fused NVFP4 sibling projections carry divergent weight_global_scale values.", fix: "Check against _SIBLING_FUSION_GROUPS." },
+      { sev: "landmine", area: "models/_primitives/rope.py:671", finding: "_run_mrope_kernel omits mx.contiguous(position_ids) on zero-stride mx.broadcast_to views (B>1 alias/OOB risk).", fix: "Add mx.contiguous(position_ids) guard before flat indexing." },
+      { sev: "landmine", area: "models/qwen4/language.py:718,2060", finding: "rope_deltas slices instead of tiling when < batch_size; Qwen4SparseMoeBlock blocks x.shape[0] != 1.", fix: "Tile delta to (batch_size, 1) and relax MoE guard (fused kernel handles B*T <= 16)." },
+      { sev: "landmine", area: "models/_primitives/caches.py:1433", finding: "QSAKVCache stores 3D MRoPE index_position_ids as (3, B, S) — batch dim is axis 1, not axis 0.", fix: "Tile axis 1 for 3D index_position_ids inside fork_cache()." },
+      { sev: "landmine", area: "linear_kernels.py:169,211", finding: "pad4 checks x.shape[0]==1 && x.shape[1] in (2,3); misses B=2,3 with T=1 (and doesn't wrap standalone o/down_proj).", fix: "Generalize to M = B*T in (2,3); lower priority if MTP crossover gates B >= 4." }
+    ];
+
+    const CITATIONS = [
+      { id: "arXiv:2611.10649", cat: "quant", title: "MACaQ Flip-Refinement", note: "AAAI '27 (Huawei CSL). Shrunk Gram H + 3·diag(H) coordinate-descent code flips in _quant_ops.py.", url: "https://arxiv.org/abs/2611.10649" },
+      { id: "arXiv:2607.24377", cat: "quant", title: "MXFP4 Universal Optimal Scaling", note: "ceil_x divisor c=7.25 evaluated in BF16 for data-free E8M0 exponents.", url: "https://arxiv.org/abs/2607.24377" },
+      { id: "arXiv:2504.19874", cat: "quant", title: "TurboQuant KV Cache", note: "Google Research rotated Lloyd-Max 2–4b KV quantization (parked for extreme context).", url: "https://arxiv.org/abs/2504.19874" },
+      { id: "arXiv:2606.00206", cat: "quant", title: "OverthinkPenalizer", note: "Non-equivalent to logit bias under Gemma 4 softcap=30.0.", url: "https://arxiv.org/abs/2606.00206" },
+      { id: "arXiv:2501.01005", cat: "batch", title: "Cascade / Split-Context LSE Merge", note: "§2.2 exact FP32 online softmax combination used by vLLM merge_attn_states & Wave 3 plan.", url: "https://arxiv.org/abs/2501.01005" },
+      { id: "arXiv:2403.10444", cat: "batch", title: "Lossless Block Verification", note: "Sun et al. speculative verification used in SpeculativeSession / DFlashSession.", url: "https://arxiv.org/abs/2403.10444" },
+      { id: "arXiv:2407.01082", cat: "sampling", title: "Min-P Sampling", note: "Dynamic relative truncation threshold (temp-first in Heylook fast_sampling.py).", url: "https://arxiv.org/abs/2407.01082" },
+      { id: "arXiv:2411.07641", cat: "sampling", title: "Top-nσ Sampling", note: "ACL 2025. Temperature-invariant logit-space max − n·σ cutoff.", url: "https://arxiv.org/abs/2411.07641" },
+      { id: "arXiv:2503.24370", cat: "sampling", title: "Thinking Intervention", note: "Wu et al. (Mar 2025). In-thought token steering beats input-only prompts.", url: "https://arxiv.org/abs/2503.24370" },
+      { id: "arXiv:2510.12063", cat: "sampling", title: "ThinkPilot", note: "Oct 2025. Short token-0 think-prefixes steer efficiency & alignment training-free.", url: "https://arxiv.org/abs/2510.12063" },
+      { id: "arXiv:2506.19143", cat: "sampling", title: "Thought Anchors", note: "Macar et al. (Jun 2025). Early CoT sentences causally steer the trajectory.", url: "https://arxiv.org/abs/2506.19143" },
+      { id: "arXiv:2510.01171", cat: "sampling", title: "Verbalized Sampling", note: "Zhang et al. (ICML 2026). Tail-candidate ideation diversity paper cited in template-sampling-diversity.md.", url: "https://arxiv.org/abs/2510.01171" },
+      { id: "arXiv:2510.15061", cat: "sampling", title: "Antislop / FTPO", note: "Paech et al. (ICLR 2026). Non-thinking creative diversity context.", url: "https://arxiv.org/abs/2510.15061" },
+      { id: "arXiv:2602.04896", cat: "sampling", title: "Steering Externalities", note: "Xiong et al. (Feb 2026). Why unconstrained steering stays inside apps/steering-lab/.", url: "https://arxiv.org/abs/2602.04896" },
+      { id: "arXiv:2612.02436", cat: "sampling", title: "When Budget Forcing Fails", note: "Dec 2026. Forced 'Wait' appends add noise vs clean token caps.", url: "https://arxiv.org/abs/2612.02436" },
+      { id: "llm-compressor", cat: "quant", title: "vllm-project/llm-compressor", note: "compressed-tensors, AutoRound, SpinQuant, ceil_x observer (local coderef 6bb3b356b).", url: "https://github.com/vllm-project/llm-compressor" },
+      { id: "SGLang", cat: "batch", title: "sgl-project/sglang", note: "RadixAttention, #51615/#51718 Gemma4 pooling, #52081 DFlash unscaled embeds (a879a02165).", url: "https://github.com/sgl-project/sglang" },
+      { id: "vLLM Docs", cat: "batch", title: "vLLM v1 Quant & Attention", note: "merge_attn_states, PR #37112 thinking_token_budget, vllm-metal #1576.", url: "https://docs.vllm.ai" },
+      { id: "MLX #2118..#5195", cat: "batch", title: "ml-explore/mlx PRs (0.34.0)", note: "#2118 stream leak, #4294 sdpa_decode, #4860/#5100 qmv_mma, #5006 WHT FP32, #5155, #5182, #5195.", url: "https://github.com/ml-explore/mlx" },
+      { id: "llama.cpp PRs", cat: "sampling", title: "ggml-org/llama.cpp (b13524)", note: "#17927/#25830 Adaptive-P, #18675/#21551 PEG autoparser, #22645 Top-nσ, #25961/#28356 budget.", url: "https://github.com/ggml-org/llama.cpp" },
+      { id: "HF #46561 / #35433", cat: "sampling", title: "transformers Template Issues", note: "Gemma 4 empty-thought regex breaks (#46561) and continue_final_message drift (#35433/#40687).", url: "https://github.com/huggingface/transformers" }
+    ];
+
+    // ---- Theme Toggle ----
+    const THEME_ORDER = ["auto", "light", "dark"];
+    let themeIdx = 0;
+    const themeBtn = document.getElementById("theme-toggle");
+    function applyTheme(mode) {
+      if (mode === "auto") document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", mode);
+      themeBtn.textContent = "Theme: " + mode[0].toUpperCase() + mode.slice(1);
+    }
+    themeBtn.addEventListener("click", () => {
+      themeIdx = (themeIdx + 1) % THEME_ORDER.length;
+      applyTheme(THEME_ORDER[themeIdx]);
+    });
+
+    // ---- Tab Switching ----
+    function switchTab(tabId) {
+      document.querySelectorAll(".tab-btn").forEach(btn => {
+        btn.setAttribute("aria-selected", btn.dataset.tab === tabId ? "true" : "false");
+      });
+      document.querySelectorAll("section[id^='tab-']").forEach(sec => {
+        sec.classList.toggle("hidden", sec.id !== "tab-" + tabId);
+      });
+    }
+    document.querySelectorAll(".tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+    document.querySelectorAll(".track-node").forEach(node => {
+      node.addEventListener("click", () => switchTab(node.dataset.jump));
+    });
+
+    // ---- Copy Index Path ----
+    const copyBtn = document.getElementById("copy-index-btn");
+    copyBtn.addEventListener("click", () => {
+      navigator.clipboard?.writeText("docs/project/2026-12-20_research_and_plans_index.md").catch(() => {});
+      const prev = copyBtn.textContent;
+      copyBtn.textContent = "Copied!";
+      setTimeout(() => { copyBtn.textContent = prev; }, 1200);
+    });
+
+    // ---- Tour Stepper ----
+    let tourIdx = 0;
+    const tourDots = document.getElementById("tour-dots");
+    TOUR_STEPS.forEach((_, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "step-dot";
+      b.textContent = String(i + 1);
+      b.addEventListener("click", () => { tourIdx = i; renderTour(); });
+      tourDots.appendChild(b);
+    });
+    function renderTour() {
+      const s = TOUR_STEPS[tourIdx];
+      const badge = document.getElementById("tour-badge");
+      badge.textContent = s.badge;
+      badge.style.background = "color-mix(in srgb, " + s.color + " 18%, transparent)";
+      badge.style.color = s.color;
+      document.getElementById("tour-title").textContent = s.title;
+      document.getElementById("tour-body").textContent = s.body;
+      const linksEl = document.getElementById("tour-links");
+      linksEl.innerHTML = "";
+      s.links.forEach(item => {
+        if (item.href) {
+          const a = document.createElement("a");
+          a.href = item.href;
+          a.className = "chip";
+          a.textContent = item.label;
+          linksEl.appendChild(a);
+        } else {
+          const span = document.createElement("span");
+          span.className = "chip";
+          span.textContent = item.label;
+          linksEl.appendChild(span);
+        }
+      });
+      const jump = document.createElement("button");
+      jump.type = "button";
+      jump.className = "pill-btn";
+      jump.style.borderColor = "var(--primary)";
+      jump.style.color = "var(--link)";
+      jump.textContent = "Open tab →";
+      jump.addEventListener("click", () => switchTab(s.jump));
+      linksEl.appendChild(jump);
+
+      document.getElementById("tour-counter").textContent = "Step " + (tourIdx + 1) + " of " + TOUR_STEPS.length;
+      document.getElementById("tour-prev").disabled = tourIdx === 0;
+      document.getElementById("tour-next").textContent = tourIdx === TOUR_STEPS.length - 1 ? "Restart ↺" : "Next →";
+      Array.from(tourDots.children).forEach((dot, i) => {
+        dot.dataset.active = i === tourIdx ? "true" : "false";
+        dot.dataset.done = i < tourIdx ? "true" : "false";
+      });
+    }
+    document.getElementById("tour-prev").addEventListener("click", () => { if (tourIdx > 0) { tourIdx--; renderTour(); } });
+    document.getElementById("tour-next").addEventListener("click", () => { tourIdx = (tourIdx + 1) % TOUR_STEPS.length; renderTour(); });
+    renderTour();
+
+    // ---- Docs Grid ----
+    function renderDocs(filter = "all") {
+      const grid = document.getElementById("doc-grid");
+      grid.innerHTML = "";
+      DOCS.filter(d => filter === "all" || d.type === filter).forEach(d => {
+        const card = document.createElement("div");
+        card.className = "subcard stack-sm";
+        const color = d.type === "active" ? "var(--chart-1)" : d.type === "permanent" ? "var(--success)" : d.type === "local" ? "var(--warning)" : "var(--fg-muted)";
+        const top = document.createElement("div");
+        top.className = "card-head";
+        const b = document.createElement("span");
+        b.className = "badge";
+        b.style.background = "color-mix(in srgb, " + color + " 18%, transparent)";
+        b.style.color = color;
+        b.textContent = d.badge;
+        const meta = document.createElement("span");
+        meta.className = "xs mono muted";
+        meta.textContent = d.commit;
+        top.append(b, meta);
+        const pathEl = d.href ? document.createElement("a") : document.createElement("div");
+        if (d.href) pathEl.href = d.href;
+        pathEl.className = "xs mono";
+        pathEl.style.fontWeight = "600";
+        pathEl.style.wordBreak = "break-all";
+        pathEl.style.color = d.href ? "var(--link)" : "var(--code-fg)";
+        pathEl.textContent = d.path;
+        const desc = document.createElement("p");
+        desc.className = "xs muted";
+        desc.style.margin = "0";
+        desc.textContent = d.desc;
+        card.append(top, pathEl, desc);
+        grid.appendChild(card);
+      });
+    }
+    document.querySelectorAll("#doc-filters button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#doc-filters button").forEach(b => b.setAttribute("aria-pressed", "false"));
+        btn.setAttribute("aria-pressed", "true");
+        renderDocs(btn.dataset.filter);
+      });
+    });
+    renderDocs();
+
+    // ---- Timeline ----
+    document.getElementById("tl-heading").textContent = "2026-12-20 Commit Spine (" + TIMELINE.length + " Entries)";
+    const TRACK_COLORS = { quant: "var(--success)", templates: "var(--chart-1)", frontend: "var(--chart-3)", batch: "var(--chart-2)" };
+    function renderTimeline(track = "all") {
+      const list = document.getElementById("timeline-list");
+      list.innerHTML = "";
+      TIMELINE.filter(t => track === "all" || t.track === track).forEach(t => {
+        const row = document.createElement("div");
+        row.className = "timeline-row";
+        const left = document.createElement("div");
+        left.className = "tl-left";
+        const dot = document.createElement("span");
+        dot.className = "dot";
+        dot.style.background = TRACK_COLORS[t.track];
+        const ver = document.createElement("span");
+        ver.className = "tl-ver";
+        ver.textContent = t.ver;
+        const sha = document.createElement("code");
+        sha.className = "muted";
+        sha.textContent = t.sha;
+        left.append(dot, ver, sha);
+        const msg = document.createElement("span");
+        msg.className = "muted";
+        msg.textContent = t.text;
+        row.append(left, msg);
+        list.appendChild(row);
+      });
+    }
+    document.querySelectorAll("#tl-filters button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#tl-filters button").forEach(b => b.setAttribute("aria-pressed", "false"));
+        btn.setAttribute("aria-pressed", "true");
+        renderTimeline(btn.dataset.track);
+      });
+    });
+    renderTimeline();
+
+    // ---- Qualitative KL Ladder ----
+    (function renderKLLadder() {
+      const root = document.getElementById("kl-ladder");
+      KL_LADDER.forEach(item => {
+        const box = document.createElement("div");
+        box.className = "subcard";
+        const head = document.createElement("div");
+        head.className = "card-head";
+        const lbl = document.createElement("strong");
+        lbl.className = "xs";
+        lbl.textContent = item.label;
+        const b = document.createElement("span");
+        b.className = "badge " + item.badge;
+        b.textContent = item.rank;
+        head.append(lbl, b);
+        const note = document.createElement("p");
+        note.className = "xs muted";
+        note.style.margin = "5px 0 0";
+        note.textContent = item.note;
+        box.append(head, note);
+        root.appendChild(box);
+      });
+    })();
+
+    // ---- Interactive D=512 SDPA Regime Matrix ----
+    function renderSDPARegimes(ctx) {
+      const data = SDPA_REGIMES[ctx];
+      const root = document.getElementById("sdpa-regimes");
+      root.innerHTML = "";
+      data.cells.forEach(c => {
+        const card = document.createElement("div");
+        card.className = "subcard stack-sm";
+        const l = document.createElement("div");
+        l.className = "mono sm";
+        l.style.fontWeight = "700";
+        l.textContent = c.L;
+        const b = document.createElement("span");
+        b.className = "badge " + c.tone;
+        b.textContent = c.winner;
+        const n = document.createElement("div");
+        n.className = "xs muted";
+        n.textContent = c.note;
+        card.append(l, b, n);
+        root.appendChild(card);
+      });
+      document.getElementById("sdpa-note").textContent = data.summary + " Full timings: internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md & data/perf/ab_gemma-4-31B-it-qat-4bit-g32_d512_chunk_20261220.json.";
+    }
+    document.querySelectorAll("#ctx-buttons button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#ctx-buttons button").forEach(b => b.setAttribute("aria-pressed", "false"));
+        btn.setAttribute("aria-pressed", "true");
+        renderSDPARegimes(Number(btn.dataset.ctx));
+      });
+    });
+    renderSDPARegimes(16384);
+
+    // ---- SVG Helper ----
+    function svgEl(tag, attrs = {}) {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, String(v)));
+      return el;
+    }
+
+    // ---- Batch Dispatch Explorer ----
+    function dispatchInfo(B) {
+      if (B === 1) {
+        return {
+          kernel: "affine_qmv_fast",
+          tile: "grid=(1, N/8, 1) · tg=(32, 2, 1)",
+          fill: 100,
+          color: "var(--success)",
+          moe: "run_fused_*_moe (1 slot/row, optimal B=1)",
+          gdn: "seq_gated_delta: grid=(32, Dv, Hv)",
+          note: "Optimal single-stream path (b1_runner.py + MTP/DFlash). Zero batch overhead — keep untouched."
+        };
+      }
+      if (B === 2 || B === 3) {
+        return {
+          kernel: "affine_qmv_fast (DEAD ZONE!)",
+          tile: "grid=(" + B + ", N/8, 1) · NO qmv_wide on gen 14",
+          fill: Math.round((B / 8) * 100),
+          color: "var(--error)",
+          moe: "run_fused_*_moe works; stock gather_qmm_rhs stays off",
+          gdn: "seq_gated_delta: grid=(32, Dv, " + B + "*Hv) — clean",
+          note: "Dead zone on GPU gen 14: use_qmv_wide is disabled for affine on gen < 15, so B=2,3 re-reads weights " + B + "×. Pad M=2,3 → 4 to enter affine_qmv_mma — or run sequential B=1 MTP when drafter is paired."
+        };
+      }
+      if (B >= 4 && B <= 8) {
+        const fill = Math.round((B / 8) * 100);
+        return {
+          kernel: "affine_qmv_mma (TM=1, BN=32)",
+          tile: "grid=(N/32, 1, 1) · wk=4 · 8-row MMA frag",
+          fill,
+          color: B === 8 ? "var(--success)" : "var(--chart-1)",
+          moe: "run_fused_gemma4_moe (≤8) & run_fused_qwen4_moe (≤16) active",
+          gdn: "seq_gated_delta: grid=(32, Dv, " + B + "*Hv) — parallelizes cleanly",
+          note: B === 8
+            ? "PEAK SWEET SPOT on GPU gen 14: 100% of the 8-row MMA tile filled with wide BN=32. Weight reads amortized across 8 sibling branches."
+            : "Primary sweet spot (4..8): explicit MMA weight reuse. Filling to B=8 maximizes tile efficiency (" + B + "/8 rows active)."
+        };
+      }
+      const fill = Math.round((B / 16) * 100);
+      return {
+        kernel: "affine_qmv_mma (TM=2, BN=16)",
+        tile: "grid=(N/16, 1, 1) · wk=4 · 16-row MMA frag",
+        fill,
+        color: B === 16 ? "var(--success)" : "var(--chart-2)",
+        moe: B <= 16 ? "run_fused_qwen4_moe (≤16) active; Gemma4 >8 falls back" : "affine_qmm_t_splitk",
+        gdn: "seq_gated_delta: grid=(32, Dv, " + B + "*Hv) — parallelizes cleanly",
+        note: B === 16
+          ? "Secondary peak: 100% of TM=2 (16-row) tile filled, though BN halves from 32 → 16. Note MLX full SDPA loses split-K above B=8."
+          : "TM=2 overrides vector_limit=12 and halves BN from 32 → 16 (" + B + "/16 rows active). Consider B=8 or B=16."
+      };
+    }
+
+    const batchStrip = document.getElementById("batch-strip");
+    for (let i = 1; i <= 16; i++) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "batch-cell";
+      btn.textContent = String(i);
+      btn.dataset.b = String(i);
+      btn.style.background = (i === 2 || i === 3)
+        ? "color-mix(in srgb, var(--error) 22%, transparent)"
+        : (i === 8 || i === 16)
+          ? "color-mix(in srgb, var(--success) 24%, transparent)"
+          : "var(--surface-alt)";
+      btn.addEventListener("click", () => {
+        document.getElementById("batch-slider").value = String(i);
+        updateBatch(i);
+      });
+      batchStrip.appendChild(btn);
+    }
+
+    function updateBatch(B) {
+      document.getElementById("batch-val").textContent = String(B);
+      const info = dispatchInfo(B);
+      document.getElementById("disp-kernel").textContent = info.kernel;
+      document.getElementById("disp-tile").textContent = info.tile;
+      const bar = document.getElementById("disp-bar");
+      bar.style.width = info.fill + "%";
+      bar.style.background = info.color;
+      document.getElementById("disp-fill-label").textContent = info.fill + "% fragment fill";
+      document.getElementById("disp-moe").textContent = info.moe;
+      document.getElementById("disp-gdn").textContent = info.gdn;
+      const callout = document.getElementById("disp-callout");
+      callout.textContent = info.note;
+      callout.style.borderColor = info.color;
+      callout.style.background = "color-mix(in srgb, " + info.color + " 10%, transparent)";
+      Array.from(batchStrip.children).forEach(el => {
+        el.style.outline = Number(el.dataset.b) === B ? "2px solid var(--primary)" : "none";
+      });
+    }
+    document.getElementById("batch-slider").addEventListener("input", e => updateBatch(Number(e.target.value)));
+    updateBatch(8);
+
+    // ---- Analytical Memory Chart ----
+    (function renderMemChart() {
+      const svg = svgEl("svg", { viewBox: "0 0 560 240", class: "diagram", style: "min-width:440px", role: "img", "aria-label": "Analytical cache fork memory comparison" });
+      [
+        { name: "Wave 1: 8× Full Copy", color: "var(--chart-4)", x: 155 },
+        { name: "Wave 3: Shared Prefix", color: "var(--chart-1)", x: 330 }
+      ].forEach(lg => {
+        svg.appendChild(svgEl("rect", { x: lg.x, y: 4, width: 12, height: 12, rx: 3, fill: lg.color }));
+        const t = svgEl("text", { x: lg.x + 18, y: 14, fill: "var(--fg-muted)", "font-size": "12" });
+        t.textContent = lg.name;
+        svg.appendChild(t);
+      });
+      const x0 = 152, maxW = 280, maxG = 17;
+      MEM_DATA.forEach((m, i) => {
+        const y = 30 + i * 34;
+        const lbl = svgEl("text", { x: x0 - 8, y: y + 17, "text-anchor": "end", fill: "var(--fg)", "font-size": "12" });
+        lbl.textContent = m.model;
+        svg.appendChild(lbl);
+        const w1 = Math.max(4, (m.naive / maxG) * maxW);
+        const w2 = Math.max(4, (m.shared / maxG) * maxW);
+        svg.appendChild(svgEl("rect", { x: x0, y, width: w1, height: 11, rx: 3, fill: "var(--chart-4)" }));
+        svg.appendChild(svgEl("rect", { x: x0, y: y + 13, width: w2, height: 11, rx: 3, fill: "var(--chart-1)" }));
+        const txt = svgEl("text", { x: x0 + w1 + 6, y: y + 15, fill: "var(--fg-muted)", "font-size": "12", "font-family": "monospace" });
+        txt.textContent = m.naive.toFixed(2) + " → " + m.shared.toFixed(2) + "G";
+        svg.appendChild(txt);
+      });
+      document.getElementById("mem-chart").appendChild(svg);
+    })();
+
+    // ---- Frontend Size Chart ----
+    (function renderFEChart() {
+      const svg = svgEl("svg", { viewBox: "0 0 820 300", class: "diagram", style: "min-width:600px", role: "img", "aria-label": "Frontend JS file sizes" });
+      const x0 = 172, maxW = 540, maxL = 2900;
+      const ceilX = x0 + (700 / maxL) * maxW;
+      svg.appendChild(svgEl("line", { x1: ceilX, y1: 10, x2: ceilX, y2: 282, stroke: "var(--success)", "stroke-width": 1.5, "stroke-dasharray": "5,4" }));
+      const ct = svgEl("text", { x: ceilX + 5, y: 294, fill: "var(--success)", "font-size": "12" });
+      ct.textContent = "~700-line soft ceiling";
+      svg.appendChild(ct);
+
+      FE_DATA.forEach((f, i) => {
+        const y = 14 + i * 26;
+        const lbl = svgEl("text", { x: x0 - 10, y: y + 15, "text-anchor": "end", fill: "var(--fg)", "font-size": "12", "font-family": "monospace" });
+        lbl.textContent = f.name;
+        svg.appendChild(lbl);
+        const bw = (f.lines / maxL) * maxW;
+        svg.appendChild(svgEl("rect", { x: x0, y, width: bw, height: 18, rx: 4, fill: f.split ? "var(--chart-3)" : "var(--chart-2)" }));
+        const vt = svgEl("text", { x: x0 + bw + 8, y: y + 14, fill: "var(--fg-muted)", "font-size": "12", "font-family": "monospace" });
+        vt.textContent = f.lines + (f.split ? "  (Wave 3 required)" : "  (opportunistic)");
+        svg.appendChild(vt);
+      });
+      document.getElementById("fe-chart").appendChild(svg);
+    })();
+
+    // ---- Bugs Table ----
+    function renderBugs(sev = "all") {
+      const tb = document.getElementById("bug-tbody");
+      tb.innerHTML = "";
+      BUGS.filter(b => sev === "all" || b.sev === sev).forEach(b => {
+        const tr = document.createElement("tr");
+        const c = b.sev === "high" ? "var(--error)" : b.sev === "medium" ? "var(--warning)" : "var(--chart-2)";
+        const td1 = document.createElement("td");
+        td1.style.whiteSpace = "nowrap";
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.style.textTransform = "uppercase";
+        badge.style.background = "color-mix(in srgb, " + c + " 18%, transparent)";
+        badge.style.color = c;
+        badge.textContent = b.sev === "landmine" ? "B>1" : b.sev;
+        td1.appendChild(badge);
+        const td2 = document.createElement("td");
+        td2.className = "mono";
+        td2.style.color = "var(--code-fg)";
+        td2.style.whiteSpace = "nowrap";
+        td2.textContent = b.area;
+        const td3 = document.createElement("td");
+        td3.textContent = b.finding;
+        const td4 = document.createElement("td");
+        td4.className = "muted";
+        td4.textContent = b.fix;
+        tr.append(td1, td2, td3, td4);
+        tb.appendChild(tr);
+      });
+    }
+    document.querySelectorAll("#bug-filters button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#bug-filters button").forEach(b => b.setAttribute("aria-pressed", "false"));
+        btn.setAttribute("aria-pressed", "true");
+        renderBugs(btn.dataset.sev);
+      });
+    });
+    renderBugs();
+
+    // ---- Citations Grid ----
+    let citeCat = "all";
+    function renderCitations() {
+      const q = document.getElementById("cite-search").value.trim().toLowerCase();
+      const grid = document.getElementById("cite-grid");
+      grid.innerHTML = "";
+      CITATIONS.filter(c => {
+        if (citeCat !== "all" && c.cat !== citeCat) return false;
+        if (!q) return true;
+        return (c.id + " " + c.title + " " + c.note).toLowerCase().includes(q);
+      }).forEach(c => {
+        const a = document.createElement("a");
+        a.href = c.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.className = "cite-card stack-sm";
+        const top = document.createElement("div");
+        top.className = "cite-top";
+        const idEl = document.createElement("span");
+        idEl.className = "xs mono";
+        idEl.style.fontWeight = "700";
+        idEl.style.color = "var(--link)";
+        idEl.textContent = c.id;
+        const catEl = document.createElement("span");
+        catEl.className = "xs muted";
+        catEl.style.textTransform = "capitalize";
+        catEl.textContent = c.cat;
+        top.append(idEl, catEl);
+        const title = document.createElement("div");
+        title.className = "xs";
+        title.style.fontWeight = "600";
+        title.textContent = c.title;
+        const note = document.createElement("p");
+        note.className = "xs muted";
+        note.style.margin = "0";
+        note.textContent = c.note;
+        a.append(top, title, note);
+        grid.appendChild(a);
+      });
+    }
+    document.getElementById("cite-search").addEventListener("input", renderCitations);
+    document.querySelectorAll("#cite-cats button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#cite-cats button").forEach(b => b.setAttribute("aria-pressed", "false"));
+        btn.setAttribute("aria-pressed", "true");
+        citeCat = btn.dataset.cat;
+        renderCitations();
+      });
+    });
+    renderCitations();
+  </script>
+</body>
+</html>
