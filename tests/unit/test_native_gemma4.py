@@ -796,3 +796,68 @@ def test_gemma4_drafter_swa_mask_and_slice_keep_full_window():
     assert mask_tail[0, 0, 0, 4].item() == 0.0
 
 
+def test_d512_verify_chunk_parity_and_offswitch(monkeypatch):
+    from heylook_llm.models._primitives import attention as attn_mod
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal required")
+    monkeypatch.setattr(attn_mod, "apple_gpu_generation", lambda: 14)
+
+    mx.random.seed(0)
+    k = mx.random.normal((1, 4, 256, 512), dtype=mx.bfloat16)
+    v = mx.random.normal((1, 4, 256, 512), dtype=mx.bfloat16)
+    for q_len in (4, 5, 6, 7):
+        monkeypatch.delenv("HEYLOOK_D512_VERIFY_CHUNK", raising=False)
+        q = mx.random.normal((1, 32, q_len, 512), dtype=mx.bfloat16)
+        assert attn_mod._d512_verify_chunk_size(q, k, v, "causal", None, None) == 3
+        assert (
+            attn_mod._d512_verify_chunk_size(q, k, v, "causal", None, 1024) is None
+        )
+
+        qf = q.astype(mx.float32).reshape(1, 4, 8, q_len, 512)
+        kf = k.astype(mx.float32)[:, :, None, :, :]
+        vf = v.astype(mx.float32)[:, :, None, :, :]
+        scores = mx.matmul(qf, kf.transpose(0, 1, 2, 4, 3))
+        qi = mx.arange(256 - q_len, 256)[:, None]
+        ki = mx.arange(256)[None, :]
+        scores = mx.where((ki <= qi)[None, None, None, :, :], scores, -1e9)
+        ref = mx.matmul(mx.softmax(scores, axis=-1), vf).reshape(1, 32, q_len, 512)
+
+        monkeypatch.delenv("HEYLOOK_D512_VERIFY_CHUNK", raising=False)
+        out_chunked = attn_mod.scaled_dot_product_attention(
+            q, k, v, scale=1.0, mask="causal"
+        ).astype(mx.float32)
+        out_f32 = attn_mod.scaled_dot_product_attention(
+            q.astype(mx.float32),
+            k.astype(mx.float32),
+            v.astype(mx.float32),
+            scale=1.0,
+            mask="causal",
+        )
+        assert float(mx.max(mx.abs(out_f32 - ref)).item()) < 1e-3, f"L={q_len} f32 mismatch"
+        # PyPI MLX 0.33.0 lacks #5155 and uses unfused BF16 at ctx=256.
+        if tuple(int(p) for p in mx.__version__.split(".")[:2]) >= (0, 34):
+            max_err = float(mx.max(mx.abs(out_chunked - ref)).item())
+            assert max_err < 0.03, f"L={q_len} max_err={max_err}"
+
+        monkeypatch.setenv("HEYLOOK_D512_VERIFY_CHUNK", "0")
+        assert (
+            attn_mod._d512_verify_chunk_size(q, k, v, "causal", None, None) is None
+        )
+        if q_len == 5:
+            called = []
+            orig_sdpa = mx.fast.scaled_dot_product_attention
+            monkeypatch.setattr(
+                mx.fast,
+                "scaled_dot_product_attention",
+                lambda *a, **kw: (called.append(int(a[0].shape[2])), orig_sdpa(*a, **kw))[1],
+            )
+            _ = attn_mod.scaled_dot_product_attention(q, k, v, scale=1.0, mask="causal")
+            assert called == [5]
+            called.clear()
+            monkeypatch.delenv("HEYLOOK_D512_VERIFY_CHUNK", raising=False)
+            _ = attn_mod.scaled_dot_product_attention(q, k, v, scale=1.0, mask="causal")
+            assert called == [3, 2]
+
+
+

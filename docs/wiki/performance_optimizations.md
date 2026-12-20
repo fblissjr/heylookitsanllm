@@ -109,6 +109,12 @@ A quantized projection does different work at prefill and at decode. At decode (
 - Off-switch `HEYLOOK_DENSE_PREFILL=0`. It runs only on the GPU generations in `DENSE_PREFILL_GPU_GENERATIONS` (`capabilities.apple_gpu_generation`): omlx measured the same route slower than `qmm` on an M3-class GPU, and M5+ has its own `qmm_nax` kernels. Only exact `nn.QuantizedLinear` modules are re-classed; subclasses and wrappers keep their own `__call__`. Code that checks a projection's class must accept `DensePrefillQuantizedLinear` (`isinstance`, or both classes where the exact type matters, as `moe_kernels._quantized_ok` does).
 - Measurement record: `data/perf/ab_gemma-4-31B-it-8bit_dense_prefill_20261220.json` and `internal/log/log_2026-12-20.md` (local, not tracked).
 
+### 2.7. Chunked `D=512` Verify SDPA (`attention.py`)
+On M1/M2-class GPUs (`apple_gpu_generation()` in `(13, 14)`), MLX's `sdpa_vector_2pass` hits a severe threadgroup occupancy/register cliff on `D=512` causal attention when `gqa * q_len` reaches `32` (`1024` threads/threadgroup — e.g. Gemma 4 31B and 26B-A4B at speculative verify width `L=4`), and drops to the unfused BF16 fallback (losing FP32 score/accumulator accuracy) once `gqa * q_len > 32` (`L >= 5`).
+- `models._primitives.attention.scaled_dot_product_attention` chunks unmasked `mask="causal"` `D=512` queries with `4 <= q_len <= 8` (`window_size=None`, `sinks=None`) so each launch keeps `gqa * chunk <= 24` (`chunk=3` at `gqa=8`), slicing keys to `[:k_len - q_len + r1]` to preserve exact end-aligned causal semantics with zero copies, zero syncs, and no custom Metal kernel.
+- Sliding-window layers (`D=256`, `window_size=1024`, `gqa=2`) are intentionally excluded and stay on native MLX `window_size` SDPA, where batched verify is already faster and accurate.
+- Off-switch `HEYLOOK_D512_VERIFY_CHUNK=0`. Measurement record: `data/perf/ab_gemma-4-31B-it-qat-4bit-g32_d512_chunk_20261220.json` and `internal/log/log_2026-12-20.md` (local, not tracked).
+
 ---
 
 ## 3. GGUF / Llama-Server Optimizations

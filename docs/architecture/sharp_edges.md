@@ -49,6 +49,7 @@ to it, so the headings stay stable as anchors.
   [template ladders](#template-ladders), [latency checks](#streaming-latency-checks),
   [MTP rejection sampling and rotating cache](#mtp-rejection-sampling-and-rotating-cache),
   [dense prefill](#dense-prefill-for-quantized-projections-v20536),
+  [D=512 verify SDPA](#d512-verify-width-sdpa-cliff-v20542),
   [Qwen4 verify](#qwen4-hyper-connection-verify),
   [MLX activation & CoT steering hooks (retired)](#mlx-activation--cot-steering-hooks-retired),
   [counted gated work](#gated-work-outside-generate-is-counted-too-v20391)
@@ -2496,6 +2497,30 @@ Gemma 3 checkpoint, measured it slower than `qmm` on an M3-class GPU (coderef/om
 commit 6d4b7d53), and M5+ has dedicated `qmm_nax` kernels; a later generation
 joins `DENSE_PREFILL_GPU_GENERATIONS` only after a `perf_ab` run on one. Records: `internal/log/log_2026-12-20.md`
 and `data/perf/ab_gemma-4-31B-it-8bit_dense_prefill_20261220.json`.
+
+### D=512 verify-width SDPA cliff (v2.0.542)
+
+On MLX `0.34.0` (`applegpu_g14d`), `sdpa_vector_2pass` uses `group_dims=(32, gqa, q_len)`.
+At Gemma 4's global `D=512, gqa=8` geometry, verify width `L=4` fills `1024`
+threads/threadgroup (`32` simdgroups) and collapses sharply relative to `L<=3`
+(especially as context grows past a few thousand tokens), while `L>=5` exceeds
+`has_fused_kernel`'s `32`-row ceiling (`use_split` excludes `D=512`) and falls
+back to unfused BF16 with large rounding error under Gemma 4's `scale=1.0`.
+Chunking `mask="causal"` `D=512` verify queries in
+`models._primitives.attention.scaled_dot_product_attention` so `gqa * chunk <= 24`
+(`chunk=3` at `gqa=8`) stays faster than both stock MLX and `omlx`'s custom
+`gemma4_verify_kernel.py` (`max_rows=2` on gen 14) with zero custom Metal code
+and keeps accuracy within BF16 rounding.
+
+Two traps to avoid repeating: never apply this chunking to `D=256` sliding
+layers (stock native `window_size` SDPA beats looping there), and note that
+`Gemma4AssistantDraftModel` intentionally leaves `prefer_requested_block_size`
+unset so `effective_mtp_block_size` keeps `block_size=4` unless acceptance hits
+the cap-hit threshold (fixed wider blocks regressed short decode in the
+unclamped sweep). On PyPI MLX `0.33.0` without `#5155`, `D=512` at short
+context stays unfused regardless of chunking, so the unit test gates its BF16
+error assertion on MLX `>= 0.34`. Records: `internal/log/log_2026-12-20.md`
+and `data/perf/ab_gemma-4-31B-it-qat-4bit-g32_d512_chunk_20261220.json`.
 
 ## Repo conventions
 

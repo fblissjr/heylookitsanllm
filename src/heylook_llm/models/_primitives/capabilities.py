@@ -251,6 +251,7 @@ def mlx_build_info() -> dict[str, Any]:
 
 
 __all__ = [
+    "apple_gpu_generation",
     "device_is_nax",
     "env_enabled",
     "mlx_build_info",
