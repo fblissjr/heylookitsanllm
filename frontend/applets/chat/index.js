@@ -12,8 +12,9 @@ import { api } from '../../js/api.js';
 import { isSttModel, isTtsModel, createPcmStreamPlayer } from '../../js/audio-client.js';
 import { stopGenerate } from '../../js/streaming.js';
 import {
+  PARAM_META,
   defaultDepthIsOff, defaultOnDepthLevel, isOffDepth,
-  isThinkingOff, documentScopeNote,
+  isThinkingOff, documentScopeNote, unrepresentableNote,
 } from '../../js/settings.js';
 import { buildPrefixSnapshotPanel } from '../../js/model-config.js';
 import { paintPresetChip } from '../../js/preset-bar.js';
@@ -42,7 +43,7 @@ import {
   paintReadout, loadModelNow, switchWarnings, showSwitchWarning,
   clearSwitchWarning, commitModelSwitch, refreshThinkBtn,
   currentModelRow, currentThinking, currentModel, currentThinkingDefault,
-  currentProvider, effectiveThinking,
+  currentProvider, effectiveThinking, thinkingLabelText, currentDecodingSummary,
 } from './model-bar.js';
 
 const DRAFT_PROMPT_KEY = STORAGE_KEYS.CHAT_DRAFT_PROMPT;

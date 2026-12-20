@@ -29,7 +29,7 @@ import {
 } from './runner.js';
 import { renderLeftPane, patchLeftPaneNodesInPlace } from './tree-pane.js';
 import {
-  hasWeaveContent, hasUnsavedWeaveChanges, renderSaveState,
+  hasWeaveContent, hasUnsavedWeaveChanges, markWeaveDirty, renderSaveState,
   exportWeaveJson, refreshSavedWeaves, saveCurrentWeave,
 } from './weaves-io.js';
 import {
@@ -61,6 +61,7 @@ export default createApplet({
       isPhoneViewport: () => isPhoneViewport(ctx),
       shortModelName,
       selectedModelRow: () => selectedModelRow(ctx),
+      caretOffsetInNode,
     };
     s.models = [];
     s.presets = [];

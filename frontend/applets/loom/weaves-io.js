@@ -18,7 +18,7 @@ export function hasUnsavedWeaveChanges(s) {
   return hasWeaveContent(s.weave) && (s.savedWeaveId !== s.weave.id || s.weaveDirty);
 }
 
-function markWeaveDirty(ctx) {
+export function markWeaveDirty(ctx) {
   ctx.state.weaveDirty = true;
   ctx.state.weaveRev = (ctx.state.weaveRev ?? 0) + 1;
   renderSaveState(ctx);

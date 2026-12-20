@@ -127,7 +127,7 @@ export function wireCaptureDialog({ ctx, ref, refreshRuns }) {
       captureModelSel.disabled = true;
 
       try {
-        const data = await fetchJson('/api/applets/anatomy/status');
+        const data = await request('GET', '/api/applets/anatomy/status', undefined, { signal: ctx.signal });
         if (!ctx.alive) return;
         captureModels = Array.isArray(data.resident_mlx_models) ? data.resident_mlx_models : [];
         captureGpuBusy = Boolean(data.gpu_busy);

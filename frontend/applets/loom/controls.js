@@ -2,7 +2,7 @@
 // extracted from applets/loom/index.js.
 
 import { armedConfirm, createEl } from '../../js/utils.js';
-import { nodeText, toggleStar, deleteSubtree, getWeaveStats } from './weave.js';
+import { nodeText, splitNodeAt, toggleStar, deleteSubtree, getWeaveStats } from './weave.js';
 import { availableForkLenses, resolveArmOverride } from './substrates.js';
 
 const SUPPORTS_ANCHOR_POS = typeof CSS !== 'undefined' && CSS.supports?.('position-area: block-end');
@@ -142,7 +142,7 @@ export function renderActionBar(ctx) {
       // Prevent blur so selection inside s.tailEl stays readable on click.
       splitTailBtn.addEventListener('mousedown', (e) => e.preventDefault());
       splitTailBtn.addEventListener('click', () => {
-        const offset = s.tailEl ? caretOffsetInNode(s.tailEl) : null;
+        const offset = s.tailEl ? ctx.loomApi.caretOffsetInNode(s.tailEl) : null;
         if (offset === null) {
           ctx.loomApi.showStatus('Place your cursor inside the active prose to split mid-sentence.');
           return;

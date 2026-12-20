@@ -2,7 +2,7 @@
 // applets/presets/index.js.
 
 import { api } from '../../js/api.js';
-import { createEl, downloadBlob } from '../../js/utils.js';
+import { armedConfirm, createEl, downloadBlob } from '../../js/utils.js';
 import { planImport } from '../../js/preset-io.js';
 
 // ---------------------------------------------------------------------------
@@ -273,7 +273,7 @@ export function openImportDialog(ctx, plan, { source = 'import', assistantText =
         item.incoming.description
           ? createEl('p', { class: 'preset-card__desc muted small' }, [item.incoming.description])
           : null,
-        createEl('div', { class: 'preset-card__knobs muted small' }, [knobSummary(item.incoming.params)]),
+        createEl('div', { class: 'preset-card__knobs muted small' }, [ctx.presetsApi.knobSummary(item.incoming.params)]),
         item.incoming.system_prompt
           ? createEl('div', { class: 'preset-card__prompt' }, [item.incoming.system_prompt])
           : createEl('div', { class: 'preset-card__prompt preset-card__prompt--none' }, [
@@ -497,7 +497,7 @@ function reconcileAppliedPresets(ctx, createdPresets, updatedPresets) {
     s.listEl.append(ctx.presetsApi.buildCard(created));
   }
   ctx.presetsApi.updateToolbar();
-  renderFilterBar(ctx);
+  ctx.presetsApi.renderFilterBar();
   ctx.presetsApi.applyFilter();
 }
 

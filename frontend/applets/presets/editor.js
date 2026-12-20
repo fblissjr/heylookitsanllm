@@ -287,8 +287,7 @@ export function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = fa
     const tags = ctx.presetsApi.parseTagsInput(tagsInput.value);
 
     if ((role === 'base' || role === 'addon') && !promptText) {
-      status(
-        ctx,
+      ctx.presetsApi.status(
         draftMedia.length
           ? 'Add a system prompt (or switch role to Media for reference images only).'
           : 'Add a system prompt.',

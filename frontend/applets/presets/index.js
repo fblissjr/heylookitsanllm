@@ -81,11 +81,13 @@ export default createApplet({
       replaceCard: (preset) => replaceCard(ctx, preset),
       setEditing: (id, on, isDirty) => setEditing(ctx, id, on, isDirty),
       buildCard: (preset) => buildCard(ctx, preset),
+      renderFilterBar: () => renderFilterBar(ctx),
       applyFilter: () => applyFilter(ctx),
       updateToolbar: () => updateToolbar(ctx),
       openImportDialog: (plan, opts) => openImportDialog(ctx, plan, opts),
       parseTagsInput,
       resolveRefLabel,
+      knobSummary,
     };
     s.presets = [];
     s.chatModelId = null;

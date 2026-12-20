@@ -76,9 +76,12 @@ def _js_files(*roots: Path) -> list[Path]:
 
 
 def _strip_comments(source: str) -> str:
-    # Remove /* ... */ and // ... comments without disturbing URLs inside strings.
-    source = re.sub(r"/\*[\s\S]*?\*/", "", source)
-    return re.sub(r"(?<!:)//[^\n]*", "", source)
+    # Single left-to-right pass so `/*` inside a `//` line comment never eats code.
+    return re.sub(
+        r"""/\*[\s\S]*?\*/|(?<!:)//[^\n]*""",
+        lambda m: "\n" * m.group(0).count("\n"),
+        source,
+    )
 
 
 def _extract_call_args(source: str, open_paren_idx: int) -> str:
@@ -208,3 +211,333 @@ def test_frontend_primitives_doc_not_mounted_at_web_root():
         "frontend/PRIMITIVES.md is developer documentation and must not be mounted "
         "in src/heylook_llm/frontend_static.py"
     )
+
+
+_IMPORT_FROM_RE = re.compile(
+    r"""\bimport\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]""",
+)
+_EXPORT_DECL_RE = re.compile(
+    r"""\bexport\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)"""
+)
+_EXPORT_BLOCK_RE = re.compile(
+    r"""\bexport\s*\{([^}]+)\}(?:\s*from\s*['"]([^'"]+)['"])?"""
+)
+_JS_KEYWORDS_AND_BUILTINS = frozenset({
+    "if", "else", "for", "while", "do", "switch", "case", "default", "break",
+    "continue", "return", "throw", "try", "catch", "finally", "new", "delete",
+    "typeof", "void", "in", "of", "instanceof", "await", "async", "yield",
+    "function", "class", "extends", "super", "this", "true", "false", "null",
+    "undefined", "let", "const", "var", "import", "export", "from", "as",
+    "static", "get", "set", "Object", "Array", "Map", "Set", "WeakMap",
+    "WeakSet", "String", "Number", "Boolean", "Symbol", "BigInt", "Math",
+    "Date", "RegExp", "Error", "TypeError", "RangeError", "SyntaxError",
+    "DOMException", "JSON", "Promise", "Reflect", "Proxy", "Intl",
+    "Uint8Array", "Int16Array", "Float32Array", "ArrayBuffer", "DataView",
+    "Blob", "File", "FileReader", "FormData", "URL", "URLSearchParams",
+    "Headers", "Request", "Response", "AbortController", "AbortSignal",
+    "Event", "CustomEvent", "EventTarget", "TextDecoder", "TextEncoder",
+    "ReadableStream", "AudioContext", "AudioWorkletNode", "MediaRecorder",
+    "ClipboardItem", "DataTransfer", "IntersectionObserver", "ResizeObserver",
+    "MutationObserver", "HTMLElement", "HTMLInputElement", "HTMLTextAreaElement",
+    "HTMLSelectElement", "HTMLButtonElement", "HTMLDialogElement", "Element",
+    "Node", "NodeFilter", "DocumentFragment", "Range", "Selection", "DOMParser",
+    "CSS", "window", "document", "navigator", "location", "history", "console",
+    "performance", "crypto", "fetch", "setTimeout", "clearTimeout",
+    "setInterval", "clearInterval", "requestAnimationFrame",
+    "cancelAnimationFrame", "queueMicrotask", "structuredClone", "atob", "btoa",
+    "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI",
+    "parseInt", "parseFloat", "isFinite", "isNaN", "getComputedStyle",
+    "getSelection", "matchMedia", "alert", "confirm", "prompt",
+    "globalThis", "self", "status", "open", "close", "focus", "blur", "print",
+})
+
+
+def _strip_comments_and_strings_keep_tpl_exprs(source: str) -> str:
+    """Strip JS comments and string/template text while preserving `${...}` code."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and source[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n and not (source[i] == "*" and i + 1 < n and source[i + 1] == "/"):
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            out.append(" ")
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            out.append(' "" ')
+            while i < n and source[i] != quote:
+                if source[i] == "\\":
+                    i += 2
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            i += 1
+            continue
+        if ch == "`":
+            i += 1
+            out.append(' "" ')
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == "`":
+                    i += 1
+                    break
+                if source[i] == "$" and i + 1 < n and source[i + 1] == "{":
+                    i += 2
+                    out.append(" ( ")
+                    brace = 1
+                    while i < n and brace > 0:
+                        if source[i] in ("'", '"'):
+                            q = source[i]
+                            i += 1
+                            out.append(' "" ')
+                            while i < n and source[i] != q:
+                                if source[i] == "\\":
+                                    i += 2
+                                else:
+                                    if source[i] == "\n":
+                                        out.append("\n")
+                                    i += 1
+                            i += 1
+                            continue
+                        if source[i] == "{":
+                            brace += 1
+                        elif source[i] == "}":
+                            brace -= 1
+                            if brace == 0:
+                                i += 1
+                                break
+                        out.append(source[i])
+                        i += 1
+                    out.append(" ) ")
+                    continue
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _balanced_parens(source: str, open_idx: int) -> str:
+    """Return text inside balanced parentheses starting at `open_idx`."""
+    depth = 0
+    for idx in range(open_idx, len(source)):
+        ch = source[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return source[open_idx + 1 : idx]
+    return source[open_idx + 1 :]
+
+
+def _exports_of(path: Path, cache: dict[Path, set[str]]) -> set[str]:
+    if path in cache:
+        return cache[path]
+    # Guard against circular re-exports.
+    cache[path] = set()
+    raw = path.read_text(encoding="utf-8")
+    nc = _strip_comments(raw)
+    exports: set[str] = set()
+    for m in _EXPORT_DECL_RE.finditer(nc):
+        exports.add(m.group(1))
+    if re.search(r"\bexport\s+default\b", nc):
+        exports.add("default")
+    for m in _EXPORT_BLOCK_RE.finditer(nc):
+        block, src = m.group(1), m.group(2)
+        for part in block.split(","):
+            clean = part.strip()
+            if not clean:
+                continue
+            as_match = re.match(r"([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)", clean)
+            exports.add(as_match.group(2) if as_match else clean)
+        if src and src.startswith("."):
+            target = (path.parent / src.split("?", 1)[0]).resolve()
+            if target.is_file() and block.strip() == "*":
+                exports.update(_exports_of(target, cache))
+    for m in re.finditer(r"""\bexport\s*\*\s*from\s*['"](\.[^'"]+)['"]""", nc):
+        target = (path.parent / m.group(1).split("?", 1)[0]).resolve()
+        if target.is_file():
+            exports.update(_exports_of(target, cache))
+    cache[path] = exports
+    return exports
+
+
+def _local_declarations(raw: str, stripped: str) -> set[str]:
+    decls: set[str] = set(_JS_KEYWORDS_AND_BUILTINS)
+    nc = _strip_comments(raw)
+    for m in _IMPORT_FROM_RE.finditer(nc):
+        clause = m.group(1).strip()
+        named = re.search(r"\{([\s\S]*?)\}", clause)
+        if named:
+            for part in named.group(1).split(","):
+                clean = part.strip()
+                if not clean:
+                    continue
+                parts = re.split(r"\s+as\s+", clean)
+                decls.add(parts[-1].strip())
+        ns = re.search(r"\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)", clause)
+        if ns:
+            decls.add(ns.group(1))
+        default_m = re.match(r"^([A-Za-z_$][A-Za-z0-9_$]*)", clause)
+        if default_m:
+            decls.add(default_m.group(1))
+    for src in (nc, stripped):
+        for m in re.finditer(r"\b(?:function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)", src):
+            decls.add(m.group(1))
+        for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=", src):
+            decls.add(m.group(1))
+        for m in re.finditer(r"\b(?:const|let|var)\s*(?:\{([\s\S]*?)\}|\[([\s\S]*?)\])\s*=", src):
+            inner = m.group(1) or m.group(2) or ""
+            for ident in re.findall(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", inner):
+                decls.add(ident)
+        for m in re.finditer(r"\bfunction(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(", src):
+            params = _balanced_parens(src, m.end() - 1)
+            for ident in re.findall(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", params):
+                decls.add(ident)
+        for m in re.finditer(r"\bcatch\s*\(([^)]*)\)", src):
+            for ident in re.findall(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", m.group(1)):
+                decls.add(ident)
+        for m in re.finditer(r"(?:\(([^()]*)\)|([A-Za-z_$][A-Za-z0-9_$]*))\s*=>", src):
+            params = m.group(1) or m.group(2) or ""
+            for ident in re.findall(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", params):
+                decls.add(ident)
+        for m in re.finditer(r"^\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{", src, re.M):
+            decls.add(m.group(1))
+    return decls
+
+
+def test_relative_es_imports_resolve_to_declared_exports():
+    export_cache: dict[Path, set[str]] = {}
+    errors: list[str] = []
+    for path in _js_files(FRONTEND / "core", FRONTEND / "js", APPLETS_DIR):
+        rel = path.relative_to(ROOT).as_posix()
+        raw = path.read_text(encoding="utf-8")
+        raw_nc = _strip_comments(raw)
+        for m in _IMPORT_FROM_RE.finditer(raw_nc):
+            clause, spec = m.group(1).strip(), m.group(2)
+            if not spec.startswith("."):
+                continue
+            target = (path.parent / spec.split("?", 1)[0]).resolve()
+            if not target.is_file():
+                errors.append(f"{rel}: missing import target {spec!r}")
+                continue
+            exports = _exports_of(target, export_cache)
+            named = re.search(r"\{([\s\S]*?)\}", clause)
+            if named:
+                for part in named.group(1).split(","):
+                    clean = part.strip()
+                    if not clean:
+                        continue
+                    orig = re.split(r"\s+as\s+", clean)[0].strip()
+                    if orig not in exports:
+                        t_rel = target.relative_to(ROOT).as_posix()
+                        errors.append(f"{rel}: '{orig}' not exported by {t_rel}")
+    assert not errors, "Broken relative ES module imports:\n" + "\n".join(errors)
+
+
+def test_no_undeclared_cross_file_calls_in_frontend():
+    shared_helpers = (
+        FRONTEND / "js" / "utils.js",
+        FRONTEND / "js" / "settings.js",
+        FRONTEND / "js" / "api.js",
+        FRONTEND / "core" / "ui" / "dialog.js",
+        FRONTEND / "core" / "ui" / "model-picker.js",
+        FRONTEND / "core" / "ui" / "knob-help.js",
+    )
+    export_cache: dict[Path, set[str]] = {}
+    shared_exports: set[str] = set()
+    shared_consts: set[str] = set()
+    for sf in shared_helpers:
+        for name in _exports_of(sf, export_cache):
+            if name == "default" or len(name) < 4:
+                continue
+            shared_exports.add(name)
+            if re.fullmatch(r"[A-Z][A-Z0-9_]{3,}", name):
+                shared_consts.add(name)
+
+    violations: list[str] = []
+    files = _js_files(FRONTEND / "core", FRONTEND / "js", APPLETS_DIR)
+
+    # Map each applet directory's top-level function/const symbols so missing
+    # cross-file calls from monolith splits fail even when not exported.
+    dir_defs: dict[Path, set[str]] = {}
+    for path in files:
+        parent = path.parent
+        bucket = dir_defs.setdefault(parent, set())
+        raw = path.read_text(encoding="utf-8")
+        for m in re.finditer(r"^(?:export\s+)?(?:async\s+)?(?:function|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)", raw, re.M):
+            if len(m.group(1)) >= 4:
+                bucket.add(m.group(1))
+
+    # Avoid flagging HTML/CSS tokens inside stripped template/regex fragments.
+    ignored_shared = frozenset({"status", "request", "open", "close"})
+
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        raw = path.read_text(encoding="utf-8")
+        stripped = _strip_comments_and_strings_keep_tpl_exprs(raw)
+        decls = _local_declarations(raw, stripped)
+        sibling_symbols = dir_defs.get(path.parent, set()) | shared_exports
+
+        for line_no, line in enumerate(stripped.splitlines(), start=1):
+            if re.match(r"^\s*(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\)\s*\{", line):
+                continue
+            for m in re.finditer(r"(?<![.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(", line):
+                name = m.group(1)
+                if name in ignored_shared or name in decls:
+                    continue
+                if name in sibling_symbols:
+                    violations.append(f"{rel}:{line_no}: undeclared call '{name}()'")
+            for m in re.finditer(r"(?<![.\w$])([A-Z][A-Z0-9_]{3,})(?!\s*:)", line):
+                name = m.group(1)
+                if name in decls:
+                    continue
+                if name in shared_consts:
+                    violations.append(f"{rel}:{line_no}: undeclared constant '{name}'")
+    assert not violations, (
+        "Undeclared cross-file references detected in frontend/:\n" + "\n".join(violations)
+    )
+
+
+def test_applet_facade_calls_match_defined_keys():
+    facades = (
+        ("presetsApi", APPLETS_DIR / "presets" / "index.js", ("editor.js", "io-dialogs.js", "assist-dialog.js")),
+        ("loomApi", APPLETS_DIR / "loom" / "index.js", ("tree-pane.js", "weaves-io.js", "controls.js")),
+        ("chat", APPLETS_DIR / "chat" / "index.js", ("model-bar.js", "thread.js", "stream.js", "attachments.js", "voice.js")),
+    )
+    errors: list[str] = []
+    for name, def_path, sibling_names in facades:
+        def_src = def_path.read_text(encoding="utf-8")
+        m = re.search(rf"ctx\.{re.escape(name)}\s*=\s*\{{([\s\S]*?)\n\s*\}};", def_src)
+        assert m, f"Could not locate ctx.{name} definition in {def_path.relative_to(ROOT)}"
+        defined = set(re.findall(r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::|,|\()", m.group(1), re.M))
+        for sib_name in sibling_names:
+            sib_path = def_path.parent / sib_name
+            if not sib_path.is_file():
+                continue
+            sib_src = _strip_comments_and_strings_keep_tpl_exprs(sib_path.read_text(encoding="utf-8"))
+            for key in sorted(set(re.findall(rf"\bctx\.{re.escape(name)}\.([A-Za-z_$][A-Za-z0-9_$]*)", sib_src))):
+                if key not in defined:
+                    errors.append(
+                        f"{sib_path.relative_to(ROOT).as_posix()}: ctx.{name}.{key} is not defined in {def_path.name}"
+                    )
+    assert not errors, "Missing applet facade keys:\n" + "\n".join(errors)

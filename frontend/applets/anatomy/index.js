@@ -9,7 +9,7 @@
 import { createApplet } from '../../core/applet.js';
 import { openModalDialog } from '../../core/ui/dialog.js';
 import { request } from '../../js/api.js';
-import { armedConfirm, debounce } from '../../js/utils.js';
+import { armedConfirm, createEl, debounce } from '../../js/utils.js';
 
 import {
   METRICS,
