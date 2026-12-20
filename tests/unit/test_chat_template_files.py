@@ -307,3 +307,42 @@ def test_chat_template_probe_analyzers_flag_leaks_preambles_and_diversity():
     table = mod._format_probe_table([summary])
     assert "01-clean-creative" in table and "reused" in table
 
+
+def test_template_summary_and_preview_reasoning_effort(tmp_path):
+    """`template_sources` populates `summary` from leading Jinja comments and
+    `preview_template` exposes `reasoning_effort_supported`/`values` (excluding
+    off-aliases) while forwarding `reasoning_effort` under the template's depth
+    variable on thinking-on renders."""
+    import json
+
+    from heylook_llm.chat_template_files import preview_template, template_sources, template_summary
+
+    assert template_summary("{#- Muse Glimmer 1.5 -- 01: Clean baseline. -#}\nbody") == "Clean baseline."
+    assert template_summary("{#\n  Template: Google Gemma 4 Canonical Chat Template\n#}\nbody") == "Google Gemma 4 Canonical Chat Template"
+    assert template_summary("no comment here") is None
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4"}))
+    (tmp_path / "chat_template.jinja").write_text("{% for m in messages %}{{ m.content }}{% endfor %}<turn|>")
+    rows = {r["source"]: r for r in template_sources("g4", "mlx", {"model_path": str(tmp_path)}, None)}
+    assert rows["chat_template.jinja"]["summary"] is None
+    assert rows["library: gemma4/01-clean-creative"]["summary"]
+    assert "02-preserve-thinking" not in " ".join(rows)
+
+    depth_tpl = (
+        "{%- set enable_thinking = enable_thinking | default(false) -%}"
+        "{%- set reasoning_strength = reasoning_strength | default('medium', true) -%}"
+        "{%- if enable_thinking and reasoning_strength not in ('off', 'low', 'medium', 'high') %}{{ raise_exception('bad') }}{% endif -%}"
+        "{%- if enable_thinking and reasoning_strength != 'off' %}STRENGTH={{ reasoning_strength }}\n{% endif -%}"
+        "{%- for m in messages %}{{ m.content }}\n{% endfor -%}"
+    )
+    res_auto = preview_template(depth_tpl)
+    assert res_auto["reasoning_effort_supported"] is True
+    assert set(res_auto["reasoning_effort_values"]) == {"low", "medium", "high"}
+    assert "off" not in res_auto["reasoning_effort_values"]
+    assert "STRENGTH=medium" in res_auto["on"]
+    assert "STRENGTH=" not in res_auto["off"]
+
+    res_high = preview_template(depth_tpl, reasoning_effort="high")
+    assert "STRENGTH=high" in res_high["on"]
+    assert "STRENGTH=" not in res_high["off"]
+

@@ -154,6 +154,22 @@ class TestChatTemplateRoutes:
         assert "keeps old thinking" in r_on.json()["badges"]
         assert "Anchor on sound and light" in r_on.json()["on"]
 
+        # Depth selector metadata + reasoning_effort forwarding on preview
+        depth_cand = (
+            "{#- Custom depth test variant -#}\n"
+            "{%- set enable_thinking = enable_thinking | default(false) -%}"
+            "{%- set reasoning_effort = reasoning_effort | default('low', true) -%}"
+            "{%- if enable_thinking and reasoning_effort != 'off' %}EFFORT={{ reasoning_effort }} {% endif -%}"
+            "{% for m in messages %}{{ m.content }}{% endfor %}<end_of_turn>"
+        )
+        r_depth = client.post(preview_url, json={"template": depth_cand, "reasoning_effort": "high"})
+        assert r_depth.status_code == 200, r_depth.text
+        ddata = r_depth.json()
+        assert ddata["reasoning_effort_supported"] is True
+        assert "low" in ddata["reasoning_effort_values"]
+        assert ddata["on"].startswith("EFFORT=high ")
+        assert not ddata["off"].startswith("EFFORT=")
+
         # Unparseable candidate reports `error` cleanly instead of 500
         bad = client.post(preview_url, json={"template": "{% for m in messages %}"})
         assert bad.status_code == 200, bad.text

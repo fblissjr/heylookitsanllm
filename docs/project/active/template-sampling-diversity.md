@@ -123,7 +123,8 @@ Verified against local checkouts (`coderef/mlx-lm` Dec 16 2026, `~/.heylook/llam
 ## Waves
 
 ### Wave 0 — Baseline Live Probe, Vision Parity & Schema Parity Cleanup
-- [ ] Fix pre-existing `tests/unit/test_request_schema_parity.py` parity gap from `v2.0.541` (`preserve_thinking`).
+- [x] Fix pre-existing `tests/unit/test_request_schema_parity.py` parity gap from `v2.0.541` (`preserve_thinking`) — landed in `fdbaadab` (`v2.0.547`).
+- [x] Wire frontend handoff backend hooks (`sources[].summary`, preview `reasoning_effort` + `reasoning_effort_supported`/`reasoning_effort_values`) and prune the 5 redundant `preserve_thinking`-only bundled variants (`22 -> 17`) — `v2.0.548`.
 - [ ] Add `--vision` mode to `scripts/chat_templates.py probe` (reusing synthetic image fixture pattern from `scripts/chain_probe.py`) to verify `h3 image studio`-style `[image, strict instruction]` compliance, marker placement, and `vision_feature_hits`.
 - [ ] Run live `scripts/chat_templates.py probe` (text + `--vision`) on `gemma-4-26B-A4B-it-qat-4bit-g32`, `gemma-4-31B-it-qat-4bit-g32`, `meta-models_Muse-Glimmer-1.5-30B-INT4-mlx`, and `Qwen4-35B-A3B-MLX-8bit`; record OOD verdicts (`04-bare-direct`, `05-bare-minimal`, `04-no-effort-direct`) in `internal/log/`.
 - [ ] **Gate:** `pytest tests/unit/test_request_schema_parity.py tests/unit/test_chat_template_files.py` green + live probe JSON saved under `data/`.
@@ -149,8 +150,9 @@ Verified against local checkouts (`coderef/mlx-lm` Dec 16 2026, `~/.heylook/llam
 - [ ] **Gate:** Unit tests verifying `<think>` bypass + MTP speculative verify parity + `scripts/chat_templates.py probe` before/after diversity delta (`unique_openings`, `distinct_2`, `distinct_3`, preamble rate).
 
 ### Wave 4 — Hygiene Cleanup & Creative Presets
-- [ ] Prune redundant `preserve_thinking`-only bundled variants (if Wave 0 confirms no regressions) and replace header-comment parser arming on direct variants with explicit metadata/non-comment structure where safe across MLX & GGUF.
-- [ ] Add optional `reasoning_effort` selector to `POST /v1/admin/models/{id}/chat-template/preview` UI bar.
+- [x] Prune redundant `preserve_thinking`-only bundled variants (`22 -> 17`) and add `reasoning_effort` selector to `POST /v1/admin/models/{id}/chat-template/preview` — `v2.0.548`.
+- [ ] Replace header-comment parser arming on direct variants with explicit metadata/non-comment structure where safe across MLX & GGUF.
+- [ ] Retire dead `loop_contrast` (`loop_cd.py`, adding `"loop_contrast"` to `_reject_retired_fields_payload` and checking stored presets) and fix `layer_cd.py` via `lm.speculative_logits_from_hidden(h_last)` + pruning 25 dead `mlx-vlm` types.
 - [ ] Ship starter Presets (Verbalized Sampling ideation preset, `h3 image studio` zero-preamble VLM preset, creative anti-slop preset) and optionally prototype Muse `to=commentary` director's-notes variant.
 
 ---

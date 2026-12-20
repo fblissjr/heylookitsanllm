@@ -22,7 +22,7 @@ Line-by-line audit of every control under **Advanced** (`frontend/js/settings.js
 | **`thinking_budget_tokens`** | **Alive** (Gemma 4, Qwen 4/3.8, GGUF; 400-blocked on Muse) | `GracefulThinkingBudgetCriteria` (`thinking_budget.py:323-655`): 85% soft boundary close + `_forced_sequence` in AR and MTP/DFlash. | **Keep & unlock for Muse** via multi-token channel hop. |
 | **`thinking_loop_guard`** | **Alive** (MLX Gemma 4, Qwen 4/3.8; blocked on Muse) | Rolling 12/16-gram loop detector inside `GracefulThinkingBudgetCriteria`. | **Keep & unlock for Muse.** |
 | **`loop_contrast`** (`loop_cd.py`, 521 LOC) | **100% DEAD CODE** | `SUPPORTED_LOOP_MODEL_TYPES` only matches `inkling2_loop` / `inkling2_loop_text` (`loop_cd.py:29-32`). Zero native models in `models/registry.py` are looped, `mlx-vlm` is gone, and no local checkpoints carry `loop_config`. Capability can never activate. | **Delete** (plus dead `loop` Loom lens). |
-| **`layer_contrast` / DoLa** (`layer_cd.py`, 689 LOC) | **Alive on 4/5 native families** (unsupported on Mistral 5; 25+ dead `mlx-vlm` types in allowlist) | **Has a real scaling bug on Muse Glimmer 1.5** and high perf cost (details below). | **Extract `ThinkingPhaseSession`, then retire `layer_cd.py`** (or fix Muse's `output_multiplier` if retaining Loom's `dola` lens). |
+| **`layer_contrast` / DoLa** (`layer_cd.py`, 689 LOC) | **Alive on 4/5 native families** (unsupported on Mistral 5; 25+ dead `mlx-vlm` types in allowlist) | **Has a real 5.1x Muse `output_multiplier` bug** and disables MTP/DFlash. | **Keep for API compat**: extract `ThinkingPhaseSession`, prune 25 dead `mlx-vlm` names, and replace `_project_captured_hidden` with `lm.speculative_logits_from_hidden(h_last)` (fixes Muse automatically under *Derive, Don't Copy*). |
 
 ### Specific Bugs & Salvage Findings in `layer_cd.py`
 1. **Muse Glimmer 1.5 `output_multiplier` bug:** `models/muse_glimmer/language.py:456` computes `self.lm_head(hidden) * self.output_multiplier` (`0.196116` on Muse 1.5) *before* softcapping at `20.0`. `layer_cd.py:_project_captured_hidden()` (`L264-295`) applies `lm_head` and `softcap=20.0` **without `output_multiplier`**, making reference logits **5.1x hotter** and saturating `tanh` before contrasting against `z_final`.
@@ -95,6 +95,10 @@ Comparing `llama.cpp` (`llama-sampler.cpp:2351`), `mlx-lm` (`sample_utils.py:233
 - Multiplying ExLlamaV3's `(1 - p) / (1 + p * m / (1 - m))` by `(1 - m)/(1 - m)` eliminates `0/0` NaN when `p == 1.0` and `m -> 1.0`:
   $$s = \frac{(1 - p)(1 - m)}{\max(1 - m(1 - p),\ 10^{-30})}$$
 - Apply in log-space: `log_p = mx.where(excluded, log_p + mx.log(s), log_p)` (with `s = 0` -> `-mx.inf` cleanly hard-excluding when `p == 1.0`). When `counts <= 1`, `excluded` is all `False` -> exact no-op.
+- **Post-truncation normalization & Leviathan verify requirement (critical catch):**
+  1. Inside `_sparse_top_k`, `sorted_vals` after `top_p`/`min_p` only sums to the truncated nucleus mass (`< 1.0`), so `SS_XTC`'s `probs` and `m` **must** be computed from `mx.softmax(sorted_vals, axis=-1)` *after* `top_k`/`top_p`/`min_p`.
+  2. Scaling only `excluded` tokens leaves total mass $Z_{\text{new}} = \frac{1 - m}{1 - m(1 - p)} < 1$. While `mx.random.categorical(log_p)` is shift-invariant, `SparseDraftProbs.probs` and `p_val` in `leviathan_verify_sparse` / `block_verify_sparse` (`providers/common/samplers.py`) require normalized probabilities summing to `1.0` -> always re-normalize via `mx.softmax(log_p, axis=-1)` afterward.
+  3. **`top_k == 0` path:** Never truncate support to `k_xtc <= 64` when `top_k == 0, top_p = 0.95` — after `SS_XTC` attenuates the `probs >= t` head, sampling must still draw from the `probs < t` tail. Therefore `SS_XTC` must run in all three paths (`_sparse_top_k`, `nucleus_support` top-512 in `fast_sampling.py`, and dense `_scale_and_truncate`), and `_sparse_top_k` must pass `normalize=(use_top_p or use_xtc)` to `fused_topk_logprobs`.
 - **Protected token mask:** Union of `collect_control_token_ids(processor, lm)` (`loop_cd.py:153-193`) and every token ID whose piece contains `"\n"` (`custom.py:653-661`), cached once per tokenizer as a 1-D `(V,)` `mx.bool_` array.
 
 ---
@@ -147,7 +151,7 @@ Matches `llama.cpp` (`llama-sampler.cpp:3723-3875`):
 | **`SS_XTC`** (Expectation-Avg) | **Yes (100% lossless)** | **Yes** | Deterministic `f(logits_row) -> probs_row`, zero RNG. Runs inside `_sparse_top_k` & `nucleus_support` for all `t >= 0.002`. **Beats coin-flip XTC decisively.** |
 | **`DRY`** | **Yes (with verify hook)** | **Yes** | Same CPU history hook as `apply_mtp_penalties` (`speculative_verify.py:181-197`, `gen_history + draft_list[:pos]`) with `_heylook_mtp_safe = True` + `_heylook_takes_host_tokens = True`. |
 | **`Adaptive-P`** | **No** | **No** | Gate in `drafting_blocker_info(code="adaptive_p")` (`vlm_engine.py:1185-1236`): stateful EMA + nonlinear mode shift breaks parallel block verify. |
-| **Reply-only gated `SS_XTC` / `DRY`** | **Yes (with `phase_session.clone()`)** | **Yes** | Snapshot `ThinkingPhaseSession` before verifying a speculative round to compute per-position `in_thinking[pos]` flags across `draft_list`, then commit `observe_tokens(round_tokens)`. |
+| **Reply-only gated `SS_XTC` / `DRY`** | **Yes (with `phase_session.clone()` + row mask)** | **Yes** | `verify_speculative_round` calls `sparse_checked(penalized)` once on the entire `(n_draft + 1, V)` matrix. Snapshot `ThinkingPhaseSession` before verify to build a `(rows, 1)` boolean mask `apply_xtc_rows` (e.g. `[False, True, True, True, True]` when a block crosses `</think>` / `to=user<|message|>` mid-round) and gate `excluded = excluded & apply_xtc_rows`, then commit `observe_tokens(round_tokens)`. Keeps boundary rounds batched, zero-sync, and 100% lossless. |
 
 ---
 
@@ -157,8 +161,13 @@ Matches `llama.cpp` (`llama-sampler.cpp:3723-3875`):
 2. **Unlock Muse `thinking.budget_tokens` & `thinking_loop_guard` on MLX:**
    - `GracefulThinkingBudgetCriteria._forced_sequence` (`thinking_budget.py:375, 404-408`) is **already an arbitrary-length `list[int]`** drained token-by-token in both `b1_runner.py:1544-1570` and `speculative_session.py:122-138`.
    - Delegate open/close tracking in `BEFORE_THINK`/`IN_THINK` to `ThinkingPhaseSession` (handles Muse `to=self` / `<|eom|>` / `to=user` via `RecipientChannelParser`).
-   - Encode `close_sequence = "<|eom|><|start|>assistant to=user<|message|>"` via `tokenizer.encode(..., add_special_tokens=False)` into `_forced_sequence`, and drain the entire sequence in `ThinkingState.CLOSING` (`L635-646`) without premature exit on single-token `thinking_end_token_id`.
+   - Encode `close_sequence = "<|eom|><|start|>assistant to=user<|message|>"` via `tokenizer.encode(..., add_special_tokens=False)` into `_forced_sequence`, and in `ThinkingState.CLOSING` (`thinking_budget.py:635-646`) drain unconditionally whenever `0 < self._forced_index < len(self._forced_sequence)` — **critical catch:** token 0 of Muse's close sequence is `<|eom|>`, so checking `token_id == self.thinking_end_token_id` before finishing `_forced_sequence` would prematurely call `_enter_done()` after `<|eom|>` and drop `<|start|>assistant to=user<|message|>`.
    - Keep GGUF gated at `400` in `capabilities.py` / `validate_thinking_budget_support()` until `llama-server` supports multi-token channel hops.
+3. **Wire & store contract rules when retiring `loop_contrast` / adding `ThinkingConfig.prefix`:**
+   - **Retiring `loop_contrast`:** Add `"loop_contrast"` to `MessageCreateRequest._reject_retired_fields_payload` (`schema/messages.py`, `422` if sent — repo rule forbids silently ignoring retired fields) and scrub any stored presets/fixtures in `data/conversations.db` because `SamplerParams` uses `ConfigDict(extra="forbid")`.
+   - **`ThinkingConfig.prefix` + `POST /v1/cache/warm`:** `CacheWarmRequest` reuses `ThinkingConfig`. When `thinking.prefix` is passed to `/v1/cache/warm`, warm the rendered generation prompt + open `thinking.prefix` when `open_final_user_turn=False`, and refuse (`400`) or ignore explicitly when `open_final_user_turn=True`.
+   - **`cartridge.py` & `response_format`:** Keep `providers/common/cartridge.py` separate from dead-code cleanup (zero `mlx-vlm` deps, lazy MLX imports, builds `heylook_prefix_snapshot_v1` directly). Keep `response_format` grammar deps parked (removed in `v2.0.469`; blocks MTP/DFlash).
+   - **Truthful `image_max_tokens`:** Gemma 4's `vision_feature_cache.py` already keys on `f"gemma4_img:{hash}:{expected_tokens}"`; if exposing `image_max_tokens` per request, enforce `max_pixels` downscaling on Qwen/Muse/Mistral alongside `max_soft_tokens` on Gemma 4 so it is never a silent no-op (honoring why `vision_tokens` was removed in `v2.0.64`).
 
 ---
 
@@ -179,8 +188,10 @@ Source: `common/common.h:245-271`, `tools/server/server-schema.cpp:91-177, 473-4
 | `adaptive_target` | `adaptive_target` | `float` | `-1.0` | `<= 1.0` (`< 0.0` = off) | **Gotcha below!** |
 | `adaptive_decay` | `adaptive_decay` | `float` | `0.90` | `[0.0, 0.99]` | `depends_on: {"adaptive_target": ">=0"}` |
 
-> **Critical `llama-server` gotcha for `adaptive_p`:** `common/sampling.cpp:395-408` **silently ignores `adaptive_target`** unless `"adaptive_p"` (**underscore**, NOT `"adaptive-p"`) is explicitly included in the request's `"samplers"` array:
-> `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature", "adaptive_p"]`.
+> **Critical `llama-server` gotchas for `adaptive_p`:**
+> 1. `common/sampling.cpp:395-408` **silently ignores `adaptive_target`** unless `"adaptive_p"` (canonical underscore; `common_sampler_types_from_names` also aliases kebab-case) is explicitly included in the request's `"samplers"` array:
+>    `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature", "adaptive_p"]`.
+> 2. **Greedy trap (`sampling.cpp:406-415`):** Whenever `"adaptive_p"` is present in `"samplers"`, `use_adaptive_p` becomes `true` and skips the `else` branch that attaches `llama_sampler_init_greedy()` at `temp == 0.0`. Only emit the explicit `"samplers": [..., "adaptive_p"]` array when **`adaptive_target >= 0.0` AND `temperature > 0.0`**!
 
 ---
 
@@ -201,7 +212,7 @@ Re-ranked after auditing `loop_cd.py` / `layer_cd.py` and verifying `llama.cpp` 
 7. **Reply-scoped `DRY` (host-token Z-algorithm in MLX + GGUF parity)** — Best structural anti-repetition weapon for long-form multi-turn prose without `repetition_penalty`'s grammar/code breakage; zero GPU overhead when no repeats match.
 8. **Verbalized Sampling (`p < 0.10` tail ideation) + `h3 image studio` Starter Presets + Loom `xtc` Fork Lens** — Zero-risk prompt/preset leverage (1.6–2.3x ideation diversity per ICML 2026 *Verbalized Sampling*, plus clean single-turn VLM extraction presets).
 9. **Prune the 5 redundant `preserve_thinking`-only `.jinja` variants + add depth selector to preview UI** — Simplifies `#/models` and lets you visually inspect `low`/`medium`/`xhigh` or Muse verbatim numbers in preview.
-10. **Retire `layer_contrast` (`layer_cd.py`) OR fix its 5.1x Muse `output_multiplier` bug** — Stops silently corrupting DoLa on Muse 1.5 and removes 25+ dead `mlx-vlm` model types (retiring it altogether reclaims another ~550 LOC once `ThinkingPhaseSession` is extracted).
+10. **Fix `layer_contrast` (`layer_cd.py`) cleanly via `lm.speculative_logits_from_hidden(h_last)`** — Prune the 25 dead `mlx-vlm` model types and replace `_project_captured_hidden`'s hand-copied norm/head/softcap block with `lm.speculative_logits_from_hidden(h_last)` (fixes Muse 1.5's 5.1x `output_multiplier` automatically under *Derive, Don't Copy* without breaking external callers).
 
 ### Bottom 10 (Lowest Value / Active Traps — Skip or Defer)
 1. **GUI drag-and-drop Jinja template builder** — High UI bloat, duplicates runtime kwargs, encourages fragile static template forks.

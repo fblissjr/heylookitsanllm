@@ -607,6 +607,7 @@ def preview_chat_template(
         model_path=str(cfg.get("model_path") or ""),
         provider=model.provider,
         preserve_thinking=body.preserve_thinking,
+        reasoning_effort=body.reasoning_effort,
     )
     return ChatTemplatePreviewResponse(**result)
 

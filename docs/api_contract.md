@@ -829,14 +829,16 @@ LOAD, so a successful write still needs a reload; that is what `stale` says.
 Harnesses: this writes a real file into the model directory, so an E2E check must point
 the model at a temp dir or intercept the PUT.
 
-`POST .../chat-template/preview` (v2.0.541) body `{template?:str, preserve_thinking?:bool}` →
+`POST .../chat-template/preview` (v2.0.541; depth in v2.0.548) body `{template?:str, preserve_thinking?:bool, reasoning_effort?:str}` →
 `{off, on, off_chars, on_chars, off_tokens, on_tokens, baseline_source, delta_off_chars,
 delta_on_chars, delta_off_tokens, delta_on_tokens, diff_off, diff_on, badges,
-preserve_thinking_supported, preserve_thinking_default, off_error, on_error, error}`.
+preserve_thinking_supported, preserve_thinking_default, reasoning_effort_supported,
+reasoning_effort_values, off_error, on_error, error}`.
 CPU-renders a fixed multi-turn sample conversation inside the engine-mirroring Jinja
 environment without modifying disk or loading a model; diffs and char/token deltas compare
 against the model's shipped vendor/embedded template when present (fast pure-Rust
-`tokenizers.Tokenizer.from_file` token counts when `tokenizer.json` exists). Unparseable
+`tokenizers.Tokenizer.from_file` token counts when `tokenizer.json` exists). `GET .../chat-template`
+`sources[]` entries also carry `summary: str | null` parsed from any leading Jinja comment. Unparseable
 templates return HTTP `200` with `error` set.
 
 `preserve_thinking` (v2.0.541) is detected by rendering (`engine.thinking.preserve_thinking:

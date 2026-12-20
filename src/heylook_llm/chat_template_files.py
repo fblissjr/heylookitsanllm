@@ -262,6 +262,28 @@ def _file_provenance(path: Path) -> tuple[str, Optional[str]]:
     return ("downloaded" if blob == etag.strip('"') else "modified since download"), commit
 
 
+_LEADING_COMMENT_RE = re.compile(r"^\s*\{#[-+]?(.*?)[-+]?#\}", re.S)
+_VARIANT_HEADER_PREFIX_RE = re.compile(r"^(?:Template:\s*|[^:\n]{2,48}--\s*\d+:\s*)")
+
+
+def template_summary(body: Optional[str]) -> Optional[str]:
+    """Extract a concise one-line summary from a leading Jinja comment, if present."""
+    if not body:
+        return None
+    m = _LEADING_COMMENT_RE.match(body)
+    if not m:
+        return None
+    for raw_line in m.group(1).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        line = _VARIANT_HEADER_PREFIX_RE.sub("", line).strip()
+        if not line:
+            continue
+        return line if len(line) <= 160 else (line[:157].rstrip() + "...")
+    return None
+
+
 def template_sources(model_id: str, provider: str, config: dict,
                      in_force: Optional[str]) -> list[dict]:
     """EVERY copy of the chat template present for a model (plan W3), in
@@ -351,7 +373,7 @@ def template_sources(model_id: str, provider: str, config: dict,
             # What this copy would offer if it were the one in force, so a
             # jinja that wins and an embedded template that loses can be
             # compared level for level.
-            "thinking": detect(body), "template": body,
+            "thinking": detect(body), "summary": template_summary(body), "template": body,
         })
     return out
 
@@ -1014,7 +1036,14 @@ def _count_tokens(model_path: str, text: Optional[str]) -> Optional[int]:
         return None
 
 
-def _render_preview_variant(template, messages, *, enable_thinking: bool, preserve_thinking: Optional[bool]):
+def _render_preview_variant(
+    template,
+    messages,
+    *,
+    enable_thinking: bool,
+    preserve_thinking: Optional[bool],
+    depth_kwargs: Optional[dict[str, str]] = None,
+):
     kw = {
         "messages": [dict(m) for m in messages],
         "add_generation_prompt": True,
@@ -1024,6 +1053,8 @@ def _render_preview_variant(template, messages, *, enable_thinking: bool, preser
     }
     if preserve_thinking is not None:
         kw["preserve_thinking"] = bool(preserve_thinking)
+    if enable_thinking and depth_kwargs:
+        kw.update(depth_kwargs)
     return template.render(**kw)
 
 
@@ -1138,6 +1169,7 @@ def preview_template(
     model_path: str = "",
     provider: str = "mlx",
     preserve_thinking: Optional[bool] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> dict:
     """CPU-render a sample conversation in the engine-mirroring Jinja environment.
 
@@ -1145,22 +1177,50 @@ def preview_template(
     so the UI can preview broken drafts cleanly while keeping Save disabled or warning.
     """
     if not body:
-        return {"error": "No template body to preview.", "badges": []}
+        return {
+            "error": "No template body to preview.",
+            "badges": [],
+            "reasoning_effort_supported": False,
+            "reasoning_effort_values": [],
+        }
     env = _engine_environment()
     if env is None:
-        return {"error": "jinja2 is unavailable; cannot render preview.", "badges": []}
+        return {
+            "error": "jinja2 is unavailable; cannot render preview.",
+            "badges": [],
+            "reasoning_effort_supported": False,
+            "reasoning_effort_values": [],
+        }
     try:
         template = env.from_string(body)
     except Exception as exc:
         return {
             "error": f"Template does not parse as jinja: {type(exc).__name__}: {exc}",
             "badges": [],
+            "reasoning_effort_supported": False,
+            "reasoning_effort_values": [],
         }
 
     from .thinking_controls import detect
 
     controls = detect(body)
     pt_info = controls.get("preserve_thinking") if controls else None
+    depth_info = controls.get("depth") if controls else None
+    off_vals = set((depth_info or {}).get("off") or ())
+    re_values = [
+        str(v)
+        for v in ((depth_info or {}).get("values") or ())
+        if v not in off_vals
+    ]
+    re_supported = bool(
+        depth_info and (re_values or depth_info.get("unknown") == "verbatim")
+    )
+    req_effort = (reasoning_effort or "").strip() or None
+    cand_depth_kw = (
+        {depth_info["variable"]: req_effort}
+        if req_effort and depth_info and depth_info.get("variable")
+        else None
+    )
 
     off_text = on_text = bare_on_text = None
     off_err = on_err = None
@@ -1172,13 +1232,21 @@ def preview_template(
         off_err = f"{type(exc).__name__}: {exc}"
     try:
         on_text = _render_preview_variant(
-            template, _PREVIEW_SAMPLE, enable_thinking=True, preserve_thinking=preserve_thinking
+            template,
+            _PREVIEW_SAMPLE,
+            enable_thinking=True,
+            preserve_thinking=preserve_thinking,
+            depth_kwargs=cand_depth_kw,
         )
     except Exception as exc:
         on_err = f"{type(exc).__name__}: {exc}"
     try:
         bare_on_text = _render_preview_variant(
-            template, _PREVIEW_NO_SYSTEM_SAMPLE, enable_thinking=True, preserve_thinking=preserve_thinking
+            template,
+            _PREVIEW_NO_SYSTEM_SAMPLE,
+            enable_thinking=True,
+            preserve_thinking=preserve_thinking,
+            depth_kwargs=cand_depth_kw,
         )
     except Exception:
         bare_on_text = None
@@ -1195,6 +1263,16 @@ def preview_template(
     if baseline:
         try:
             base_tpl = env.from_string(baseline)
+            base_controls = detect(baseline)
+            base_depth = (base_controls or {}).get("depth")
+            base_depth_kw = None
+            if req_effort and base_depth and base_depth.get("variable"):
+                if (
+                    base_depth.get("unknown") == "verbatim"
+                    or req_effort in (base_depth.get("values") or ())
+                    or req_effort in (base_depth.get("aliases") or {})
+                ):
+                    base_depth_kw = {base_depth["variable"]: req_effort}
             try:
                 base_off = _render_preview_variant(
                     base_tpl, _PREVIEW_SAMPLE, enable_thinking=False, preserve_thinking=preserve_thinking
@@ -1203,7 +1281,11 @@ def preview_template(
                 base_off = None
             try:
                 base_on = _render_preview_variant(
-                    base_tpl, _PREVIEW_SAMPLE, enable_thinking=True, preserve_thinking=preserve_thinking
+                    base_tpl,
+                    _PREVIEW_SAMPLE,
+                    enable_thinking=True,
+                    preserve_thinking=preserve_thinking,
+                    depth_kwargs=base_depth_kw,
                 )
             except Exception:
                 base_on = None
@@ -1247,6 +1329,8 @@ def preview_template(
         ),
         "preserve_thinking_supported": bool(pt_info),
         "preserve_thinking_default": pt_info.get("default") if pt_info else None,
+        "reasoning_effort_supported": re_supported,
+        "reasoning_effort_values": re_values,
         "off_error": off_err,
         "on_error": on_err,
         "error": None,

@@ -2333,8 +2333,9 @@ class ChatTemplateResponse(BaseModel):
                      "in ladder order: {source, file, sha256, in_force, provenance "
                      "(downloaded | modified since download | no download record | "
                      "heylook override | explicit path | embedded), download_commit, "
-                     "prefix_stable, prefix_note, thinking, template}. `thinking` is "
-                     "what that copy would offer in force (engine.thinking's shape). "
+                     "prefix_stable, prefix_note, thinking, summary, template}. `thinking` is "
+                     "what that copy would offer in force (engine.thinking's shape); "
+                     "`summary` is the concise one-line description from a leading Jinja comment. "
                      "An editor can start an override from any of them."))
     notes: List[str] = Field(default_factory=list)
 
@@ -2353,6 +2354,9 @@ class ChatTemplatePreviewRequest(BaseModel):
     preserve_thinking: Optional[bool] = Field(
         default=None,
         description="Optional preserve_thinking override for the sample preview.")
+    reasoning_effort: Optional[str] = Field(
+        default=None,
+        description="Optional thinking depth override for the sample preview (applied under the template's detected depth variable when thinking is on).")
 
 
 class ChatTemplatePreviewResponse(BaseModel):
@@ -2373,6 +2377,8 @@ class ChatTemplatePreviewResponse(BaseModel):
     badges: List[str] = Field(default_factory=list)
     preserve_thinking_supported: bool = False
     preserve_thinking_default: Optional[bool] = None
+    reasoning_effort_supported: bool = False
+    reasoning_effort_values: List[str] = Field(default_factory=list)
     off_error: Optional[str] = None
     on_error: Optional[str] = None
     error: Optional[str] = None

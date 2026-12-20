@@ -156,21 +156,6 @@ MUSE_GLIMMER_1_5_SPECS: tuple[MuseSpec, ...] = (
         identity="You are a simulator.",
     ),
     MuseSpec(
-        name="04-pure-diegetic",
-        header=(
-            "Muse Glimmer 1.5 -- 04: Pure diegetic history (defaults preserve_thinking=false).\n"
-            "    Prior turns replay only visible assistant prose by default so creative brainstorming stays\n"
-            "    anchored to what landed on the page instead of dragging old meta-planning across turns.\n"
-            "    Pass preserve_thinking=true to re-enable replay without swapping templates.\n"
-            "    Note: after any turn that emitted thinking, the next turn re-prefills from that assistant\n"
-            "    turn onward (KV cache miss trade-off for cleaner context).\n"
-            "    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed."
-        ),
-        summary="Same as 01, defaulting preserve_thinking=false (prose-only history; cache miss after thinking).",
-        mode="toggle",
-        replay_reasoning=False,
-    ),
-    MuseSpec(
         name="05-bare-minimal",
         header=(
             "Muse Glimmer 1.5 -- 05: Bare minimal (zero default persona, zero recipient prose).\n"
@@ -224,19 +209,6 @@ MUSE_GLIMMER_1_0_SPECS: tuple[MuseSpec, ...] = (
         ),
         summary="Clean baseline: no identity/dates/tools, Off toggle + verbatim reasoning_strength, preserve_thinking=true.",
         mode="strength_toggle",
-        default_effort="high",
-    ),
-    MuseSpec(
-        name="02-pure-diegetic",
-        header=(
-            "Muse Glimmer 1.0 -- 02: Pure diegetic history (defaults preserve_thinking=false).\n"
-            "    Same as 01-clean-toggle, except assistant history replays visible prose by default.\n"
-            "    Pass preserve_thinking=true to re-enable replay without swapping templates.\n"
-            "    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed."
-        ),
-        summary="Same as 01, defaulting preserve_thinking=false (prose-only multi-turn history).",
-        mode="strength_toggle",
-        replay_reasoning=False,
         default_effort="high",
     ),
     MuseSpec(
@@ -446,19 +418,6 @@ GEMMA4_SPECS: tuple[Gemma4Spec, ...] = (
         summary="De-tooled canonical Gemma 4: safe block system content, thinking toggle, empty thought prefill when off.",
         mode="toggle",
         preserve_thinking_default=False,
-        prefill_empty_thought_when_off=True,
-    ),
-    Gemma4Spec(
-        name="02-preserve-thinking",
-        header=(
-            "Gemma 4 -- 02: Clean de-tooled template keeping prior turns' thought channels.\n"
-            "    Same as 01-clean-creative, except preserve_thinking defaults to true so multi-turn\n"
-            "    reasoning threads stay visible across user turns (useful for plotted lore/worldbuilding;\n"
-            "    also keeps KV cache stable across turns that emitted thinking)."
-        ),
-        summary="Same as 01, but replays prior turns' thought channels across user turns.",
-        mode="toggle",
-        preserve_thinking_default=True,
         prefill_empty_thought_when_off=True,
     ),
     Gemma4Spec(
@@ -681,18 +640,6 @@ QWEN4_SPECS: tuple[Qwen4Spec, ...] = (
         preserve_thinking_default=True,
     ),
     Qwen4Spec(
-        name="02-drop-old-thinking",
-        header=(
-            "Qwen 4 -- 02: Clean de-tooled template dropping prior turns' <think> traces.\n"
-            "    Same as 01-clean-creative, except preserve_thinking defaults to false so multi-turn\n"
-            "    creative threads stay anchored to visible prose instead of prior planning traces."
-        ),
-        summary="Same as 01, with preserve_thinking=false (drops prior turns' <think> traces).",
-        mode="toggle",
-        default_effort="low",
-        preserve_thinking_default=False,
-    ),
-    Qwen4Spec(
         name="03-direct-only",
         header=(
             "Qwen 4 -- 03: Always-off direct prose (no thinking UI, keeps effort='off' header).\n"
@@ -878,18 +825,6 @@ QWEN3_8_SPECS: tuple[Qwen38Spec, ...] = (
         summary="De-tooled Qwen 3.8 (no /slash auto-tools): defaults to silent 'medium', keeps preserve_thinking=true.",
         mode="toggle",
         preserve_thinking_default=True,
-        explicit_medium_prose=False,
-    ),
-    Qwen38Spec(
-        name="02-drop-old-thinking",
-        header=(
-            "Qwen 3.8 -- 02: Clean de-tooled template dropping prior turns' <think> blocks.\n"
-            "    Same as 01-clean-medium, except preserve_thinking defaults to false so multi-turn\n"
-            "    creative threads stay purely diegetic (prose only before the last user turn)."
-        ),
-        summary="Same as 01, with preserve_thinking=false (drops prior turns' <think> traces).",
-        mode="toggle",
-        preserve_thinking_default=False,
         explicit_medium_prose=False,
     ),
     Qwen38Spec(
