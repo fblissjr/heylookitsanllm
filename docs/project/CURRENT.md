@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-20, v2.0.547, `main`.
 
-Session-start dashboard: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
+Session-start dashboard: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), full release history in `CHANGELOG.md`, and today's consolidated research/audit/plan index in [2026-12-20_research_and_plans_index.md](./2026-12-20_research_and_plans_index.md).
 
 ## Active Mini-Projects
 

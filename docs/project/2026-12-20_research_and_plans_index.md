@@ -1,0 +1,201 @@
+# 2026-12-20 Research, Audits & Active Plans Index
+
+- **Created:** 2026-12-20
+- **Repository Snapshot:** `main` at `389f929b` (covering `v2.0.534`–`v2.0.549` + planning commits through `389f929b`)
+- **Target Hardware Context:** Single-user Apple Silicon workstation, GPU gen 14 (`applegpu_g14d`, non-NAX, 192 GB unified RAM), MLX `0.34.0` overlay (PyPI `0.33.0` in `.venv`), `llama-server` (`b13524`)
+- **Audience:** Written for both **human review** and **future AI coding agents** starting work in any of these tracks.
+- **Link & Measurement Policy:**
+  - Tracked files use relative markdown links (checked by `tests/unit/test_docs_hygiene.py`). Because this file sits inside `docs/project/`, direct links to `./active/*.md` are valid and checked.
+  - Gitignored local-only files (`internal/...`, `data/perf/...`) and closed/deleted plans are formatted as **inline code paths** (not relative links) so clean checkouts and worktrees never hit broken-link failures.
+  - Per `AGENTS.md`, **no measured throughput, latency, or benchmark numbers** are duplicated in this tracked file. Exact raw measurements, eval scores, and KL tables live in `internal/log/log_2026-12-20.md`, `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md`, and `data/perf/`.
+
+---
+
+## 1. Agent Quick-Start Routing Table
+
+Read the matching doc(s) below **before** editing code in that area:
+
+| If your task touches… | Read first (in order) | Key invariants / traps to watch |
+| :--- | :--- | :--- |
+| **Model conversion, QAT packing, `oQe`, CT repacking, or Hadamard rotations** | [../mlx_conversion_guide.md](../mlx_conversion_guide.md) → `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` (Parts 1 & 3) → `scripts/convert_mlx.py` & `scripts/_quant_ops.py` | Keep `affine` + `bfloat16` `scales`/`biases` (required by `DensePrefillQuantizedLinear`, `FusedQuantizedLinears`, `moe_kernels.py`). Audit `compressed-tensors` `pack_factor` (`3/5/6`-bit) before trusting third-party CT shards; extract Qwen 3.5/4 `mtp.*` **before** `model.sanitize()`; keep `--hadamard-rotate` strictly opt-in. |
+| **Single-user multi-branch batching (`B > 1`), Loom forks, or `shared_prefix_sdpa_lse`** | [./active/shared-prefix-batch-decode.md](./active/shared-prefix-batch-decode.md) → `src/heylook_llm/models/_primitives/{caches,rope,attention}.py` | Never wrap `B=1` in `BatchKVCache` or add coalescing timers to `/v1/messages`. Baseline speedups against **sequential `B=1` with MTP enabled**. Fix the 4 `B > 1` landmines in Wave 0 first. |
+| **Chat templates, `thinking_prefix`, Muse thinking budgets, `SS_XTC`, `Top-NSigma`, `DRY`, `Adaptive-P`, or `layer_cd`/`loop_cd`** | [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) → [../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md) → [../../src/heylook_llm/data/chat_templates/README.md](../../src/heylook_llm/data/chat_templates/README.md) | `loop_contrast` (`loop_cd.py`) is dead code; `layer_cd.py` has a Muse `output_multiplier` bug. Reply-gate `SS_XTC`/`DRY`/`Adaptive-P` via extracted `ThinkingPhaseSession`; renormalize after `SS_XTC` truncation; guard `llama-server` `adaptive_p` off when `temp == 0.0`. |
+| **Frontend applets, dialogs, `ctx.shell`, `document-settings`, CSS layers, or monolith splits** | [./active/frontend-unification.md](./active/frontend-unification.md) → [../wiki/frontend_core.md](../wiki/frontend_core.md) → [../../frontend/DESIGN.md](../../frontend/DESIGN.md) | Keep zero-build/zero-bundler strict routing. Coordinate on `frontend/applets/loom/{runner,index}.js` with `shared-prefix-batch-decode.md` before Wave 3 Loom splits. Preserve `v2.0.546`–`v2.0.549` carry/sheet invariants. |
+| **Gemma 4 runtime kernels, `DensePrefillQuantizedLinear`, or `D=512` SDPA** | [../wiki/performance_optimizations.md](../wiki/performance_optimizations.md) → [./BACKLOG.md](./BACKLOG.md) → `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` (Parts 2 & 3) | `DensePrefillQuantizedLinear` is bounded to `256 <= out_rows <= 131072` on GPU gen `13/14`. `_d512_verify_chunk_size` keeps `gqa * chunk <= 24` on `D=512` causal verify (`window_size=None`). Do **not** quantize or dense-prefill narrow `router.proj` away from `qmm`. |
+| **What was verified today & parked ideas** | [./CURRENT.md](./CURRENT.md) → [./BACKLOG.md](./BACKLOG.md) → `internal/log/log_2026-12-20.md` | Raw JSON/JSONL runs live in `data/perf/`, `data/chain_probe/`, and `data/vlm_parity_*.json`. |
+
+---
+
+## 2. Master Document Inventory (All Sessions, 2026-12-20)
+
+### A. Active Multi-Day Plans (`docs/project/active/`, tracked)
+
+| Document | Status & Baseline | Purpose & Scope | Key Coordination Edges |
+| :--- | :--- | :--- | :--- |
+| [./active/shared-prefix-batch-decode.md](./active/shared-prefix-batch-decode.md) | **Active** (`389f929b`, baseline `v2.0.546` / `5866519f`) | Native pure-MLX + Metal single-user multi-branch decode (`B = 2..8`): Waves 0–3 covering 4 `B > 1` fixes, isolated `branch_runner.py`, `POST /v1/messages/branches`, Loom `canBatchArms`, and Wave 3 Cascade LSE Metal kernel (`shared_prefix_sdpa_lse` with dedicated `D=512` tiling and shared SWA window). | Shares `samplers.py` / `scripts/chat_templates.py` with `template-sampling-diversity.md`, and `frontend/applets/loom/{runner,index}.js` with `frontend-unification.md`. |
+| [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) | **Active** (`6765ad95`, updated `daf689d4`; baseline `v2.0.543` / `cc3bc404`) | Cross-engine sampler/template research synthesis and Waves 0–4 execution plan: `probe --vision`, `thinking_prefix`, Muse multi-token channel-hop `thinking.budget_tokens` + `thinking_loop_guard`, reply-scoped deterministic `SS_XTC` / `Top-NSigma` (plus optional `DRY` / `Adaptive-P`), and dead-code cleanup. Wave 0 schema parity & `22 -> 17` variant pruning already landed (`v2.0.547`–`v2.0.548`). | New sampler keys propagate automatically into frontend UI via `PARAM_META` parity test (`tests/e2e/settings-bag.test.mjs`) and Wave 2 `createDocumentSettings`. |
+| [./active/frontend-unification.md](./active/frontend-unification.md) | **Active** (`9bbd90bc`, tightened `b006c441`; baseline `v2.0.547` / `fdbaadab`) | Cross-applet frontend unification, modularity & agent-ready primitives Waves 0–4 plan: `frontend/PRIMITIVES.md`, `test_frontend_js_invariants.py`, `ctx.shell` viewport oracle + `ctx.onKey`/`ctx.listen`, `frontend/core/ui/{dialog,model-picker,document-settings}.js`, decomposing the 4 >2,000-line monoliths (`loom/index.js`, `presets/index.js`, `anatomy/index.js`, `model-config.js`), and CSS layer cleanup. | Split `model-config.js`, `presets/`, and `anatomy/` before `loom/index.js` so `shared-prefix-batch-decode.md` can coordinate cleanly. |
+
+### B. Permanent Tracked Research & Design Blueprints (`docs/research/`, tracked)
+
+| Document | Commit / Version | What It Contains |
+| :--- | :--- | :--- |
+| [../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md) | `d1df3753` (refined in `daf689d4` / `v2.0.548`) | Line-by-line audit of existing Advanced samplers (`loop_cd.py` dead code, `layer_cd.py` Muse `output_multiplier` bug, `ThinkingPhaseSession` salvage), 2025–2026 7-engine matrix, exact division-free log-space `SS_XTC`, `Top-NSigma`, host-token Z-algorithm `DRY`, `Adaptive-P` + `llama-server` greedy guard, MTP/DFlash speculative compatibility matrix, and Top 10 / Bottom 10 priority rankings. |
+
+*(Prior permanent research doc in the same directory, not created today: [../research/2026-11-23_qwen38_svd_erasure_and_steering.md](../research/2026-11-23_qwen38_svd_erasure_and_steering.md).)*
+
+### C. New / Substantially Updated Permanent Guides & Dashboards (tracked)
+
+| Document | Commit / Version | What Changed Today |
+| :--- | :--- | :--- |
+| [../mlx_conversion_guide.md](../mlx_conversion_guide.md) | `113fbb40` (`v2.0.539`), `7e289193` (`v2.0.544`) | Rewritten around native pure-MLX `scripts/convert_mlx.py` + `scripts/_quant_ops.py`: `--mode auto\|qat\|ct\|quantize\|oqe\|copy\|mistral5\|int4`, microscale observers, opt-in offline Hadamard rotations, fusion-safe MoE recipes, isolated media shards, and `--verify`. |
+| [../../src/heylook_llm/data/chat_templates/README.md](../../src/heylook_llm/data/chat_templates/README.md) | `048d63dd` (`v2.0.538`), pruned `daf689d4` (`v2.0.548`) | Documents the bundled creative chat-template library generated by `scripts/chat_templates.py` across 5 families (`muse_glimmer_1_5`, `muse_glimmer_1_0`, `gemma4`, `qwen4`, `qwen3_8`), pruned from 22 to 17 structural variants once `preserve_thinking` became a runtime control. |
+| [../wiki/performance_optimizations.md](../wiki/performance_optimizations.md) | `21bdad7c` (`v2.0.536`), `3e84d07a` (`v2.0.542`), `fdbaadab` (`v2.0.547`) | Documents `DensePrefillQuantizedLinear` (with `256..131072` output-row bounds and GPU gen `13/14` gate) and `_d512_verify_chunk_size` causal verify SDPA chunking. |
+| [./CURRENT.md](./CURRENT.md) | Updated across `v2.0.537`–`v2.0.547` + `389f929b` | Live dashboard indexing the 3 active mini-projects, closed Wave 3B & Gemma 4 tracks, and verification state. |
+| [./BACKLOG.md](./BACKLOG.md) | `fdbaadab` (`v2.0.547`) | Holds parked upstream `ml-explore/mlx` watches (`D=512` `sdpa_vector_2pass` spill, 4-bit `qmv_fast` `K % 256` alignment), Gemma 4 E2B/E4B mixed image+audio `_make_masks` guard, and extreme-context KV compression / media-shard eviction / `dspark.py` readiness. |
+
+### D. Closed & Removed Today (In Git History)
+
+- **`docs/project/active/gemma4-31b-optimization.md`** — Opened in `4ba0af70` (`v2.0.537`), updated through `v2.0.544`, closed and `git rm`'d in `fdbaadab` (`v2.0.547`). Retrieve anytime via ``git show fdbaadab~1:docs/project/active/gemma4-31b-optimization.md``. Remaining deferred items moved to [./BACKLOG.md](./BACKLOG.md).
+
+### E. Local-Only Research & Logs (`internal/`, gitignored — not in clean clones/worktrees)
+
+- **`internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md`** — Consolidated 3-part unversioned research report:
+  - *Part 1:* Dec 2026 LLM/VLM quantization survey matrix (20+ methods across MLX, `mlx-lm`, `mlx-vlm`, `oMLX`, `ExLlamaV3`, `llm-compressor`, `vLLM`, `SGLang`, `mlx-swift-lm`, `coreai-optimization`, academic 2024–2026 papers).
+  - *Part 2:* Gemma 4 31B Wave 3 `D=512` verify SDPA root-cause analysis, full microbenchmark tables (`stock` vs `ch1/ch2/ch3` vs `omlx` vs custom Metal prototypes), sliding `D=256` table, unclamped `block_size` sweep, and `perf_ab.py` raw results.
+  - *Part 3:* 5-repo `coderef/` gap audit (`llm-compressor`, `vllm`, MLX `0.34.0`, `mlx-lm`, `sglang`) documenting 6 correctness/parity issues (with `git blame` origins), `sdpa_vector_2pass` `TK=2` register-spill root cause, `qmv_fast` tail-block unlock, `spin12` R1+R2-only GSM8K regression warning, and `8-bit K=5376` bandwidth analysis.
+- **`internal/log/log_2026-12-20.md`** — Chronological raw session log for all today's workstreams, exact measurements, checkpoint swaps, eval pass counts, and cross-session handoffs.
+- **Raw local measurement records (`data/perf/`, `data/chain_probe/`, `data/`):**
+  - `data/perf/ab_gemma-4-31B-it-8bit_dense_prefill_20261220.json`
+  - `data/perf/ab_gemma-4-31B-it-qat-4bit-g32_d512_chunk_20261220.json`
+  - `data/perf/ab_gemma-4-31B-it-qat-4bit-g32_d512_default_sampling_20261220.json`
+  - `data/perf/eval_gemma-4-26B-A4B-it-qat-4bit-g32_20261220.jsonl`
+  - `data/perf/eval_31b_qat_vs_8bit.jsonl`
+  - `data/perf/logit_parity_31b_qat_vs_bf16_chat.json`, `data/perf/logit_parity_31b_qat_vs_8bit_chat.json`
+  - `data/perf/logit_parity_26b_old_rtn_vs_bf16_chat.json`, `data/perf/logit_parity_26b_qat_vs_bf16_chat.json`
+  - `data/perf/profile_gemma-4-26B-A4B-it-qat-4bit-g32_20261220.json`, `data/perf/profile_gemma-4-31B-it-qat-4bit-g32_20261220-082420.json`
+  - `data/perf/wave3_bs{4,5,6,7}_20261220.json`
+  - `data/vlm_parity_gemma4_31b_qat.json`, `data/vlm_parity_gemma4_26b_qat.json`
+
+*(Note: `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` was written as a local-only artifact. Its actionable code bugs are summarized in Section 4 below so agents in clean worktrees still see them.)*
+
+---
+
+## 3. Chronological Release & Commit Spine (2026-12-20)
+
+| Commit | Version / Kind | Track | Summary |
+| :--- | :--- | :--- | :--- |
+| `51c1120c` | `v2.0.534` | Frontend | Mobile/iOS ergonomics, `--vvh` token, icon-only think toggle, CSS invariants, `createTailFollower`, open-fence fast path |
+| `e5d5b067` | `v2.0.535` | Frontend | Wake-sync throttling, emit diffing, idle paint cuts, keyboard-aware `--vvh` dialogs |
+| `21bdad7c` | `v2.0.536` | Gemma 4 / MLX | `DensePrefillQuantizedLinear` for M1/M2-class GPUs (`HEYLOOK_DENSE_PREFILL=0` off-switch), `moe_kernels._quantized_ok` fix |
+| `4ba0af70` | `v2.0.537` | Gemma 4 / MLX | Drafter SWA `key_offset` + `slice_sliding_shared_kv` full-window fix; opened `gemma4-31b-optimization.md` |
+| `048d63dd` | `v2.0.538` | Templates | Bundled creative chat-template library (22 variants, 5 families) + `scripts/chat_templates.py` |
+| `113fbb40` | `v2.0.539` | Quant / MLX | Native pure-MLX `scripts/convert_mlx.py` + `scripts/logit_parity_probe.py` + lossless Gemma 4 31B QAT & nested `mtp/` |
+| `62171781` | `v2.0.540` | Frontend | Live-browser e2e fixes (open-fence trailing newline, coarse `.btn--sm` specificity, `pin()` post-mutation) |
+| `604d46c7` | `v2.0.541` | Templates | First-class `preserve_thinking` control + server-rendered chat-template preview/diff/badges |
+| `3e84d07a` | `v2.0.542` | Gemma 4 / MLX | Pure-MLX `_d512_verify_chunk_size` causal verify SDPA chunking (`HEYLOOK_D512_VERIFY_CHUNK=0`) |
+| `cc3bc404` | `v2.0.543` | Templates | System-prefix cache key fix, Qwen 4/tool-scope badges, one-click Apply/Reload, `scripts/chat_templates.py probe` |
+| `7e289193` | `v2.0.544` | Quant / MLX | `scripts/_quant_ops.py` + `convert_mlx.py`: general `--mode ct`, pure-MLX `--mode oqe` (Metal LSQ + MACaQ), `mxfp4_ceil_x` / NVFP4 `4over6`, opt-in `--hadamard-rotate` |
+| `3cd7e433` | `v2.0.545` | Frontend | Holistic `PARAM_META` parity across Settings/Presets/Loom, Dynamic Type form widths, armed variant-only Apply |
+| `6765ad95` | docs | Templates | Added [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) |
+| `d1df3753` | docs | Templates | Added [../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md) |
+| `e6e528e9` | `v2.0.546` | Frontend | Unified new-doc sampler carry + `Carried: … [Reset]` bar, mobile-first `#/models -> Chat template` sheet, Chat de-clutter |
+| `5866519f` | docs | Frontend | Documented reconciled sampler carry and Carried Reset bar |
+| `fdbaadab` | `v2.0.547` | Gemma 4 / Quant | Closed Gemma 4 track; swapped lossless 26B-A4B QAT + `mtp/`; `256..131072` dense-prefill bounds; `HEYLOOK_OQE_METAL=0`; `speculative_argmax_from_hidden`; fixed `preserve_thinking` parity test |
+| `9bbd90bc` | docs | Frontend | Added [./active/frontend-unification.md](./active/frontend-unification.md) |
+| `daf689d4` | `v2.0.548` | Templates | `sources[].summary`, preview `reasoning_effort` selector, pruned `22 -> 17` bundled variants, blueprint review fixes |
+| `b006c441` | docs | Frontend | Tightened `frontend-unification.md` from cross-session review |
+| `1fb58f87` | `v2.0.549` | Frontend | Moved `.cfg-tmpl-sheet*` out of applet `@scope`, `closedby: 'closerequest'`, missing `carriedBar.clear()` paths |
+| `389f929b` | docs | Batching | Added [./active/shared-prefix-batch-decode.md](./active/shared-prefix-batch-decode.md) |
+
+---
+
+## 4. Consolidated Cross-Track Findings, Verified Landmines & Open Bugs
+
+### A. Verified Open Code Bugs / Gaps (Not Yet Fixed)
+
+From `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` Part 3 (none affect Gemma 4 31B or 26B-A4B today):
+
+1. **HIGH — Gemma 4 E2B/E4B mixed image+audio mask mismatch:** `chunked_prefill_policy` (`src/heylook_llm/models/gemma4/language.py`) checks `if has_visual and not has_audio:` while `_make_masks` still enables bidirectional vision overlay. Fix: share one `_uses_bidirectional_vision(token_types)` helper after verifying HF `modeling_gemma4.py`.
+2. **HIGH — `_ExactGemma4Verifier` drops `per_layer_inputs`:** Affects `exact_speculative_verify=True` on E2B/E4B (`hidden_size_per_layer_input > 0`) in `src/heylook_llm/models/gemma4/language.py`.
+3. **HIGH — Bundled Qwen 3.5/4 `mtp.*` stripped before shard split:** `qwen3_5/model.py` (and `qwen4/model.py`) intentionally strip `"mtp."` inside `model.sanitize(weights)`, which runs before `scripts/convert_mlx.py` partitions `mtp_keys` into `model-mtp.safetensors`. Fix: stash raw `mtp.*` keys before `model.sanitize()` in `convert_mlx.py`.
+4. **MEDIUM — `pad4` hardcodes `min_rows = 4`:** `src/heylook_llm/models/_primitives/kernels/linear_kernels.py` hardcodes `T in (2, 3) -> 4`. Per MLX `quantized.cpp`, non-Ultra gen `13/14` uses `min_rows = 3`, Ultra (`'d'`) / gen `>= 15` / NAX 4b use `4`, and NAX non-4b uses `6`.
+5. **MEDIUM — `compressed-tensors` `pack_factor` on 3/5/6-bit:** `scripts/_quant_ops.py` uses `32 // num_bits`; `vllm` itself mixes `Fraction(32, num_bits)` and `32 // num_bits`, and `compressed_tensors` is not installed locally to confirm. Verify against upstream `compressed_tensors.pack_to_int32` (2/4/8-bit agree everywhere) or fail closed on `3/5/6`-bit.
+6. **LOW — Divergent sibling NVFP4 `weight_global_scale` check:** `convert_compressed_tensors` in `scripts/_quant_ops.py` does not yet warn/fail when fused sibling projections carry distinct `weight_global_scale` values.
+
+### B. Dead Code & Sampler Bugs Tracked in `template-sampling-diversity.md`
+
+- **`loop_contrast` (`src/heylook_llm/providers/common/loop_cd.py`):** Dead code post-`mlx-vlm` removal (targets only `inkling2_loop*`, absent from native registry). Retire via `MessageCreateRequest._reject_retired_fields_payload` (`422`) and scrub any stored presets.
+- **`layer_contrast` (`src/heylook_llm/providers/common/layer_cd.py`):** `_project_captured_hidden()` omits Muse Glimmer 1.5's `output_multiplier` before softcapping at `20.0`, and the allowlist still carries 25+ retired `mlx-vlm` model names. Replace projection with `lm.speculative_logits_from_hidden(h_last)` and extract `ThinkingPhaseSession` into `providers/common/thinking_phase.py`.
+- **`llama-server` `adaptive_p` trap:** `common/sampling.cpp` silently ignores `adaptive_target` unless `"adaptive_p"` is explicitly listed in `"samplers"`, and skips greedy fallback at `temp == 0.0` whenever `"adaptive_p"` is included.
+
+### C. `B > 1` Landmines Tracked in `shared-prefix-batch-decode.md`
+
+1. **`_run_mrope_kernel` contiguity (`src/heylook_llm/models/_primitives/rope.py`):** Call `mx.contiguous(position_ids)` before indexing zero-stride `mx.broadcast_to` views.
+2. **Qwen 4 `rope_deltas` & MoE guard (`src/heylook_llm/models/qwen4/language.py`):** Tile `delta` when `delta.shape[0] < batch_size`, and relax `x.shape[0] == 1` on `Qwen4SparseMoeBlock.__call__` (the fused kernel already handles `B * T <= 16`).
+3. **`QSAKVCache` 3D `index_position_ids` (`src/heylook_llm/models/_primitives/caches.py`):** Tile `(3, B, S)` along **axis `1`**, not axis `0`.
+4. **`pad4` scope (`linear_kernels.py` / `verify_linear.py`):** Generalize `M = B * T in (2, 3)` (note: covers `head` and `FusedQuantizedLinears` only, not standalone `o_proj`/`down_proj`).
+
+### D. Important Empirical Cautions From Today
+
+- **26B-A4B `router.proj` stays `8b g64`:** In-memory ablation proved keeping `router.proj` at `8b g64` outperformed BF16 against the BF16 QAT source; the residual floor comes from 1-ULP hidden-state sensitivity across 30 layers of discrete top-8-of-128 routing, not router quantization.
+- **`DensePrefillQuantizedLinear` needs both floor and ceiling (`256..131072`):** Narrow 128-row MoE routers must stay on `qmm` so prefill and decode never flip discrete expert selections, while giant untied vocab heads stay off dense prefill to avoid transient multi-GB BF16 buffers.
+- **Opt-in `--hadamard-rotate` caution:** `llm-compressor`'s empirical Qwen3 W4A16 benchmark reports that R1+R2-only (without runtime R4) regressed GSM8K and inflated tied checkpoints (`tie_word_embeddings=false`). Keep `--hadamard-rotate` strictly opt-in and benchmark before promoting.
+- **Single-user 192 GB priorities:** Focus on bandwidth (`affine` + `bfloat16` scales: QAT 4-bit `g32`, `8b g64`, `oQe` 4/5/6-bit), single-stream MTP latency, and shared-prefix Loom batching (`B = 4..8` vs sequential MTP `B=1` baseline). Keep `w4a16-ct` re-downloads, runtime vision-shard eviction, KVarN/TurboQuant KV compression below extreme context, and local `qmv_fast` fork patches parked or skipped.
+
+---
+
+## 5. Consolidated Citations, Papers, Upstream PRs & Reference Codebases
+
+### A. Academic Papers (arXiv & Conferences)
+
+| Citation / ID | Title / Topic | Referenced In |
+| :--- | :--- | :--- |
+| [arXiv:2611.10649](https://arxiv.org/abs/2611.10649) | **MACaQ Flip-Refinement** (AAAI '27, Huawei CSL) — shrunk Gram `H + 3 * diag(H)` coordinate-descent code refinement | `scripts/_quant_ops.py`, `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` |
+| [arXiv:2607.24377](https://arxiv.org/abs/2607.24377) | **MXFP4 Universal Optimal Scaling (`ceil_x`, `c = 7.25`)** — data-free BF16 shared-exponent scaling | `scripts/_quant_ops.py`, [../mlx_conversion_guide.md](../mlx_conversion_guide.md) |
+| [arXiv:2504.19874](https://arxiv.org/abs/2504.19874) | **TurboQuant** (Google Research) — rotated Lloyd-Max KV quantization (2–4b) | `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` |
+| [arXiv:2501.01005](https://arxiv.org/abs/2501.01005) | **Cascade / Split-Context Attention LSE Merge** (§2.2, `merge_attn_states`) | [./active/shared-prefix-batch-decode.md](./active/shared-prefix-batch-decode.md) |
+| [arXiv:2403.10444](https://arxiv.org/abs/2403.10444) | **Lossless Block Verification** (Sun et al.) for speculative decoding | [../wiki/performance_optimizations.md](../wiki/performance_optimizations.md) |
+| [arXiv:2407.01082](https://arxiv.org/abs/2407.01082) | **Min-P Sampling** — dynamic relative truncation threshold | [../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md) |
+| [arXiv:2411.07641](https://arxiv.org/abs/2411.07641) | **Top-$n\sigma$** (ACL 2025) — temperature-invariant logit-space cutoff | [../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md), [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) |
+| [arXiv:2503.24370](https://arxiv.org/abs/2503.24370) | **Thinking Intervention** (Wu et al., Mar 2025) — in-thought token steering | [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) |
+| [arXiv:2510.12063](https://arxiv.org/abs/2510.12063) | **ThinkPilot** (Oct 2025) — training-free token-0 think-prefixes | [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) |
+| [arXiv:2506.19143](https://arxiv.org/abs/2506.19143) | **Thought Anchors** (Macar et al., Jun 2025) — causal resampling of early CoT sentences | [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) |
+| [arXiv:2510.01171](https://arxiv.org/abs/2510.01171) | **Verbalized Sampling** (Zhang et al., ICML 2026) — tail-candidate ideation diversity | [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) |
+| [arXiv:2510.15061](https://arxiv.org/abs/2510.15061) | **Antislop / FTPO** (Paech et al., ICLR 2026) | [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) |
+| [arXiv:2602.04896](https://arxiv.org/abs/2602.04896) | **Steering Externalities** (Xiong et al., Feb 2026) — why runtime steering stays in `apps/steering-lab/` | [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md) |
+| [arXiv:2606.00206](https://arxiv.org/abs/2606.00206) | **OverthinkPenalizer** — non-equivalent to logit bias under Gemma 4 `softcap` | `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` |
+| [arXiv:2612.02436](https://arxiv.org/abs/2612.02436) | **When Budget Forcing Fails** (Dec 2026) — `"Wait"` extensions add noise vs clean caps | [./active/template-sampling-diversity.md](./active/template-sampling-diversity.md), [../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md) |
+
+*(Additional methods surveyed without arXiv IDs in the notes: SpinQuant ICLR '25, QuaRot NeurIPS '24, FlatQuant ICML '25, OSTQuant ICLR '25, QEP NeurIPS '25, AutoRound / SignRoundV1-V2, Unsloth Dynamic 2.0, ParoQuant, FITQ, oQe/oQh, EXL3/QTIP/yaqa, SliM-LLM, BiLLM, ParetoQ, EoRA, LQER, Adaptive-P.)*
+
+### B. Upstream Repositories, Docs & PR/Issue Citations
+
+- **Quantization & Serving Docs:** [vllm-project/llm-compressor](https://github.com/vllm-project/llm-compressor) · [vLLM docs](https://docs.vllm.ai) · [sgl-project/sglang](https://github.com/sgl-project/sglang) · [sgl-project org repos](https://github.com/orgs/sgl-project/repositories?type=all)
+- **`ml-explore/mlx`:** `#2118` (Metal resource leak on stream teardown — `StreamPool` rationale), `#4294` (tiled 2-pass SDPA decode port in `omlx`), `#4860` / `#4890` / `#5100` (2/3/5/6-bit affine `qmv_mma` & aligned `qdot_safe` removal), `#5006` / `#5041` (FP32 intermediates in `mx.hadamard_transform`), `#5155` (SDPA short-context vector support), `#5177` (template parameter names in custom kernel cache keys), `#5178` (`MLX_ENABLE_INT8_QMM`, NAX-only), `#5182` (signed int32 overflow in SDPA window bounds), `#5195` (QR decomposition, `16ffd94a` overlay HEAD).
+- **`vllm-project/vllm-metal`:** `#1576` (grouped GQA `h4` NAX SDPA prefill, parked in [./BACKLOG.md](./BACKLOG.md)).
+- **`ggml-org/llama.cpp`:** PRs `#17927` / `#25830` (Adaptive-P), `#18675` / `#21551` (differential PEG autoparser), `#22645` (Top-$n\sigma$), `#25961` / `#28356` (`--reasoning-budget` + message).
+- **`vllm` / `SGLang` / `oMLX`:** `vllm` PR `#37112` (`thinking_token_budget`); `sglang` `#51615` / `#51718` (Gemma 4 vision pooling padding/FP32, already clean in Heylook), `#52081` (SpecForge/vLLM DFlash unscaled Gemma 4 embeddings); `omlx` commits `6d4b7d53` (M3-class dense-prefill regression), `774b56b1` (higher MTP ceiling), `#900` / `#903` / `#934` (`BatchRotatingKVCache.merge()` overshoot), `#2057` / `#4385` (`oQ4e` LSQ refit).
+- **Template & Parser Issues:** `huggingface/transformers#46561`, `transformers#35433`, `#40687`, `openvinotoolkit/model_server#4773`.
+
+### C. Local Reference Checkouts Referenced (`coderef/` & Sibling Checkouts)
+
+- `coderef/apple-mlx/mlx` (`16ffd94aa`), `coderef/apple-mlx/mlx-lm` (`0.31.4.dev131`), `coderef/apple-mlx/mlx-swift`, `coderef/apple-mlx/mlx-swift-lm`
+- `coderef/omlx` (`0.8.7`), `coderef/exllamav3` (`1.7.5`, `4a6d9e2255`), `coderef/mlx-vlm` (`0.8.5`)
+- `coderef/llm-compressor` (`6bb3b356b`), `coderef/vllm` (`82ff36623d`), `coderef/sglang` (`a879a02165`, outside default sandbox)
+- `coderef/llama.cpp` (canonical checkout `18e1bd7e51`, `b13524`), `coderef/apple-coreai/coreai-optimization` (`0.5.0` / `0.5.1.dev0`)
+
+---
+
+## 6. Suggested Reading Order
+
+- **For a human catching up in 10 minutes:**
+  1. Walk through the visual overview artifact generated beside this session (or scan Section 3 above).
+  2. Read the **Executive Matrix** in `internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md` (Part 1.1) and **Part 3.1** (open bugs).
+  3. Skim [./active/shared-prefix-batch-decode.md](./active/shared-prefix-batch-decode.md) (**Open Decisions** + **Waves 0–3**).
+  4. Skim [../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md) Section 4 (**Top 10 / Bottom 10**).
+  5. Skim [./active/frontend-unification.md](./active/frontend-unification.md) (**Codebase Ground Truth** + **Waves 0–4**).
+- **For an agent resuming execution:**
+  1. Read [./CURRENT.md](./CURRENT.md) and the **exact single active plan** matching your assignment in Section 1 above.
+  2. Check Section 4 above before touching `convert_mlx.py`, `gemma4/language.py`, `rope.py`, `qwen4/language.py`, `layer_cd.py`, or `loop_cd.py`.
+  3. Check `internal/log/log_2026-12-20.md` only when you need exact historical numbers or command invocations.
