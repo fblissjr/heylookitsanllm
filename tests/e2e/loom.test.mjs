@@ -521,6 +521,26 @@ test('canBatchArms gates on shared_prefix_batch, min_branch_batch_size, identica
     canBatchArms([armA, { body: { ...armB.body, layer_contrast: 0.8 } }], mlxRow),
     false,
   );
+  // Every non-arm key (including tools, thinking_loop_guard, layer_contrast, or future fields) must match.
+  assert.equal(
+    canBatchArms([armA, { body: { ...armB.body, tools: [{ name: 't' }] } }], mlxRow),
+    false,
+  );
+  assert.equal(
+    canBatchArms([armA, { body: { ...armB.body, thinking_loop_guard: 'strict' } }], mlxRow),
+    false,
+  );
+  assert.equal(
+    canBatchArms([
+      { body: { ...armA.body, layer_contrast: 0 } },
+      { body: { ...armB.body, layer_contrast: null } },
+    ], mlxRow),
+    false,
+  );
+  assert.equal(
+    canBatchArms([armA, { body: { ...armB.body, custom_prefix_flag: true } }], mlxRow),
+    false,
+  );
 });
 
 test('Wave 3.4: weaves-io pure helpers detect weave content and unsaved state', async () => {

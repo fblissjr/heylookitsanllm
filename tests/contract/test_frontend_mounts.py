@@ -227,6 +227,33 @@ def test_version_pinned_vendor_assets_are_immutable(client):
         assert mismatched.headers.get("cache-control") == "no-cache", dest
 
 
+def test_index_html_modulepreloads_resolve_and_match_vendor_versions(client):
+    import json
+    import re
+    from pathlib import Path
+
+    html = client.get("/").text
+    hrefs = re.findall(r"""<link\s+rel=["']modulepreload["']\s+href=["']([^"']+)["']""", html)
+    assert hrefs, "index.html declares no modulepreload entries"
+
+    manifest = json.loads(
+        (Path(__file__).resolve().parents[2] / "frontend" / "js" / "vendor" / "vendor.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    vendor_versions = {entry["dest"]: entry["version"] for entry in manifest["packages"].values()}
+
+    for href in hrefs:
+        resp = client.get(f"/{href}")
+        assert resp.status_code == 200, f"broken modulepreload: {href}"
+        if href.startswith("js/vendor/"):
+            path_part, _, query = href.partition("?")
+            dest = path_part.removeprefix("js/vendor/")
+            expected_v = vendor_versions[dest]
+            assert query == f"v={expected_v}", f"vendor modulepreload {href} does not match v={expected_v}"
+            assert resp.headers.get("cache-control") == "public, max-age=31536000, immutable", href
+
+
 def test_path_traversal_is_refused(client):
     """%2e%2e decodes to ".." -- and this now matters more than it used to.
 

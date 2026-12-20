@@ -9,7 +9,7 @@ Companion docs: [docs/rules/frontend.md](../docs/rules/frontend.md), [docs/wiki/
 | Layer | Path | What belongs here |
 | :--- | :--- | :--- |
 | **Shell & shared UI** | `frontend/core/` & `frontend/core/ui/` | Applet shell (`shell.js`), lifecycle (`applet.js`), reactive residency store (`server.js`), modal drawer (`drawer.js`), switcher (`switcher.js`), and reusable DOM widgets (`core/ui/{settings-panel,dialog,model-picker,document-settings,knob-help}.js`). Shared cross-applet widget styles live in `css/app.css` `@layer primitives`; body-mounted dialogs and `@scope (.auth-page)` `/login` styles live in `css/app.css` `@layer shell`. |
-| **Headless logic & clients** | `frontend/js/` | Zero-DOM or Node-testable modules (`api.js`, `streaming.js`, `settings.js`, `storage.js`, `markdown.js`, `markdown-stream.js`, `tail-follow.js`, `preset-io.js`, `preset-assist.js`, `audio-client.js`, `embed-kit.js`, `image-prep.js`, `utils.js`). Legacy shared DOM sections (`preset-bar.js`, `prompt-section.js`, `model-config.js`, `model-template-editor.js`, `load-panel.js`) stay here until touched. |
+| **Headless logic & clients** | `frontend/js/` | Zero-DOM or Node-testable modules (`api.js`, `streaming.js`, `settings.js`, `storage.js`, `markdown.js`, `markdown-stream.js`, `tail-follow.js`, `preset-io.js`, `preset-bar-logic.js`, `preset-assist.js`, `audio-client.js`, `embed-kit.js`, `image-prep.js`, `utils.js`). Legacy shared DOM sections (`preset-bar.js`, `prompt-section.js`, `model-config.js`, `model-template-editor.js`, `load-panel.js`) stay here until touched. |
 | **Vertical applet slice** | `frontend/applets/<id>/` | `manifest.json` (`"id": "<id>"`), `index.js` (`createApplet`), `<id>.css` wrapped in `@layer applet { @scope (.applet[data-applet="<id>"]) { ... } }`, and feature submodules wired through a circular-import-free `ctx.<id>` facade. |
 
 ## 2. Capability Map ("Need X -> Import Y")
@@ -26,7 +26,7 @@ Companion docs: [docs/rules/frontend.md](../docs/rules/frontend.md), [docs/wiki/
 | Isolated per-applet sampler state, `PARAM_META`, schema help badges, drafting pills, new-doc carry & reset bar | `createSettingsBag`, `PARAM_META`, `HELP_BADGE_LABELS`, `formatHelpBadges`, `derivePresetDraftingPill`, `carrySamplerParamsForNewDoc`, `createCarriedBar`, `droppedNote`, `rowModel`, `rowThinking` | `js/settings.js` |
 | Settings panel controls bound to a `SettingsBag` | `createSettingsPanel` | `core/ui/settings-panel.js` |
 | Model config form, RAM fit meter, prefix snapshots, & mobile chat-template editor | `createModelConfigEditor`, `buildPrefixSnapshotPanel`, `buildChatTemplatePanel`, `hasUnsavedTemplate` | `js/model-config.js`, `js/model-template-editor.js` |
-| Preset Recipe Card, provenance, Save/Overwrite sheet | `createPresetBar`, `paintPresetChip` | `js/preset-bar.js` |
+| Preset Recipe Card, provenance, Save/Overwrite sheet | `createPresetBar`, `paintPresetChip` (pure helpers in `js/preset-bar-logic.js`) | `js/preset-bar.js`, `js/preset-bar-logic.js` |
 | System prompt editor & system media strip | `createPromptSection`, `createSystemMediaStrip` | `js/prompt-section.js` |
 | Streaming SSE (CRLF/LF, retry, EOF flush) | `streamTypedSSE` | `js/streaming.js` |
 | Safe markdown & incremental open-fence streaming | `markdown.js`, `MarkdownStream` | `js/markdown.js`, `js/markdown-stream.js` |

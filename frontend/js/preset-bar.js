@@ -20,41 +20,28 @@ import { createEl, armedConfirm, debounce } from './utils.js';
 import { openModalDialog } from '../core/ui/dialog.js';
 import { api } from './api.js';
 import { readFact } from './engine.js';
-import { createSettingsBag, withoutInapplicable, PARAM_META, derivePresetDraftingPill } from './settings.js';
-import { paramValuesEqual, PRESET_KIND_LABELS, derivePresetKind } from './preset-io.js';
+import { createSettingsBag, derivePresetDraftingPill } from './settings.js';
+import { PRESET_KIND_LABELS, derivePresetKind } from './preset-io.js';
+import {
+  ROLE_CONFIG,
+  presetPrompt,
+  presetMedia,
+  mediaBlockKey,
+  mediaSig,
+  mergePreservingCustomMedia as mergeCustomMedia,
+  presetFingerprint,
+  computeProvenance,
+  wouldReplacePromptForPreset,
+  computePromptState,
+  isResetPreset,
+  filterPresetsForRole,
+} from './preset-bar-logic.js';
 import * as drawer from '../core/drawer.js';
 import { isFinePointer } from '../core/shell.js';
 
 const KIND_LABELS = PRESET_KIND_LABELS;
 const presetKind = derivePresetKind;
 let pickerInstanceSeq = 0;
-
-const ROLE_CONFIG = Object.freeze({
-  base: Object.freeze({
-    title: 'Choose Base',
-    matches: (k) => k === 'base' || k === 'recipe' || k === 'bundle',
-    autoClose: true,
-    empty: 'No base, recipe, or bundle presets match this filter.',
-  }),
-  addon: Object.freeze({
-    title: 'Add-ons',
-    matches: (k) => k === 'addon',
-    autoClose: false,
-    empty: 'No add-on presets match this filter.',
-  }),
-  media: Object.freeze({
-    title: 'Reference Media',
-    matches: (k) => k === 'media',
-    autoClose: false,
-    empty: 'No media presets match this filter.',
-  }),
-  sampler: Object.freeze({
-    title: 'Stack Knobs',
-    matches: (k) => k === 'sampler',
-    autoClose: false,
-    empty: 'No knob presets match this filter.',
-  }),
-});
 
 export function createPresetBar(ctx, {
   getPrompt, setPrompt, getMedia, setMedia, onStatus, docId, onIndicator,
@@ -123,9 +110,7 @@ export function createPresetBar(ctx, {
     onStatus(text, isError);
   }
 
-  const fingerprint = () => JSON.stringify(presets.map((p) => [
-    p.id, p.name, p.description ?? null, p.updated_at, p.kind, p.namespace, p.composition, p.tags,
-  ]));
+  const fingerprint = () => JSON.stringify(presets.map(presetFingerprint));
 
   const byId = () => new Map(presets.map((p) => [p.id, p]));
   const stampedStack = () => {
@@ -137,33 +122,16 @@ export function createPresetBar(ctx, {
     return list.length === 1 ? list[0] : null;
   };
 
-  const presetPrompt = (p) => p?.system_prompt || null;
-  const presetMedia = (p) => (Array.isArray(p?.system_media) && p.system_media.length ? p.system_media : []);
-  const mediaBlockKey = (b) => (
-    b?.source?.media_id || b?.source?.url || (b?.source?.data ? `b64:${b.source.data.slice(0, 32)}:${b.source.data.length}` : '')
-  );
-  const mediaSig = (blocks) => JSON.stringify((blocks ?? []).map(mediaBlockKey));
   const promptHasManualEdits = () => (
     lastResolvedDocId === (docId?.() ?? null)
     && lastResolvedPrompt !== null
     && (getPrompt() ?? null) !== lastResolvedPrompt
   );
-  const mergePreservingCustomMedia = (resolvedBlocks) => {
-    const curMedia = getMedia ? (getMedia() ?? []) : [];
-    const customBlocks = curMedia.filter((b) => {
-      const k = mediaBlockKey(b);
-      return k && !lastPresetMediaKeys.has(k);
-    });
-    const seen = new Set();
-    const merged = [];
-    for (const b of [...customBlocks, ...(resolvedBlocks ?? [])]) {
-      const k = mediaBlockKey(b);
-      if (k && seen.has(k)) continue;
-      if (k) seen.add(k);
-      merged.push(b);
-    }
-    return merged;
-  };
+  const mergePreservingCustomMedia = (resolvedBlocks) => mergeCustomMedia(
+    resolvedBlocks,
+    getMedia ? (getMedia() ?? []) : [],
+    lastPresetMediaKeys,
+  );
 
   const presetForNewDoc = () => (docId?.() ? (stamped() ?? null) : null);
 
@@ -198,87 +166,21 @@ export function createPresetBar(ctx, {
     });
   }
 
-  function samplerDrift(preset) {
-    const now = bag.snapshot();
-    const saved = withoutInapplicable(preset.params, model());
-    return Object.keys(PARAM_META).filter((k) => !paramValuesEqual(now[k] ?? null, saved[k] ?? null));
-  }
-
-  function driftParts(preset) {
-    const incoming = presetPrompt(preset);
-    const incomingMedia = presetMedia(preset);
-    const curMedia = getMedia ? (getMedia() ?? []) : [];
-    const fields = samplerDrift(preset);
-    return {
-      prompt: Boolean(incoming && incoming !== (getPrompt() ?? null)),
-      media: Boolean(incomingMedia.length && mediaSig(incomingMedia) !== mediaSig(curMedia)),
-      fields: fields.map((k) => PARAM_META[k].label.toLowerCase()),
-    };
-  }
-
   function provenance() {
-    const list = stampedStack();
-    if (!list.length) return null;
-    if (list.length === 1) {
-      const preset = list[0];
-      const kind = presetKind(preset);
-      if (kind === 'recipe') {
-        return {
-          id: preset.id,
-          ids: [preset.id],
-          name: preset.name,
-          stack: list,
-          carriesPrompt: true,
-          prompt: false,
-          media: false,
-          fields: [],
-          modified: false,
-          composed: true,
-        };
-      }
-      const { prompt, media, fields } = driftParts(preset);
-      return {
-        id: preset.id,
-        ids: [preset.id],
-        name: preset.name,
-        stack: list,
-        carriesPrompt: Boolean(presetPrompt(preset) || presetMedia(preset).length),
-        prompt,
-        media,
-        fields,
-        modified: prompt || media || fields.length > 0,
-        composed: false,
-      };
-    }
-    const primary = list.find((p) => {
-      const k = presetKind(p);
-      return k !== 'sampler' && k !== 'media';
-    }) ?? list[0];
-    const addons = list.filter((p) => presetKind(p) === 'addon');
-    const summaryName = addons.length
-      ? `${primary.name} + ${addons.length} ${addons.length === 1 ? 'add-on' : 'add-ons'}`
-      : `${primary.name} + ${list.length - 1}`;
-    return {
-      id: primary.id,
-      ids: list.map((p) => p.id),
-      name: summaryName,
-      stack: list,
-      carriesPrompt: list.some((p) => Boolean(presetPrompt(p) || presetMedia(p).length || presetKind(p) === 'recipe')),
-      prompt: false,
-      media: false,
-      fields: [],
-      modified: false,
-      composed: true,
-    };
+    return computeProvenance({
+      stackList: stampedStack(),
+      curPrompt: getPrompt() ?? null,
+      curMedia: getMedia ? (getMedia() ?? []) : [],
+      bagSnap: bag.snapshot(),
+      modelRow: model(),
+    });
   }
 
   function wouldReplacePrompt(preset) {
-    const kind = presetKind(preset);
-    if (kind === 'addon' || kind === 'media' || kind === 'sampler') return false;
-    const incoming = presetPrompt(preset);
-    const prompt = getPrompt();
-    if (kind === 'recipe') return Boolean(prompt);
-    return Boolean(incoming && prompt && incoming !== prompt);
+    return wouldReplacePromptForPreset({
+      preset,
+      curPrompt: getPrompt(),
+    });
   }
 
   function indicatorInfo() {
@@ -288,23 +190,10 @@ export function createPresetBar(ctx, {
   }
 
   function promptState() {
-    const prompt = getPrompt() ?? null;
-    const list = stampedStack();
-    if (list.length > 1) {
-      const promptItems = list.filter((p) => presetKind(p) !== 'sampler');
-      return {
-        prompt,
-        presetName: promptItems.length ? promptItems.map((p) => p.name).join(' + ') : null,
-        modified: false,
-      };
-    }
-    const preset = list[0] ?? null;
-    const source = presetPrompt(preset);
-    return {
-      prompt,
-      presetName: (source || presetKind(preset) === 'recipe') ? preset.name : null,
-      modified: Boolean(source && prompt !== source),
-    };
+    return computePromptState({
+      curPrompt: getPrompt() ?? null,
+      stackList: stampedStack(),
+    });
   }
 
   function syncIndicator() {
@@ -465,12 +354,6 @@ export function createPresetBar(ctx, {
       reportStatus(`Preset resolve failed: ${err.message}`, true);
     }
   }
-
-  const isResetPreset = (p) => (
-    Array.isArray(p?.tags)
-    && p.tags.includes('reset')
-    && Object.keys(p?.params ?? {}).length === 0
-  );
 
   function applyResetSampler(preset) {
     const map = byId();
@@ -931,18 +814,7 @@ export function createPresetBar(ctx, {
     const cfg = ROLE_CONFIG[pickerState.role] ?? ROLE_CONFIG.base;
     const current = provenance();
     const activeSet = new Set(readStackIds());
-    const q = pickerState.query.trim().toLowerCase();
-    const filtered = presets.filter((p) => {
-      if (!cfg.matches(presetKind(p))) return false;
-      if (pickerState.namespace === '__personal__' && p.namespace != null) return false;
-      if (pickerState.namespace !== '__all__' && pickerState.namespace !== '__personal__'
-          && p.namespace !== pickerState.namespace) return false;
-      if (q) {
-        const hay = `${p.name} ${p.description ?? ''} ${p.external_key ?? ''} ${(p.tags ?? []).join(' ')} ${p.system_prompt ?? ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const filtered = filterPresetsForRole(presets, pickerState);
     pickerListEl.replaceChildren(...(filtered.length
       ? filtered.map((p) => buildOption(p, current, activeSet, cfg))
       : [createEl('div', { class: 'settings-note muted small' }, [

@@ -2239,6 +2239,16 @@ class ForkedPrefixKVCache(_BaseCache):
             if rem_pre == 0 or self.prefix_keys is None or self.prefix_values is None:
                 self.prefix_keys = None
                 self.prefix_values = None
+                if self.suffix_len > self.max_size + self.step:
+                    keep = self.max_size
+                    cap = ((keep + self.step - 1) // self.step) * self.step
+                    new_k = mx.zeros((b, n_kv_heads, cap, k_dim), keys.dtype)
+                    new_v = mx.zeros((b, n_kv_heads, cap, v_dim), values.dtype)
+                    new_k[..., :keep, :] = self.suffix_keys[..., self.suffix_len - keep : self.suffix_len, :]
+                    new_v[..., :keep, :] = self.suffix_values[..., self.suffix_len - keep : self.suffix_len, :]
+                    self.suffix_keys = new_k
+                    self.suffix_values = new_v
+                    self.suffix_len = keep
                 start = max(0, self.suffix_len - self.max_size)
                 return (
                     self.suffix_keys[..., start : self.suffix_len, :],

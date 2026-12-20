@@ -737,3 +737,53 @@ def test_forked_prefix_kv_cache_swa_rollover_compaction_and_gemma4_parity():
     kv.update_and_fetch(mx.ones((1, 2, 4, 64)), mx.ones((1, 2, 4, 64)))
     assert isinstance(fork_cache([kv], 2, shared_prefix=True, min_saved_kv_tokens=100)[0], KVCache)
     assert isinstance(fork_cache([kv], 2, shared_prefix=True, min_saved_kv_tokens=4)[0], ForkedPrefixKVCache)
+
+
+@pytest.mark.unit
+def test_forked_prefix_swa_compacts_suffix_after_prefix_evicted():
+    mx = require_metal("Metal required")
+    from heylook_llm.models._primitives.caches import (
+        BufferedRotatingKVCache,
+        ForkedPrefixKVCache,
+        fork_cache,
+    )
+
+    mx.random.seed(7)
+    max_size = 16
+    step = 32
+    ref_rot = BufferedRotatingKVCache(max_size=max_size, keep=0, buffer_size=8)
+    pk0 = mx.random.normal((1, 2, 12, 32)).astype(mx.float32)
+    pv0 = mx.random.normal((1, 2, 12, 32)).astype(mx.float32)
+    ref_rot.update_and_fetch(pk0, pv0)
+
+    forked = fork_cache([ref_rot], 2, shared_prefix=True, min_saved_kv_tokens=1)[0]
+    assert isinstance(forked, ForkedPrefixKVCache)
+    forked.step = step
+
+    ref_b = fork_cache([ref_rot], 2, shared_prefix=False)[0]
+    assert isinstance(ref_b, BufferedRotatingKVCache)
+
+    for i in range(max_size + step + 20):
+        nk = mx.random.normal((2, 2, 1, 32)).astype(mx.float32)
+        nv = mx.random.normal((2, 2, 1, 32)).astype(mx.float32)
+        got_k, got_v = forked.update_and_fetch(nk, nv)
+        ref_k, ref_v = ref_b.update_and_fetch(nk, nv)
+        if forked.prefix_keys is None:
+            got_tail_k = got_k[..., -max_size:, :]
+            got_tail_v = got_v[..., -max_size:, :]
+            ref_tail_k = ref_k[..., -max_size:, :]
+            ref_tail_v = ref_v[..., -max_size:, :]
+            assert mx.allclose(got_tail_k, ref_tail_k).item(), f"key mismatch at step {i}"
+            assert mx.allclose(got_tail_v, ref_tail_v).item(), f"val mismatch at step {i}"
+        else:
+            # Before prefix eviction, verify combined trailing window matches ref_b.
+            fk_cat = mx.concatenate([mx.broadcast_to(got_k.prefix, (2, *got_k.prefix.shape[1:])), got_k.suffix], axis=2)
+            fv_cat = mx.concatenate([mx.broadcast_to(got_v.prefix, (2, *got_v.prefix.shape[1:])), got_v.suffix], axis=2)
+            w = min(int(fk_cat.shape[2]), max_size)
+            assert mx.allclose(fk_cat[..., -w:, :], ref_k[..., -w:, :]).item(), f"pre-evict key mismatch at step {i}"
+            assert mx.allclose(fv_cat[..., -w:, :], ref_v[..., -w:, :]).item(), f"pre-evict val mismatch at step {i}"
+
+    assert forked.prefix_keys is None
+    assert forked.suffix_keys is not None
+    assert int(forked.suffix_keys.shape[2]) <= 64
+    assert forked.suffix_len <= max_size + step

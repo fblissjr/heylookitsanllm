@@ -330,3 +330,112 @@ test('runPresetAssist preserves existing description when omitted and stages upd
   });
   assert.equal(updRes.proposals[0].description, 'Crisp rewrite');
 });
+
+test('preset-bar-logic: computeProvenance covers empty, single clean/drifted, recipe, and composed stacks', async () => {
+  const {
+    computeProvenance,
+    computePromptState,
+  } = await import('../../frontend/js/preset-bar-logic.js');
+
+  assert.equal(computeProvenance({ stackList: [] }), null);
+
+  const base = {
+    id: 'p-base',
+    name: 'Analyst',
+    system_prompt: 'Be rigorous.',
+    system_media: [{ source: { media_id: 'm1' } }],
+    params: { temperature: 0.4 },
+  };
+  const clean = computeProvenance({
+    stackList: [base],
+    curPrompt: 'Be rigorous.',
+    curMedia: [{ source: { media_id: 'm1' } }],
+    bagSnap: { temperature: 0.4 },
+  });
+  assert.equal(clean.composed, false);
+  assert.equal(clean.modified, false);
+  assert.deepEqual(clean.fields, []);
+
+  const drifted = computeProvenance({
+    stackList: [base],
+    curPrompt: 'Be brief.',
+    curMedia: [],
+    bagSnap: { temperature: 0.9 },
+  });
+  assert.equal(drifted.modified, true);
+  assert.equal(drifted.prompt, true);
+  assert.equal(drifted.media, true);
+  assert.deepEqual(drifted.fields, ['temperature']);
+
+  // Single recipe reports composed=true and never offers single-preset overwrite drift.
+  const recipe = { id: 'r1', name: 'Full Stack', composition: ['a', 'b'], params: {} };
+  const recProv = computeProvenance({ stackList: [recipe], curPrompt: 'custom', bagSnap: { temperature: 1.2 } });
+  assert.equal(recProv.composed, true);
+  assert.equal(recProv.modified, false);
+
+  // Multi-preset composed stack summarizes base + add-ons.
+  const addon = { id: 'a1', name: 'JSON', system_prompt: 'Return JSON.', prompt_mode: 'append', params: {} };
+  const composed = computeProvenance({ stackList: [base, addon], curPrompt: 'Be rigorous.\n\nReturn JSON.' });
+  assert.equal(composed.composed, true);
+  assert.equal(composed.modified, false);
+  assert.equal(composed.name, 'Analyst + 1 add-on');
+
+  const ps = computePromptState({ curPrompt: 'Be rigorous.\n\nReturn JSON.', prov: composed });
+  assert.equal(ps.presetName, 'Analyst + JSON');
+  assert.equal(ps.modified, false);
+
+  const psSingle = computePromptState({ curPrompt: 'Changed', prov: drifted });
+  assert.equal(psSingle.presetName, 'Analyst');
+  assert.equal(psSingle.modified, true);
+});
+
+test('preset-bar-logic: mergePreservingCustomMedia, wouldReplacePromptForPreset, isResetPreset, and filterPresetsForRole', async () => {
+  const {
+    mergePreservingCustomMedia,
+    wouldReplacePromptForPreset,
+    isResetPreset,
+    filterPresetsForRole,
+  } = await import('../../frontend/js/preset-bar-logic.js');
+
+  const custom = { source: { media_id: 'custom-1' } };
+  const oldPresetImg = { source: { media_id: 'preset-old' } };
+  const nextPresetImg = { source: { media_id: 'preset-new' } };
+  const merged = mergePreservingCustomMedia(
+    [nextPresetImg, custom],
+    [custom, oldPresetImg],
+    new Set(['preset-old']),
+  );
+  assert.deepEqual(merged.map((b) => b.source.media_id), ['custom-1', 'preset-new']);
+
+  const basePreset = { id: 'b1', name: 'Base', system_prompt: 'New prompt', prompt_mode: 'replace', params: {} };
+  const addonPreset = { id: 'a1', name: 'Addon', system_prompt: 'Extra', prompt_mode: 'append', params: {} };
+  const mediaPreset = { id: 'm1', name: 'Img', system_media: [custom], params: {} };
+  const samplerPreset = { id: 's1', name: 'Hot', params: { temperature: 1.3 } };
+  const resetPreset = { id: 's0', name: 'Reset', tags: ['reset'], params: {} };
+  const recipePreset = { id: 'r1', name: 'Recipe', composition: ['b1', 'a1'], params: {} };
+
+  assert.equal(wouldReplacePromptForPreset({ preset: addonPreset, curPrompt: 'Mine' }), false);
+  assert.equal(wouldReplacePromptForPreset({ preset: mediaPreset, curPrompt: 'Mine' }), false);
+  assert.equal(wouldReplacePromptForPreset({ preset: samplerPreset, curPrompt: 'Mine' }), false);
+  assert.equal(wouldReplacePromptForPreset({ preset: basePreset, curPrompt: '' }), false);
+  assert.equal(wouldReplacePromptForPreset({ preset: basePreset, curPrompt: 'New prompt' }), false);
+  assert.equal(wouldReplacePromptForPreset({ preset: basePreset, curPrompt: 'Mine' }), true);
+  assert.equal(wouldReplacePromptForPreset({ preset: recipePreset, curPrompt: 'Mine' }), true);
+
+  assert.equal(isResetPreset(resetPreset), true);
+  assert.equal(isResetPreset(samplerPreset), false);
+
+  const catalog = [
+    { ...basePreset, namespace: null, description: 'General assistant', tags: ['core'] },
+    { ...addonPreset, namespace: 'team', external_key: 'team:json', description: 'Output JSON', tags: ['schema'] },
+    { ...samplerPreset, namespace: 'bundled', description: 'High temp prose', tags: ['creative'] },
+    { ...resetPreset, namespace: 'bundled', description: 'Restore defaults' },
+    { ...recipePreset, namespace: 'team', description: 'Combined' },
+  ];
+  assert.deepEqual(filterPresetsForRole(catalog, { role: 'base' }).map((p) => p.id), ['b1', 'r1']);
+  assert.deepEqual(filterPresetsForRole(catalog, { role: 'base', namespace: '__personal__' }).map((p) => p.id), ['b1']);
+  assert.deepEqual(filterPresetsForRole(catalog, { role: 'base', namespace: 'team' }).map((p) => p.id), ['r1']);
+  assert.deepEqual(filterPresetsForRole(catalog, { role: 'addon', query: 'schema' }).map((p) => p.id), ['a1']);
+  assert.deepEqual(filterPresetsForRole(catalog, { role: 'addon', query: 'team:json' }).map((p) => p.id), ['a1']);
+  assert.deepEqual(filterPresetsForRole(catalog, { role: 'sampler', query: 'prose' }).map((p) => p.id), ['s1']);
+});

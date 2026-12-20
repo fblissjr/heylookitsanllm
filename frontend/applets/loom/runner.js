@@ -212,24 +212,13 @@ export async function runSequentialForks({
   }
 }
 
-const _BRANCH_PREFIX_KEYS = Object.freeze([
-  'model',
-  'system',
-  'messages',
-  'tools',
-  'tool_choice',
-  'thinking',
-  'reasoning_effort',
-  'preserve_thinking',
-  'thinking_loop_guard',
-]);
-
 const _BRANCH_ARM_KEYS = Object.freeze([
   ...Object.entries(PARAM_META)
     .filter(([k, m]) => m.section !== 'thinking' && k !== 'layer_contrast')
     .map(([k]) => k),
   'stop_sequences',
 ]);
+const _BRANCH_ARM_KEY_SET = new Set(_BRANCH_ARM_KEYS);
 
 function _stableJson(val) {
   return JSON.stringify(val ?? null);
@@ -244,16 +233,21 @@ export function canBatchArms(specs, modelRow) {
   const baseBody = specs[0]?.body;
   if (!baseBody || typeof baseBody !== 'object') return false;
   if (Number(baseBody.layer_contrast || 0) > 0) return false;
-  const basePrefix = Object.fromEntries(
-    _BRANCH_PREFIX_KEYS.map((k) => [k, _stableJson(baseBody[k])]),
-  );
 
-  for (let i = 1; i < specs.length; i += 1) {
-    const body = specs[i]?.body;
+  const sharedKeys = new Set();
+  for (const spec of specs) {
+    const body = spec?.body;
     if (!body || typeof body !== 'object') return false;
     if (Number(body.layer_contrast || 0) > 0) return false;
-    for (const k of _BRANCH_PREFIX_KEYS) {
-      if (_stableJson(body[k]) !== basePrefix[k]) return false;
+    for (const k of Object.keys(body)) {
+      if (!_BRANCH_ARM_KEY_SET.has(k)) sharedKeys.add(k);
+    }
+  }
+
+  for (const k of sharedKeys) {
+    const ref = _stableJson(baseBody[k]);
+    for (let i = 1; i < specs.length; i += 1) {
+      if (_stableJson(specs[i].body[k]) !== ref) return false;
     }
   }
   return true;
@@ -283,6 +277,7 @@ export async function runBatchedForks({
     }
     return arm;
   });
+  // Omit arm keys from base so arms without an explicit knob fall back to the model cascade.
   for (const k of _BRANCH_ARM_KEYS) delete base[k];
 
   const completed = new Set();

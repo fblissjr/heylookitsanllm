@@ -256,3 +256,53 @@ class TestRequestSchemaParity:
             assert isinstance(badges, list), key
             unknown = set(badges) - VALID_HELP_BADGES
             assert not unknown, f"{key} uses unknown help badges: {sorted(unknown)}"
+
+    def test_branch_arm_params_matches_non_thinking_request_samplers(self):
+        import json
+        from pathlib import Path
+        import shutil
+        import subprocess
+
+        from heylook_llm.schema.messages import BranchArmParams
+
+        thinking_and_contrast = {
+            "enable_thinking",
+            "reasoning_effort",
+            "preserve_thinking",
+            "thinking_budget_tokens",
+            "thinking_loop_guard",
+            "layer_contrast",
+        }
+        expected = (set(REQUEST_SAMPLER_FIELDS) - thinking_and_contrast) | {"stop_sequences"}
+        assert set(BranchArmParams.model_fields) == expected, (
+            f"BranchArmParams drifted from non-thinking REQUEST_SAMPLER_FIELDS: "
+            f"only_arm={sorted(set(BranchArmParams.model_fields) - expected)}, "
+            f"only_expected={sorted(expected - set(BranchArmParams.model_fields))}"
+        )
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node not installed")
+
+        repo_root = Path(__file__).resolve().parents[2]
+        proc = subprocess.run(
+            [
+                node,
+                "--input-type=module",
+                "-e",
+                "import { PARAM_META } from './frontend/js/settings.js'; console.log(JSON.stringify(PARAM_META));",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"failed to import PARAM_META: {proc.stderr}"
+        param_meta = json.loads(proc.stdout)
+        js_arm_keys = {
+            k for k, m in param_meta.items() if m.get("section") != "thinking" and k != "layer_contrast"
+        } | {"stop_sequences"}
+        assert js_arm_keys == set(BranchArmParams.model_fields), (
+            f"loom/runner.js _BRANCH_ARM_KEYS derivation drifted from BranchArmParams: "
+            f"only_js={sorted(js_arm_keys - set(BranchArmParams.model_fields))}, "
+            f"only_py={sorted(set(BranchArmParams.model_fields) - js_arm_keys)}"
+        )

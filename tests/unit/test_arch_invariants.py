@@ -193,7 +193,8 @@ def test_frontend_param_meta_matches_server_sampler_schema():
 def test_frontend_applets_have_no_unregistered_polling_intervals():
     """No unguarded setInterval timers in frontend/applets/; all active timers must pair with clearInterval."""
     expected_interval_files = {
-        "frontend/applets/audio/index.js": 2,
+        "frontend/applets/audio/stt.js": 1,
+        "frontend/applets/audio/voices.js": 1,
         "frontend/applets/chat/voice.js": 1,
     }
     actual: dict[str, int] = {}

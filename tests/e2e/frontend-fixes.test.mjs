@@ -557,7 +557,7 @@ test('body-mounted cfg-tmpl-sheet lives in app.css and Chat/Loom clear carriedBa
   const modelsCss = readFileSync(new URL('../../frontend/applets/models/models.css', import.meta.url), 'utf8');
   const appCss = readFileSync(new URL('../../frontend/css/app.css', import.meta.url), 'utf8');
   const modelConfigJs = readFileSync(new URL('../../frontend/js/model-template-editor.js', import.meta.url), 'utf8');
-  const chatJs = readFileSync(new URL('../../frontend/applets/chat/index.js', import.meta.url), 'utf8');
+  const chatJs = readFileSync(new URL('../../frontend/applets/chat/sidebar.js', import.meta.url), 'utf8');
   const loomJs = readFileSync(new URL('../../frontend/applets/loom/index.js', import.meta.url), 'utf8');
 
   assert.doesNotMatch(modelsCss, /\.cfg-tmpl-sheet\b/);

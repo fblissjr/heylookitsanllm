@@ -1042,7 +1042,7 @@
         body: "169780ed landed frontend/PRIMITIVES.md and test_frontend_js_invariants.py, while v2.0.550 and v2.0.554 modularized AGENTS.md, sharp_edges/, wiki/, api_contract/, and api_integration/ (40 KB cap). d717ef5b (v2.0.552) closed substrate-and-vision-hardening.md and all 6 Part 3 bugs alongside B>1 Wave 0.",
         jump: "bugs",
         links: [
-          { label: "docs/project/active/frontend-unification.md", href: "./active/frontend-unification.md" },
+          { label: "frontend/PRIMITIVES.md", href: "../../frontend/PRIMITIVES.md" },
           { label: "docs/project/2026-12-20_research_and_plans_index.md", href: "./2026-12-20_research_and_plans_index.md" }
         ]
       }
@@ -1052,7 +1052,7 @@
       { type: "permanent", badge: "Master Index", path: "docs/project/2026-12-20_research_and_plans_index.md", href: "./2026-12-20_research_and_plans_index.md", commit: "afcd16ad -> HEAD", desc: "Dual-audience routing table, full doc inventory, commit spine through v2.0.554 / 81e3d37c, bug ledger, and 15+ citations." },
       { type: "closed", badge: "Closed v2.0.557", path: "docs/project/active/shared-prefix-batch-decode.md", href: null, commit: "389f929b -> v2.0.557", desc: "Closed multi-branch shared-prefix decode: Wave 0 (fork_cache), Waves 1–2 (branch_runner, POST /v1/messages/branches, Loom canBatchArms), Wave 3 (ForkedPrefixKVCache, 2-kernel Metal shared_prefix_sdpa_lse)." },
       { type: "closed", badge: "Closed v2.0.555", path: "docs/project/active/template-sampling-diversity.md", href: null, commit: "6765ad95 -> 0b985c7e", desc: "Closed template & sampling diversity: thinking_phase, ThinkingConfig.prefix, Muse budgets/loop guard, SS_XTC + Top-NSigma, presets.description v9, 12-preset catalog." },
-      { type: "active", badge: "Wave 0 Done", path: "docs/project/active/frontend-unification.md", href: "./active/frontend-unification.md", commit: "9bbd90bc / 169780ed", desc: "Wave 0 landed (PRIMITIVES.md, test_frontend_js_invariants.py). Remaining: Wave 1 ctx.shell, Wave 2 core/ui/*, Wave 3 splits, Wave 4 CSS." },
+      { type: "closed", badge: "Closed v2.0.558", path: "docs/project/active/frontend-unification.md", href: null, commit: "9bbd90bc -> v2.0.558", desc: "Closed frontend unification Waves 0–4 + all 7 monolith splits, core/ui/* primitives, index.html ?v=3.5.2 + modulepreloads, static JS guards, and live Chrome E2E 55/55." },
       { type: "permanent", badge: "Blueprint", path: "docs/research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", href: "../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", commit: "d1df3753 / daf689d4", desc: "Advanced sampler audit (loop_cd deleted v2.0.551, layer_cd fixed v2.0.551), 7-engine matrix, SS_XTC/DRY/Top-NSigma/Adaptive-P math." },
       { type: "permanent", badge: "Guide", path: "docs/mlx_conversion_guide.md", href: "../mlx_conversion_guide.md", commit: "7e289193 / d717ef5b", desc: "Native pure-MLX convert_mlx.py + _quant_ops.py (qat, hardened ct 2/4/8b, oqe, pre-sanitize MTP extraction, opt-in Hadamard)." },
       { type: "permanent", badge: "Reference", path: "src/heylook_llm/data/chat_templates/README.md", href: "../../src/heylook_llm/data/chat_templates/README.md", commit: "048d63dd / daf689d4", desc: "Bundled creative chat-template library across 5 families (pruned from 22 to 17 structural variants)." },
@@ -1156,10 +1156,10 @@
       { name: "loom/index.js", lines: 2755, split: true },
       { name: "presets/index.js", lines: 2391, split: true },
       { name: "anatomy/index.js", lines: 2270, split: true },
-      { name: "chat/index.js", lines: 2037, split: false },
+      { name: "chat/index.js", lines: 2037, split: true },
       { name: "model-config.js", lines: 1443, split: true },
-      { name: "preset-bar.js", lines: 1180, split: false },
-      { name: "audio/index.js", lines: 1136, split: false },
+      { name: "preset-bar.js", lines: 1180, split: true },
+      { name: "audio/index.js", lines: 1136, split: true },
       { name: "perf/index.js", lines: 933, split: false },
       { name: "embeddings/index.js", lines: 744, split: false },
       { name: "models/index.js", lines: 695, split: false }
