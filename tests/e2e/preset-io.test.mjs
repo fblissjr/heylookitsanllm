@@ -266,3 +266,18 @@ test('Wave F2: planImport matches locally renamed presets by external_key before
   assert.equal(plan.changedExistingItems.length, 1);
   assert.equal(plan.changedExistingItems[0].existing.id, 'p1');
 });
+
+test('Wave 3.2: presets applet pure helpers parse tags, filter cards, and format param values', async () => {
+  const { parseTagsInput, matchesFilter, copyName } = await import('../../frontend/applets/presets/index.js');
+  const { formatParamVal } = await import('../../frontend/applets/presets/io-dialogs.js');
+  assert.deepEqual(parseTagsInput('JSON, concise, json,  , Contract '), ['json', 'concise', 'contract']);
+  assert.equal(formatParamVal('low'), 'low');
+  assert.equal(formatParamVal(0.75), '0.75');
+  assert.equal(formatParamVal(false), 'false');
+  assert.equal(copyName('Alpha', new Set(['Alpha'])), 'Alpha copy');
+  assert.equal(copyName('Alpha', new Set(['Alpha', 'Alpha copy'])), 'Alpha copy 2');
+  const p = { id: '1', name: 'Creative Fast', description: 'Crisp prose', kind: 'sampler', namespace: 'bundled', tags: ['prose'], params: { temperature: 0.9 } };
+  assert.equal(matchesFilter(p, { query: 'creative', kind: 'all', namespace: '__all__' }), true);
+  assert.equal(matchesFilter(p, { query: '', kind: 'base', namespace: '__all__' }), false);
+  assert.equal(matchesFilter(p, { query: '', kind: 'sampler', namespace: 'bundled' }), true);
+});
