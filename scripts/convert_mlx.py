@@ -159,6 +159,8 @@ _MTP_SHARD_PREFIXES = (
     "mtp_",
     "model.mtp.",
     "language_model.mtp.",
+    "language_model.model.mtp.",
+    "model.language_model.mtp.",
 )
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 
@@ -826,6 +828,58 @@ def _resolve_quant_spec(
     }
 
 
+def _prepare_bundled_mtp_for_conversion(
+    raw_mtp_weights: dict[str, mx.array],
+    raw_cfg: dict[str, Any],
+    canon_mt: str,
+) -> tuple[dict[str, mx.array], dict[str, nn.Module]]:
+    """Sanitize bundled ``mtp.*`` tensors and expose their modules for conversion."""
+    text_cfg = dict(raw_cfg.get("text_config") or raw_cfg)
+    if "model_type" not in text_cfg and raw_cfg.get("model_type"):
+        text_cfg["model_type"] = raw_cfg["model_type"]
+    if canon_mt in ("qwen3_5", "qwen3_5_moe"):
+        from heylook_llm.models.qwen3_5.mtp import (
+            Qwen3_5MTPConfig,
+            Qwen3_5MTPDraftModel,
+        )
+
+        mtp_drafter: Any = Qwen3_5MTPDraftModel(
+            Qwen3_5MTPConfig.from_dict(
+                {"model_type": "qwen3_5_mtp", "text_config": text_cfg}
+            )
+        )
+        sanitized = mtp_drafter.sanitize(raw_mtp_weights)
+        out_weights = {f"language_model.mtp.{k}": v for k, v in sanitized.items()}
+        out_mods = {
+            f"language_model.mtp.{name}": mod
+            for name, mod in mtp_drafter.named_modules()
+            if name
+        }
+        return out_weights, out_mods
+    if canon_mt == "qwen4":
+        from heylook_llm.models._primitives.fp8 import convert_qwen4_fp8_weights
+        from heylook_llm.models.qwen4.mtp import (
+            Qwen4ExpMTPConfig,
+            Qwen4ExpMTPDraftModel,
+        )
+
+        mtp_drafter = Qwen4ExpMTPDraftModel(
+            Qwen4ExpMTPConfig.from_dict(
+                {"model_type": "qwen4_exp_mtp", "text_config": text_cfg}
+            )
+        )
+        fp8_clean = convert_qwen4_fp8_weights(raw_mtp_weights)
+        sanitized = mtp_drafter.sanitize(fp8_clean)
+        out_weights = {f"language_model.mtp.{k}": v for k, v in sanitized.items()}
+        out_mods = {
+            f"language_model.mtp.{name}": mod
+            for name, mod in mtp_drafter.named_modules()
+            if name
+        }
+        return out_weights, out_mods
+    return dict(raw_mtp_weights), {}
+
+
 def _build_quantization_config(
     module_specs: dict[str, dict[str, Any]],
     *,
@@ -986,7 +1040,26 @@ def convert_checkpoint(
                 f"No compressed-tensors *.weight_packed keys found in {src_dir}."
             )
 
+    # Extract raw bundled mtp.* weights BEFORE model.sanitize(weights) strips them
+    # (Qwen 3.5 / 4 sanitize filters out mtp.* so it cannot affect base norm shifts).
+    raw_mtp_weights: dict[str, mx.array] = {}
+    if not is_drafter:
+        for mk in [k for k in weights if _shard_bucket(k) == "mtp"]:
+            raw_mtp_weights[mk] = weights.pop(mk)
+    if raw_mtp_weights and hadamard_rotate:
+        raise ValueError(
+            "--hadamard-rotate cannot be combined with checkpoints carrying bundled "
+            "MTP weights that share target embeddings/head."
+        )
+
     weights = model.sanitize(weights)
+    if raw_mtp_weights:
+        mtp_weights_san, mtp_mods = _prepare_bundled_mtp_for_conversion(
+            raw_mtp_weights, raw_cfg, canon_mt
+        )
+        for mk, mv in mtp_weights_san.items():
+            weights.setdefault(mk, mv)
+        module_map.update(mtp_mods)
 
     # Optional architecture-verified offline Hadamard rotation (zero runtime cost).
     hadamard_info: Optional[dict[str, Any]] = None
@@ -1585,6 +1658,17 @@ def convert_checkpoint(
                 declared_keys=v_declared,
             )
             del v_model, v_weights
+        if any(kind == "mtp" for kind, _name in written_shards):
+            if canon_mt in ("qwen3_5", "qwen3_5_moe"):
+                from heylook_llm.models.qwen3_5.mtp import load_bundled_qwen3_5_mtp
+
+                _mtp = load_bundled_qwen3_5_mtp(dst_dir, lazy=True)
+                del _mtp
+            elif canon_mt == "qwen4":
+                from heylook_llm.models.qwen4.mtp import load_bundled_qwen4_mtp
+
+                _mtp = load_bundled_qwen4_mtp(dst_dir, lazy=True)
+                del _mtp
         mx.clear_cache()
 
     elapsed = time.perf_counter() - t0

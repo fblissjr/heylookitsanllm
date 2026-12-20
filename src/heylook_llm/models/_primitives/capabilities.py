@@ -15,6 +15,8 @@ _SDPA_WINDOW_SUPPORT_CACHE: Optional[tuple[int, bool]] = None
 _NATIVE_GDN_CAPS: Optional[tuple[bool, bool, bool]] = None
 _DEVICE_IS_NAX_CACHE: Optional[tuple[str, bool]] = None
 _APPLE_GPU_GENERATION: Optional[int] = None
+_APPLE_GPU_IS_ULTRA: Optional[bool] = None
+_BATCHED_GDN_SUPPORTED: Optional[bool] = None
 
 
 def env_enabled(name: str, default: bool = True) -> bool:
@@ -73,8 +75,9 @@ def native_gdn_enabled() -> bool:
 
 def reset_native_gdn_caps_cache() -> None:
     """Clear the cached ``mx.fast.gated_delta_update`` probe (for unit tests)."""
-    global _NATIVE_GDN_CAPS
+    global _NATIVE_GDN_CAPS, _BATCHED_GDN_SUPPORTED
     _NATIVE_GDN_CAPS = None
+    _BATCHED_GDN_SUPPORTED = None
 
 
 def native_gdn_caps() -> tuple[bool, bool, bool]:
@@ -133,6 +136,40 @@ def native_gdn_caps() -> tuple[bool, bool, bool]:
 def mlx_has_native_gdn() -> bool:
     """True when ``mx.fast.gated_delta_update`` is usable on the active GPU."""
     return bool(native_gdn_enabled() and native_gdn_caps()[0])
+
+
+def supports_batched_gated_delta_update() -> bool:
+    """True when ``mx.fast.gated_delta_update`` executes ``B > 1, T = 1`` cleanly."""
+    global _BATCHED_GDN_SUPPORTED
+    if _BATCHED_GDN_SUPPORTED is not None:
+        return _BATCHED_GDN_SUPPORTED
+    if not native_gdn_enabled() or not native_gdn_caps()[0]:
+        _BATCHED_GDN_SUPPORTED = False
+        return False
+    try:
+        import mlx.core as mx
+
+        fn = getattr(getattr(mx, "fast", None), "gated_delta_update", None)
+        if not callable(fn) or not mx.metal.is_available():
+            _BATCHED_GDN_SUPPORTED = False
+            return False
+        q = mx.zeros((2, 1, 2, 32), dtype=mx.float32)
+        k = mx.zeros((2, 1, 2, 32), dtype=mx.float32)
+        v = mx.zeros((2, 1, 2, 32), dtype=mx.float32)
+        g = mx.ones((2, 1, 2), dtype=mx.float32)
+        beta = mx.zeros((2, 1, 2), dtype=mx.float32)
+        h0 = mx.zeros((2, 2, 32, 32), dtype=mx.float32)
+        out, st = fn(q, k, v, g, beta, initial_state=h0)
+        mx.eval(out, st)
+        ok = (
+            tuple(out.shape) == (2, 1, 2, 32)
+            and tuple(st.shape) == (2, 2, 32, 32)
+            and bool(mx.all(mx.isfinite(out)).item())
+        )
+    except Exception:
+        ok = False
+    _BATCHED_GDN_SUPPORTED = ok
+    return ok
 
 
 def mlx_d512_sdpa_min_kl() -> Optional[int]:
@@ -212,6 +249,42 @@ def apple_gpu_generation() -> int:
     return generation
 
 
+def apple_gpu_is_ultra() -> bool:
+    """True on Ultra-class Apple Silicon GPUs (architecture suffix ``d``, e.g. ``applegpu_g14d``)."""
+    global _APPLE_GPU_IS_ULTRA
+    if _APPLE_GPU_IS_ULTRA is not None:
+        return _APPLE_GPU_IS_ULTRA
+    is_ultra = False
+    try:
+        import mlx.core as mx
+
+        if mx.metal.is_available():
+            arch = str(mx.device_info().get("architecture") or "").lower()
+            is_ultra = arch.startswith("applegpu_g") and arch.endswith("d")
+    except Exception:
+        is_ultra = False
+    _APPLE_GPU_IS_ULTRA = is_ultra
+    return is_ultra
+
+
+def qmv_mma_min_rows(bits: int, mode: str = "affine") -> int:
+    """Minimum row count ``M = B * T`` where MLX Metal dispatches ``qmv_mma``.
+
+    Mirrors ``mlx/backend/metal/quantized.cpp`` (``use_qmv_mma``):
+    - non-NAX affine: ``3`` on non-Ultra GPU gen 13/14, ``4`` on Ultra (``d``),
+      gen >= 15, or unknown GPU generation (0);
+    - NAX affine 4-bit: ``4``;
+    - NAX non-4-bit (e.g. 8-bit) or non-affine modes: ``6``.
+    """
+    norm_mode = str(mode or "affine").lower()
+    if norm_mode == "affine" and not device_is_nax():
+        gen = apple_gpu_generation()
+        return 4 if (gen == 0 or gen >= 15 or apple_gpu_is_ultra()) else 3
+    if norm_mode == "affine" and int(bits) == 4:
+        return 4
+    return 6
+
+
 def mlx_build_info() -> dict[str, Any]:
     """Summarize MLX version and runtime Metal capabilities without failing on CPU hosts."""
     info: dict[str, Any] = {
@@ -252,6 +325,7 @@ def mlx_build_info() -> dict[str, Any]:
 
 __all__ = [
     "apple_gpu_generation",
+    "apple_gpu_is_ultra",
     "device_is_nax",
     "env_enabled",
     "mlx_build_info",
@@ -260,5 +334,7 @@ __all__ = [
     "mlx_sdpa_supports_window_size",
     "native_gdn_caps",
     "native_gdn_enabled",
+    "qmv_mma_min_rows",
     "reset_native_gdn_caps_cache",
+    "supports_batched_gated_delta_update",
 ]

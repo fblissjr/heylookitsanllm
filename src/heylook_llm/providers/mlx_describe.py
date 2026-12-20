@@ -585,6 +585,29 @@ def _vision(
         (preproc, "max_image_tokens"),
         (vision_cfg, "default_output_length"),
     )
+    raw_mt = str(
+        model_cfg.get("model_type")
+        or (model_cfg.get("text_config") or {}).get("model_type")
+        or ""
+    ).lower()
+    supported_soft_tokens: Optional[list[int]] = (
+        [70, 140, 280, 560, 1120] if raw_mt.startswith("gemma4") else None
+    )
+    img_cap = _pos_int(cfg.get("image_max_tokens"))
+    if img_cap is not None:
+        if supported_soft_tokens:
+            max_soft_tokens = max(
+                (t for t in supported_soft_tokens if t <= img_cap),
+                default=supported_soft_tokens[0],
+            )
+        else:
+            if patch_align_px is not None:
+                eff_max_px = img_cap * patch_align_px * patch_align_px
+                if min_pixels is not None and eff_max_px < min_pixels:
+                    eff_max_px = min_pixels
+                max_pixels = min(max_pixels, eff_max_px) if max_pixels else eff_max_px
+            if max_soft_tokens is not None:
+                max_soft_tokens = min(max_soft_tokens, img_cap)
 
     view = tpl_view if tpl_view is not None else chat_template_files.view(model_id, "mlx", cfg)
     supports_sys_media = chat_template_files.template_supports_system_media(view.template)
@@ -597,6 +620,7 @@ def _vision(
         native_grid_px=native_grid_px,
         temporal_patch_size=temporal_patch_size,
         max_soft_tokens=max_soft_tokens,
+        supported_soft_tokens=supported_soft_tokens,
     )
 
 

@@ -151,6 +151,7 @@ class Gemma4ImageProcessor(HFBaseImageProcessor):
     """
 
     model_input_names = ["pixel_values"]
+    SUPPORTED_SOFT_TOKENS = _SUPPORTED_SOFT_TOKENS
 
     def __init__(
         self,
@@ -180,6 +181,7 @@ class Gemma4ImageProcessor(HFBaseImageProcessor):
         self.do_convert_rgb = do_convert_rgb
         self.patch_size = patch_size
         self.max_soft_tokens = max_soft_tokens
+        self.supported_soft_tokens = list(_SUPPORTED_SOFT_TOKENS)
         self.pooling_kernel_size = pooling_kernel_size
 
     def aspect_ratio_preserving_resize(

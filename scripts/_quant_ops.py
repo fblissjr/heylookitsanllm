@@ -200,11 +200,17 @@ def unpack_ct_int32(
 ) -> mx.array:
     """Unpack ``compressed-tensors`` ``pack_to_int32`` tensor to ``uint32`` codes.
 
-    In ``compressed-tensors``, ``pack_factor = 32 // num_bits`` elements are
-    packed LSB-first per ``int32`` word along ``packed_dim`` (``1`` for
-    ``weight_packed``, ``0`` for asymmetric ``weight_zero_point``).
+    Only ``num_bits in (2, 4, 8)`` divide 32-bit words cleanly without word-boundary
+    straddling. Upstream ``compressed-tensors`` and ``vllm`` disagree on ``3/5/6``-bit
+    ``pack-quantized`` layouts, so those bit widths fail closed.
     """
-    if num_bits not in (2, 3, 4, 5, 6, 8):
+    if num_bits in (3, 5, 6):
+        raise ValueError(
+            f"Unsupported compressed-tensors pack-quantized num_bits={num_bits}: "
+            "3/5/6-bit int32 striding is unverified against upstream compressed-tensors "
+            "(only 2/4/8-bit divide 32-bit words cleanly)."
+        )
+    if num_bits not in (2, 4, 8):
         raise ValueError(f"Unsupported compressed-tensors num_bits={num_bits}.")
     if packed.dtype not in (mx.int32, mx.uint32):
         raise ValueError(
@@ -366,7 +372,7 @@ def _match_ct_weight_group(
         # Match against config_groups if multiple groups exist.
         if parsed_cfg is not None:
             for g in parsed_cfg["groups"]:
-                if g["type"] == "int" and g["num_bits"] in (2, 3, 4, 5, 6, 8):
+                if g["type"] == "int" and g["num_bits"] in (2, 4, 8):
                     pf = 32 // g["num_bits"]
                     if math.ceil(in_cols / pf) == p_cols and (
                         g["group_size"] in (None, gs)
@@ -374,8 +380,13 @@ def _match_ct_weight_group(
                         out = dict(g)
                         out["group_size"] = gs
                         return out
-        # Infer bits from p_cols vs in_cols.
-        for cand_bits in (4, 8, 2, 3, 5, 6):
+                if g["type"] == "int" and g["num_bits"] in (3, 5, 6):
+                    raise ValueError(
+                        f"Unsupported compressed-tensors pack-quantized num_bits={g['num_bits']}: "
+                        "3/5/6-bit int32 striding is unverified (only 2/4/8-bit divide 32-bit words cleanly)."
+                    )
+        # Infer bits from p_cols vs in_cols (2/4/8-bit only; 3/5/6-bit fail closed).
+        for cand_bits in (4, 8, 2):
             if math.ceil(in_cols / (32 // cand_bits)) == p_cols:
                 return {
                     "type": "int",
@@ -402,17 +413,18 @@ def convert_compressed_tensors(
     """Losslessly repack ``compressed-tensors`` checkpoints into native MLX layouts.
 
     Supports:
-    - ``pack-quantized`` WNA16 (``bits in {2, 3, 4, 5, 6, 8}``, ``group_size in
+    - ``pack-quantized`` WNA16 (``bits in {2, 4, 8}``, ``group_size in
       {32, 64, 128}``, symmetric AND asymmetric packed ``weight_zero_point``).
-      Fail-closed on ambiguous unpacked ``weight_zero_point == 0`` when
-      ``symmetric: true`` is not declared.
+      Fails closed on unverified ``3/5/6``-bit striding and on ambiguous
+      unpacked ``weight_zero_point == 0`` when ``symmetric: true`` is not declared.
     - ``mxfp4-pack-quantized`` (E2M1 ``uint8`` -> ``uint32`` + E8M0 ``g32``,
       with raw-byte ``255`` NaN check).
     - ``mxfp8-quantized`` (FP8 ``uint8`` -> ``uint32`` + E8M0 ``g32``).
     - ``nvfp4-pack-quantized`` (E2M1 ``uint8`` -> ``uint32`` + E4M3 ``g16`` +
       ``weight_global_scale`` divisor ``1/scale`` or ModelOpt ``weight_scale_2``
       multiplier; fails closed on non-unit global scale for plain ``nn.Linear``
-      unless ``allow_nvfp4_dequant_fallback=True``).
+      unless ``allow_nvfp4_dequant_fallback=True``, and fails closed when
+      ``_SIBLING_FUSION_GROUPS`` siblings carry divergent NVFP4 global scales).
 
     Returns ``(new_weights, per_prefix_mlx_quant_specs)``.
     """
@@ -421,6 +433,7 @@ def convert_compressed_tensors(
     )
     out = dict(weights)
     repacked_specs: dict[str, dict[str, Any]] = {}
+    nvfp4_inv_scales: dict[str, float] = {}
     switch_prefixes = switch_linear_prefixes or set()
 
     # Drop unused W4A4/W8A8 activation calibration scales cleanly.
@@ -516,6 +529,7 @@ def convert_compressed_tensors(
                         "bits": 4,
                         "mode": "nvfp4",
                     }
+                    nvfp4_inv_scales[prefix] = 1.0
                     continue
                 if prefix in switch_prefixes:
                     # QuantizedSwitchLinear supports per-expert global_scale = inv * 2688.
@@ -530,6 +544,8 @@ def convert_compressed_tensors(
                         "bits": 4,
                         "mode": "nvfp4",
                     }
+                    if inv_scale.size == 1:
+                        nvfp4_inv_scales[prefix] = float(inv_scale.reshape(-1)[0].item())
                     continue
                 if allow_nvfp4_dequant_fallback:
                     assert inv_scale is not None
@@ -551,10 +567,16 @@ def convert_compressed_tensors(
             )
 
         # --- Integer pack-quantized WNA16 -> MLX affine ---
-        if nb not in (2, 3, 4, 5, 6, 8):
+        if nb in (3, 5, 6):
+            raise ValueError(
+                f"Unsupported compressed-tensors pack-quantized num_bits={nb} on {prefix!r}: "
+                "3/5/6-bit int32 striding is unverified against upstream compressed-tensors "
+                "(only 2/4/8-bit divide 32-bit words cleanly)."
+            )
+        if nb not in (2, 4, 8):
             raise ValueError(
                 f"Unsupported compressed-tensors integer bit width {nb} on {prefix!r} "
-                "(MLX affine supports 2, 3, 4, 5, 6, 8)."
+                "(pack-quantized repacking supports 2, 4, 8)."
             )
         if gs not in (32, 64, 128):
             raise ValueError(
@@ -662,6 +684,30 @@ def convert_compressed_tensors(
         out[f"{prefix}.scales"] = scales
         out[f"{prefix}.biases"] = biases
         repacked_specs[prefix] = {"group_size": gs, "bits": nb, "mode": "affine"}
+
+    if nvfp4_inv_scales:
+        by_parent: dict[str, dict[str, float]] = defaultdict(dict)
+        for prefix, inv_val in nvfp4_inv_scales.items():
+            if "." in prefix:
+                parent, leaf = prefix.rsplit(".", 1)
+                by_parent[parent][leaf] = inv_val
+        for parent, children in sorted(by_parent.items()):
+            for group in _SIBLING_FUSION_GROUPS:
+                present = [leaf for leaf in group if leaf in children]
+                if len(present) < 2:
+                    continue
+                first_leaf = present[0]
+                first_scale = children[first_leaf]
+                for leaf in present[1:]:
+                    if not math.isclose(
+                        children[leaf], first_scale, rel_tol=1e-5, abs_tol=1e-6
+                    ):
+                        raise ValueError(
+                            f"Divergent NVFP4 global scale across sibling fusion group under "
+                            f"{parent!r}: {first_leaf}={first_scale:.6g} vs "
+                            f"{leaf}={children[leaf]:.6g}. Pass --nvfp4-dequant-fallback "
+                            "to dequantize these layers cleanly before fusion."
+                        )
 
     return out, repacked_specs
 

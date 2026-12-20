@@ -90,6 +90,7 @@ def build_vision_contract(
     native_grid_px: Optional[int] = None,
     temporal_patch_size: Optional[int] = None,
     max_soft_tokens: Optional[int] = None,
+    supported_soft_tokens: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     """Uniform ``engine.vision`` payload shared by MLX and GGUF describers."""
     return {
@@ -101,6 +102,11 @@ def build_vision_contract(
         "native_grid_px": native_grid_px,
         "temporal_patch_size": temporal_patch_size,
         "max_soft_tokens": max_soft_tokens,
+        "supported_soft_tokens": (
+            [int(t) for t in supported_soft_tokens]
+            if supported_soft_tokens is not None
+            else None
+        ),
     }
 
 
@@ -158,7 +164,8 @@ class EngineDescription(BaseModel):
         default=None,
         description="Derived vision tower geometry and multimodal wire capabilities "
                     "(supports_system_media, supports_video, patch_align_px, min_pixels, "
-                    "max_pixels, native_grid_px, temporal_patch_size, max_soft_tokens). "
+                    "max_pixels, native_grid_px, temporal_patch_size, max_soft_tokens, "
+                    "supported_soft_tokens). "
                     "Null for text-only models.")
     decoding: Optional[Dict[str, Fact]] = Field(
         default=None,

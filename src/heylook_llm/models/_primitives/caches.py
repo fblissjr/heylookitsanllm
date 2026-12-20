@@ -9,6 +9,7 @@ transaction helpers that duck-type cleanly across both native and upstream
 
 from __future__ import annotations
 
+from collections.abc import MutableSequence
 from typing import Any, Iterable, Optional
 
 import mlx.core as mx
@@ -2145,6 +2146,178 @@ def clone_prompt_cache(cache: Iterable[Any]) -> list[Any]:
     return [_clone_cache_entry(entry) for entry in cache]
 
 
+def _tile_batch_array(arr: mx.array, batch_size: int, *, axis: int = 0) -> mx.array:
+    if int(arr.shape[axis]) != 1:
+        raise ValueError(
+            f"fork_cache expects singleton batch axis={axis}, got shape {tuple(arr.shape)}."
+        )
+    if batch_size == 1:
+        return mx.contiguous(arr)
+    return mx.contiguous(mx.repeat(arr, batch_size, axis=axis))
+
+
+def _collect_mx_arrays(value: Any, out: list[mx.array]) -> None:
+    if isinstance(value, mx.array):
+        out.append(value)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            _collect_mx_arrays(item, out)
+
+
+def _fork_cache_entry(entry: Any, batch_size: int, eval_buf: list[mx.array]) -> Any:
+    if entry is None:
+        return None
+    if isinstance(entry, CacheList):
+        cloned = CacheList(
+            *(_fork_cache_entry(sub, batch_size, eval_buf) for sub in entry.caches)
+        )
+        return cloned
+    if type(entry) is QSAKVCache:
+        cloned = QSAKVCache()
+        cloned.step = entry.step
+        cloned.offset = entry.offset
+        if entry.keys is not None:
+            cloned.keys = _tile_batch_array(entry.keys, batch_size, axis=0)
+            eval_buf.append(cloned.keys)
+        if entry.values is not None:
+            cloned.values = _tile_batch_array(entry.values, batch_size, axis=0)
+            eval_buf.append(cloned.values)
+        if entry.index_keys is not None:
+            cloned.index_keys = _tile_batch_array(entry.index_keys, batch_size, axis=0)
+            eval_buf.append(cloned.index_keys)
+        if entry.index_position_ids is not None:
+            pos_axis = 1 if entry.index_position_ids.ndim == 3 else 0
+            cloned.index_position_ids = _tile_batch_array(
+                entry.index_position_ids, batch_size, axis=pos_axis
+            )
+            eval_buf.append(cloned.index_position_ids)
+        if entry.index_block_keys is not None:
+            cloned.index_block_keys = _tile_batch_array(
+                entry.index_block_keys, batch_size, axis=0
+            )
+            eval_buf.append(cloned.index_block_keys)
+        cloned.index_block_ratio = entry.index_block_ratio
+        return cloned
+    if type(entry) is BufferedRotatingKVCache:
+        cloned = BufferedRotatingKVCache(
+            max_size=entry.max_size,
+            keep=entry.keep,
+            buffer_size=getattr(entry, "buffer_size", 0),
+        )
+        if entry.keys is not None:
+            cloned.keys = _tile_batch_array(entry.keys, batch_size, axis=0)
+            eval_buf.append(cloned.keys)
+        if entry.values is not None:
+            cloned.values = _tile_batch_array(entry.values, batch_size, axis=0)
+            eval_buf.append(cloned.values)
+        cloned.offset = entry.offset
+        cloned._idx = entry._idx
+        cloned.start_position = entry.start_position
+        if hasattr(entry, "rotated"):
+            cloned.rotated = entry.rotated
+        return cloned
+    if type(entry) is RotatingKVCache:
+        cloned = RotatingKVCache(max_size=entry.max_size, keep=entry.keep)
+        if entry.keys is not None:
+            cloned.keys = _tile_batch_array(entry.keys, batch_size, axis=0)
+            eval_buf.append(cloned.keys)
+        if entry.values is not None:
+            cloned.values = _tile_batch_array(entry.values, batch_size, axis=0)
+            eval_buf.append(cloned.values)
+        cloned.offset = entry.offset
+        cloned._idx = entry._idx
+        if hasattr(entry, "rotated"):
+            cloned.rotated = entry.rotated
+        return cloned
+    if type(entry) is KVCache:
+        cloned = KVCache()
+        if entry.keys is not None:
+            cloned.keys = _tile_batch_array(entry.keys, batch_size, axis=0)
+            eval_buf.append(cloned.keys)
+        if entry.values is not None:
+            cloned.values = _tile_batch_array(entry.values, batch_size, axis=0)
+            eval_buf.append(cloned.values)
+        cloned.offset = entry.offset
+        return cloned
+    if type(entry) is QuantizedKVCache:
+        cloned = QuantizedKVCache(group_size=entry.group_size, bits=entry.bits)
+        if entry.keys is not None:
+            cloned.keys = tree_map(
+                lambda x: _tile_batch_array(x, batch_size, axis=0), entry.keys
+            )
+            _collect_mx_arrays(cloned.keys, eval_buf)
+        if entry.values is not None:
+            cloned.values = tree_map(
+                lambda x: _tile_batch_array(x, batch_size, axis=0), entry.values
+            )
+            _collect_mx_arrays(cloned.values, eval_buf)
+        cloned.offset = entry.offset
+        return cloned
+    if type(entry) is ArraysCache:
+        if entry.is_speculating:
+            raise ValueError(
+                "fork_cache cannot fork an ArraysCache with an active speculative transaction."
+            )
+        cloned = ArraysCache(len(entry.cache))
+        cloned.cache = [
+            _tile_batch_array(x, batch_size, axis=0) if x is not None else None
+            for x in entry.cache
+        ]
+        for x in cloned.cache:
+            if x is not None:
+                eval_buf.append(x)
+        if hasattr(entry, "offset"):
+            cloned.offset = entry.offset
+        if getattr(entry, "left_padding", None) is not None:
+            lp = entry.left_padding
+            cloned.left_padding = (
+                _tile_batch_array(lp, batch_size, axis=0)
+                if isinstance(lp, mx.array)
+                else [lp[0]] * batch_size
+            )
+            if isinstance(cloned.left_padding, mx.array):
+                eval_buf.append(cloned.left_padding)
+        if getattr(entry, "lengths", None) is not None:
+            ln = entry.lengths
+            cloned.lengths = (
+                _tile_batch_array(ln, batch_size, axis=0)
+                if isinstance(ln, mx.array)
+                else [ln[0]] * batch_size
+            )
+            if isinstance(cloned.lengths, mx.array):
+                eval_buf.append(cloned.lengths)
+        return cloned
+    raise TypeError(f"fork_cache does not support cache type {type(entry).__name__}.")
+
+
+def fork_cache(
+    prompt_cache: Iterable[Any],
+    batch_size: int,
+    *,
+    consume_donor: bool = False,
+) -> list[Any]:
+    """Fork a singleton (``B=1``) prompt cache into a contiguous ``B=batch_size`` cache.
+
+    Evaluates each layer immediately so lazy concat/repeat graphs cannot spike peak
+    memory. With ``consume_donor=True`` on a mutable sequence, drops each donor
+    layer right after its forked tensors are materialized.
+    """
+    b = int(batch_size)
+    if b < 1:
+        raise ValueError(f"fork_cache requires batch_size >= 1, got {batch_size!r}.")
+    is_mutable = isinstance(prompt_cache, MutableSequence)
+    forked: list[Any] = []
+    for idx, entry in enumerate(prompt_cache):
+        eval_buf: list[mx.array] = []
+        cloned = _fork_cache_entry(entry, b, eval_buf)
+        if eval_buf:
+            mx.eval(*eval_buf)
+        forked.append(cloned)
+        if consume_donor and is_mutable:
+            prompt_cache[idx] = None
+    return forked
+
+
 __all__ = [
     "ArraysCache",
     "BufferedRotatingKVCache",
@@ -2164,6 +2337,7 @@ __all__ = [
     "create_attention_mask",
     "create_causal_mask",
     "ensure_buffered_rotating_caches",
+    "fork_cache",
     "get_qsa_kv_cache_class",
     "iter_leaf_caches",
     "make_arrays_cache",

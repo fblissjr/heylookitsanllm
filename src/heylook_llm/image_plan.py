@@ -72,13 +72,28 @@ def _pos_int(value: Any) -> int | None:
     return None
 
 
-def _provider_vision_geometry(provider: Any) -> dict[str, int | None]:
+def _soft_token_tiers(value: Any) -> list[int] | None:
+    if not isinstance(value, (list, tuple)):
+        return None
+    tiers = sorted({int(t) for t in value if isinstance(t, int) and not isinstance(t, bool) and t > 0})
+    return tiers or None
+
+
+def _snap_soft_token_tier(max_tokens: int, tiers: list[int] | None) -> int | None:
+    if not tiers:
+        return None
+    capped = min(int(max_tokens), tiers[-1])
+    return max((t for t in tiers if t <= capped), default=tiers[0])
+
+
+def _provider_vision_geometry(provider: Any) -> dict[str, Any]:
     """Read patch-grid geometry from the loaded provider's files/processor."""
-    geom: dict[str, int | None] = {
+    geom: dict[str, Any] = {
         "patch_align_px": None,
         "min_pixels": None,
         "max_pixels": None,
         "max_soft_tokens": None,
+        "supported_soft_tokens": None,
     }
     cfg = getattr(provider, "config", None) or {}
     if getattr(provider, "provider_name", "") == "gguf":
@@ -106,6 +121,8 @@ def _provider_vision_geometry(provider: Any) -> dict[str, int | None]:
                     fact = vision.get(key)
                     val = getattr(fact, "value", fact) if fact is not None else None
                     geom[key] = _pos_int(val)
+                sst = vision.get("supported_soft_tokens")
+                geom["supported_soft_tokens"] = _soft_token_tiers(getattr(sst, "value", sst))
         except Exception:
             pass
 
@@ -128,6 +145,10 @@ def _provider_vision_geometry(provider: Any) -> dict[str, int | None]:
             geom["max_pixels"] = _pos_int(getattr(ip, "max_pixels", None))
         if geom["max_soft_tokens"] is None:
             geom["max_soft_tokens"] = _pos_int(getattr(ip, "max_soft_tokens", None))
+        if geom["supported_soft_tokens"] is None:
+            geom["supported_soft_tokens"] = _soft_token_tiers(
+                getattr(ip, "supported_soft_tokens", None)
+            )
         size = getattr(ip, "size", None)
         if isinstance(size, dict):
             if geom["min_pixels"] is None:
@@ -146,19 +167,24 @@ def _recommend_for_budget(
     h: int,
     *,
     max_tokens: int,
-    geom: dict[str, int | None],
-    price_fn: Callable[[int, int], tuple[int, list[int] | None]],
-    cache: dict[tuple[int, int], tuple[int, list[int] | None]],
+    geom: dict[str, Any],
+    price_fn: Callable[..., tuple[int, list[int] | None]],
+    cache: dict[Any, tuple[int, list[int] | None]],
 ) -> tuple[list[int], int] | None:
     """Solve a patch-aligned size under ``max_tokens`` and verify via ``price_fn``."""
     align = geom.get("patch_align_px")
     if not align:
         return None
+    tiers = geom.get("supported_soft_tokens")
+    snapped_tier = _snap_soft_token_tier(max_tokens, tiers)
 
     def _priced(cw: int, ch: int) -> tuple[int, list[int] | None]:
-        key = (cw, ch)
+        key = (cw, ch, snapped_tier)
         if key not in cache:
-            cache[key] = price_fn(cw, ch)
+            if snapped_tier is not None:
+                cache[key] = price_fn(cw, ch, soft_tokens=snapped_tier)
+            else:
+                cache[key] = price_fn(cw, ch)
         return cache[key]
 
     rw, rh = solve_aligned_size_for_budget(
@@ -169,6 +195,7 @@ def _recommend_for_budget(
         min_pixels=geom.get("min_pixels"),
         max_pixels=geom.get("max_pixels"),
         max_soft_tokens=geom.get("max_soft_tokens"),
+        supported_soft_tokens=tiers,
     )
     tokens, _ = _priced(rw, rh)
     # Delimiter/framing tokens (e.g. <|vision_start|> + <|vision_end|>) can push
@@ -185,6 +212,7 @@ def _recommend_for_budget(
                 min_pixels=geom.get("min_pixels"),
                 max_pixels=geom.get("max_pixels"),
                 max_soft_tokens=geom.get("max_soft_tokens"),
+                supported_soft_tokens=tiers,
             )
             if (rw2, rh2) != (rw, rh):
                 tokens2, _ = _priced(rw2, rh2)
@@ -195,13 +223,14 @@ def _recommend_for_budget(
 
 def _static_vision_geometry_from_config(
     model_id: str, config: dict[str, Any]
-) -> tuple[str, dict[str, int | None]]:
+) -> tuple[str, dict[str, Any]]:
     """Derive static vision patch-grid geometry from checkpoint files without loading."""
-    geom: dict[str, int | None] = {
+    geom: dict[str, Any] = {
         "patch_align_px": None,
         "min_pixels": None,
         "max_pixels": None,
         "max_soft_tokens": None,
+        "supported_soft_tokens": None,
     }
     provider_kind = str(config.get("provider") or "").strip().lower()
     if provider_kind == "gguf" or (not provider_kind and config.get("mmproj_path")):
@@ -232,6 +261,8 @@ def _static_vision_geometry_from_config(
                     fact = vision.get(key)
                     val = getattr(fact, "value", fact) if fact is not None else None
                     geom[key] = _pos_int(val)
+                sst = vision.get("supported_soft_tokens")
+                geom["supported_soft_tokens"] = _soft_token_tiers(getattr(sst, "value", sst))
         except Exception:
             pass
     return "mlx", geom
@@ -330,6 +361,7 @@ def plan_unloaded(
                 min_pixels=geom.get("min_pixels"),
                 max_pixels=geom.get("max_pixels"),
                 max_soft_tokens=geom.get("max_soft_tokens"),
+                supported_soft_tokens=geom.get("supported_soft_tokens"),
             )
             row["recommended"] = [rw, rh]
             row["recommended_tokens"] = max(1, (rw // align) * (rh // align))
@@ -407,13 +439,25 @@ def _plan_mlx(provider, sizes, *, max_tokens: int | None = None) -> dict:
             base = vlm_prepare_inputs(processor, prompts=text_prompt)["input_ids"].shape[-1]
             prompt = vlm_apply_chat_template(processor, config, messages, num_images=1,
                                              enable_thinking=False)
-            cache: dict[tuple[int, int], tuple[int, list[int] | None]] = {}
+            cache: dict[Any, tuple[int, list[int] | None]] = {}
 
-            def price_one(pw: int, ph: int) -> tuple[int, list[int] | None]:
-                key = (pw, ph)
+            def price_one(
+                pw: int, ph: int, *, soft_tokens: int | None = None
+            ) -> tuple[int, list[int] | None]:
+                key = (pw, ph, soft_tokens)
                 if key not in cache:
-                    out = vlm_prepare_inputs(processor, images=[_synthetic(pw, ph)], prompts=prompt,
-                                             image_token_index=token_id)
+                    extra = (
+                        {"max_soft_tokens": int(soft_tokens)}
+                        if soft_tokens is not None
+                        else {}
+                    )
+                    out = vlm_prepare_inputs(
+                        processor,
+                        images=[_synthetic(pw, ph)],
+                        prompts=prompt,
+                        image_token_index=token_id,
+                        **extra,
+                    )
                     n = int(out["input_ids"].shape[-1])
                     cache[key] = (n - base, _extract_mlx_target(out, patch))
                 return cache[key]

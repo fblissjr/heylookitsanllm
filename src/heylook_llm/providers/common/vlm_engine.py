@@ -697,6 +697,15 @@ def _extract_per_image_hashes(
                         pv_i = pv_i[:valid, :]
                         pos_i = pos_i[:valid, :]
             h_i = hash_image_payload(pixel_values=pv_i)
+            if pos_i is None and getattr(pv_i, "ndim", 0) == 3:
+                grid_digest = int.from_bytes(
+                    hashlib.sha256(
+                        f"1x{int(pv_i.shape[-2])}x{int(pv_i.shape[-1])}".encode("ascii")
+                    ).digest()[:8],
+                    "little",
+                    signed=True,
+                )
+                h_i = _fold_media_salt(h_i, grid_digest)
             if pos_i is not None:
                 h_i = _fold_media_salt(h_i, hash_image_payload(pixel_values=pos_i))
             hashes.append(h_i)
@@ -711,10 +720,25 @@ def _extract_per_image_hashes(
             and pixel_values.ndim == 3
             and int(image_pos.shape[1]) == int(pixel_values.shape[1])
         )
+        raw_sizes = raw_inputs.get("image_sizes")
+        size_rows: Optional[list[Any]] = None
+        if isinstance(raw_sizes, mx.array) and raw_sizes.ndim == 2 and int(raw_sizes.shape[0]) == n_images:
+            size_rows = raw_sizes.tolist()
+        elif isinstance(raw_sizes, (list, tuple)) and len(raw_sizes) == n_images:
+            size_rows = list(raw_sizes)
         hashes = []
         for idx in range(n_images):
             pv_i = pixel_values[idx]
             pos_i = image_pos[idx] if has_pos else None
+            grid_hw: Optional[tuple[int, int]] = None
+            if pixel_values.ndim == 4:
+                if size_rows is not None and len(size_rows[idx]) >= 2:
+                    h_i, w_i = int(size_rows[idx][0]), int(size_rows[idx][1])
+                    if 0 < h_i <= int(pv_i.shape[-2]) and 0 < w_i <= int(pv_i.shape[-1]):
+                        pv_i = pv_i[:, :h_i, :w_i]
+                        grid_hw = (h_i, w_i)
+                if grid_hw is None:
+                    grid_hw = (int(pv_i.shape[-2]), int(pv_i.shape[-1]))
             if pos_i is not None:
                 # Trim trailing -1 batch padding so an image hashes identically
                 # whether sent alone or alongside a larger image in the same batch.
@@ -722,10 +746,17 @@ def _extract_per_image_hashes(
                 if 0 < valid < int(pos_i.shape[0]):
                     pv_i = pv_i[:valid, :]
                     pos_i = pos_i[:valid, :]
-            h_i = hash_image_payload(pixel_values=pv_i)
+            h_i_hash = hash_image_payload(pixel_values=pv_i)
+            if grid_hw is not None:
+                grid_digest = int.from_bytes(
+                    hashlib.sha256(f"1x{grid_hw[0]}x{grid_hw[1]}".encode("ascii")).digest()[:8],
+                    "little",
+                    signed=True,
+                )
+                h_i_hash = _fold_media_salt(h_i_hash, grid_digest)
             if pos_i is not None:
-                h_i = _fold_media_salt(h_i, hash_image_payload(pixel_values=pos_i))
-            hashes.append(h_i)
+                h_i_hash = _fold_media_salt(h_i_hash, hash_image_payload(pixel_values=pos_i))
+            hashes.append(h_i_hash)
         return tuple(hashes)
 
     # Layout 4: Fallback to per-image PIL content keys + span token length.

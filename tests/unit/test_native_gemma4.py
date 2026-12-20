@@ -884,4 +884,110 @@ def test_gemma4_speculative_argmax_from_hidden_matches_softcapped_logits():
             assert mx.array_equal(got, ref).item(), f"{label} T={t} argmax mismatch"
 
 
+@pytest.mark.unit
+def test_gemma4_mixed_image_audio_mask_and_chunked_prefill_policy():
+    raw = _dense_text_cfg(num_layers=2)
+    raw["sliding_window"] = 4
+    raw["use_bidirectional_attention"] = "vision"
+    lm = Gemma4LanguageModel(Gemma4TextConfig.from_dict(raw))
+
+    # Vision tokens (1) stay bidirectional; audio tokens (3) stay strictly causal.
+    mm_types = mx.array([[0, 1, 1, 3, 3, 0]], dtype=mx.int32)
+    h = mx.zeros((1, 6, raw["hidden_size"]), dtype=mx.float32)
+    masks = lm.model._make_masks(h, [None, None], mm_token_type_ids=mm_types)
+    swa_mask = masks[0]
+    assert isinstance(swa_mask, mx.array)
+    mx.eval(swa_mask)
+    grid = swa_mask.tolist()
+    # Vision span [1, 2] sees forward inside its own block.
+    assert grid[1][2] is True
+    assert grid[2][1] is True
+    # Audio span [3, 4] stays causal (pos 3 cannot see pos 4).
+    assert grid[3][4] is False
+    assert grid[4][3] is True
+
+    # Mixed image+audio must require span-safe chunking just like image-only prompts.
+    assert (
+        lm.chunked_prefill_policy(
+            draft_model=None,
+            prefill_kwargs={"mm_token_type_ids": mm_types},
+            span_safe_chunking=False,
+        )
+        is False
+    )
+    assert (
+        lm.chunked_prefill_policy(
+            draft_model=None,
+            prefill_kwargs={"mm_token_type_ids": mm_types},
+            span_safe_chunking=True,
+        )
+        is True
+    )
+    # Audio-only prompts remain causal and allow regular chunked prefill.
+    audio_only = mx.array([[0, 3, 3, 0]], dtype=mx.int32)
+    assert (
+        lm.chunked_prefill_policy(
+            draft_model=None,
+            prefill_kwargs={"mm_token_type_ids": audio_only},
+            span_safe_chunking=False,
+        )
+        is True
+    )
+
+
+@pytest.mark.unit
+def test_exact_gemma4_verifier_forwards_per_layer_inputs():
+    from heylook_llm.models._primitives.caches import KVCache, RotatingKVCache
+    from heylook_llm.models.gemma4.language import _EXACT_VERIFIER
+
+    raw = _dense_text_cfg(num_layers=2)
+    raw["hidden_size_per_layer_input"] = 16
+    raw["vocab_size_per_layer_input"] = 64
+    raw["exact_speculative_verify"] = False
+    mx.random.seed(91)
+    lm = Gemma4LanguageModel(Gemma4TextConfig.from_dict(raw))
+    mx.eval(lm.parameters())
+
+    def _fresh_cache():
+        return [
+            RotatingKVCache(max_size=raw["sliding_window"]),
+            KVCache(),
+        ]
+
+    prefix = mx.array([[1, 5, 9, 12]], dtype=mx.int32)
+    verify_toks = mx.array([[3, 7, 11, 15]], dtype=mx.int32)
+
+    cache_ref = _fresh_cache()
+    _ = lm(prefix, cache=cache_ref)
+    out_ref = lm(verify_toks, cache=cache_ref, capture_layer_ids=[0, 1])
+
+    cache_ver = _fresh_cache()
+    _ = lm(prefix, cache=cache_ver)
+    out_ver = _EXACT_VERIFIER(
+        lm,
+        verify_toks,
+        cache=cache_ver,
+        capture_layer_ids=[0, 1],
+    )
+    mx.eval(out_ref.logits, out_ver.logits, *out_ref.hidden_states, *out_ver.hidden_states)
+    assert float(mx.max(mx.abs(out_ref.logits - out_ver.logits)).item()) < 1e-4
+    for h_ref, h_ver in zip(out_ref.hidden_states, out_ver.hidden_states):
+        assert float(mx.max(mx.abs(h_ref - h_ver)).item()) < 1e-4
+
+    # Also check caller-supplied precomputed per_layer_inputs sliced by cache offset.
+    full_toks = mx.concatenate([prefix, verify_toks], axis=1)
+    full_pli = lm.model.get_per_layer_inputs(full_toks)
+    cache_pli = _fresh_cache()
+    _ = lm(prefix, cache=cache_pli, per_layer_inputs=full_pli)
+    out_pli = _EXACT_VERIFIER(
+        lm,
+        verify_toks,
+        cache=cache_pli,
+        per_layer_inputs=full_pli,
+    )
+    mx.eval(out_pli.logits)
+    assert float(mx.max(mx.abs(out_ref.logits - out_pli.logits)).item()) < 1e-4
+
+
+
 

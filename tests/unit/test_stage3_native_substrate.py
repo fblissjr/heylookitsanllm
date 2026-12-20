@@ -402,6 +402,72 @@ class TestNativeRoPEAndFusedLinears:
             monkeypatch.setattr(lk, "apple_gpu_generation", lambda: 14)
             monkeypatch.setattr(lk.mx, "dequantize", counting_dequantize)
 
+    def test_qmv_mma_min_rows_batched_gdn_and_m_padding_parity(self, monkeypatch):
+        from heylook_llm.models._primitives import capabilities as caps
+        from heylook_llm.models._primitives import verify_linear as vl
+        from heylook_llm.models._primitives.kernels import linear_kernels as lk
+
+        cases = (
+            # (gen, is_ultra, is_nax, bits, mode, expected)
+            (13, False, False, 4, "affine", 3),
+            (14, False, False, 8, "affine", 3),
+            (14, True, False, 4, "affine", 4),
+            (14, True, False, 8, "affine", 4),
+            (15, False, False, 4, "affine", 4),
+            (0, False, False, 8, "affine", 4),
+            (17, False, True, 4, "affine", 4),
+            (17, False, True, 8, "affine", 6),
+            (14, False, False, 4, "mxfp4", 6),
+        )
+        for gen, is_ultra, is_nax, bits, mode, expected in cases:
+            monkeypatch.setattr(caps, "apple_gpu_generation", lambda g=gen: g)
+            monkeypatch.setattr(caps, "apple_gpu_is_ultra", lambda u=is_ultra: u)
+            monkeypatch.setattr(caps, "device_is_nax", lambda n=is_nax: n)
+            assert caps.qmv_mma_min_rows(bits, mode) == expected, (
+                gen,
+                is_ultra,
+                is_nax,
+                bits,
+                mode,
+            )
+
+        caps.reset_native_gdn_caps_cache()
+        if caps.native_gdn_caps()[0]:
+            assert caps.supports_batched_gated_delta_update() is True
+
+        # Check flattened M = B * T padding against HEYLOOK_VERIFY_PAD4=0 on both
+        # non-NAX (min_rows=4) and simulated NAX 8-bit (min_rows=6).
+        mx, nn = lk.mx, lk.nn
+        mx.random.seed(31)
+        box = nn.Module()
+        box.head = nn.Linear(256, 64, bias=False)
+        box.head.update({"weight": mx.random.normal((64, 256)).astype(mx.bfloat16)})
+        nn.quantize(box, group_size=64, bits=8)
+        box_vl = vl.nn.Module()
+        box_vl.head = vl.nn.Linear(256, 64, bias=False)
+        box_vl.head.update({"weight": box.head.weight if vl.nn is nn else vl.mx.random.normal((64, 256)).astype(vl.mx.bfloat16)})
+        if vl.nn is nn:
+            box_vl.head = box.head
+        else:
+            vl.nn.quantize(box_vl, group_size=64, bits=8)
+        for min_rows in (4, 6):
+            monkeypatch.setattr(lk, "qmv_mma_min_rows", lambda *_a, r=min_rows, **_kw: r)
+            monkeypatch.setattr(vl, "qmv_mma_min_rows", lambda *_a, r=min_rows, **_kw: r)
+            monkeypatch.setattr(vl, "_PAD4_MIN_OUT_ROWS", 64)
+            for b, t in ((2, 1), (3, 1), (1, 2), (1, 3), (1, 4), (1, 5)):
+                x = mx.random.normal((b, t, 256)).astype(mx.bfloat16)
+                monkeypatch.setenv(lk.ENV_VERIFY_PAD4, "0")
+                ref = lk.quantized_head_logits(box.head, x, min_out_rows=64)
+                ref_arg = vl.target_verify_quantized_argmax(box_vl.head, x)
+                monkeypatch.delenv(lk.ENV_VERIFY_PAD4)
+                got = lk.quantized_head_logits(box.head, x, min_out_rows=64)
+                got_arg = vl.target_verify_quantized_argmax(box_vl.head, x)
+                mx.eval(ref, got, ref_arg, got_arg)
+                assert got.shape == ref.shape == (b, t, 64)
+                assert ref_arg is not None and got_arg is not None
+                assert mx.array_equal(mx.argmax(got, axis=-1), mx.argmax(ref, axis=-1)).item()
+                assert mx.array_equal(got_arg, ref_arg).item()
+
 
 @pytest.mark.unit
 class TestNativeMTPDraftAndSpeculativeOps:

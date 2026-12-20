@@ -14,6 +14,9 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from .capabilities import env_enabled, qmv_mma_min_rows
+from .kernels.linear_kernels import ENV_VERIFY_PAD4, MIN_VERIFY_T
+
 AFFINE_BITS = frozenset((2, 3, 4, 5, 6, 8))
 FIXED_FORMATS = {
     "mxfp4": (4, 32),
@@ -351,21 +354,27 @@ def target_verify_quantized_argmax(
 ) -> Optional[mx.array]:
     """Compute (optionally masked) quantized argmax using native MLX ``quantized_matmul``.
 
-    Zero-pads ``T in (2, 3)`` to 4 on wide heads (``N >= 32768``) so MLX 0.33.0
+    Flattens 3D ``(B, T, K)`` and zero-pads ``M = B * T`` up to
+    ``qmv_mma_min_rows(bits, mode)`` on wide heads (``N >= 32768``) so MLX
     dispatches ``affine_qmv_mma`` instead of repeated single-row ``qmv``.
     """
     if not supports_quantization(linear):
         return None
+    mode = str(getattr(linear, "mode", "affine"))
+    bits = int(getattr(linear, "bits", 4))
+    min_rows = qmv_mma_min_rows(bits, mode)
     if (
-        str(getattr(linear, "mode", "affine")) == "affine"
+        mode == "affine"
         and x.ndim == 3
-        and int(x.shape[0]) == 1
-        and int(x.shape[1]) in (2, 3)
         and int(linear.weight.shape[0]) >= _PAD4_MIN_OUT_ROWS
+        and env_enabled(ENV_VERIFY_PAD4, default=True)
+        and MIN_VERIFY_T <= int(x.shape[0]) * int(x.shape[1]) < min_rows
     ):
-        t = int(x.shape[1])
-        pad = mx.zeros((1, 4 - t, int(x.shape[2])), dtype=x.dtype)
-        logits = linear(mx.concatenate([x, pad], axis=1))[:, :t, :]
+        b, t, k = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+        m = b * t
+        x_flat = x.reshape(1, m, k)
+        pad = mx.zeros((1, min_rows - m, k), dtype=x.dtype)
+        logits = linear(mx.concatenate([x_flat, pad], axis=1))[:, :m, :].reshape(b, t, -1)
     else:
         logits = linear(x)
     if token_mask is not None:

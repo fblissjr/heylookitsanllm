@@ -128,3 +128,189 @@ def test_image_plan_route_serves_unloaded_vlm_and_returns_409_without_geometry()
         r409 = client.post("/v1/models/no-geom/image-plan", json={"sizes": [[448, 448]]})
         assert r409.status_code == 409
         assert "never loads" in r409.text
+
+
+def test_supported_soft_tokens_lifts_image_plan_ceiling_above_default():
+    from heylook_llm.providers.common.vision_resize import solve_aligned_size_for_budget
+
+    tiers = [70, 140, 280, 560, 1120]
+    # 48px patch grid -> 1120 soft tokens = 1120 * 48 * 48 px.
+    w, h = solve_aligned_size_for_budget(
+        2048,
+        2048,
+        max_tokens=1120,
+        patch_align_px=48,
+        max_soft_tokens=280,
+        supported_soft_tokens=tiers,
+    )
+    assert w % 48 == 0 and h % 48 == 0
+    assert 280 < (w // 48) * (h // 48) <= 1120
+
+    # Non-tier max_tokens=600 snaps down to 560 (largest supported tier <= 600).
+    w560, h560 = solve_aligned_size_for_budget(
+        2048,
+        2048,
+        max_tokens=600,
+        patch_align_px=48,
+        max_soft_tokens=280,
+        supported_soft_tokens=tiers,
+    )
+    assert 280 < (w560 // 48) * (h560 // 48) <= 560
+
+    fake_vision = {
+        "patch_align_px": SimpleNamespace(value=48),
+        "min_pixels": SimpleNamespace(value=None),
+        "max_pixels": SimpleNamespace(value=None),
+        "max_soft_tokens": SimpleNamespace(value=280),
+        "supported_soft_tokens": SimpleNamespace(value=tiers),
+    }
+    cfg = {"provider": "mlx", "model_path": "/fake/gemma4", "vision": True}
+    with patch("heylook_llm.providers.mlx_describe._vision", return_value=fake_vision):
+        res_default = image_plan.plan_unloaded("gemma4-vlm", cfg, [[2048, 2048]])
+        assert res_default["images"][0]["tokens"] <= 280
+        res_hi = image_plan.plan_unloaded("gemma4-vlm", cfg, [[2048, 2048]], max_tokens=1120)
+        assert 280 < res_hi["images"][0]["recommended_tokens"] <= 1120
+
+
+def test_all_five_native_vlm_processors_zero_resample_on_aligned_input():
+    from PIL import Image
+
+    from heylook_llm.models.gemma4.processor import Gemma4ImageProcessor
+    from heylook_llm.models.mistral5.processor import Mistral5ImageProcessor
+    from heylook_llm.models.muse_glimmer.processor import MuseGlimmerImageProcessor
+    from heylook_llm.models.qwen3_5.processor import Qwen3VLImageProcessor
+    from heylook_llm.models.qwen4.processor import Qwen4Processor
+
+    def _forbid_resize(*_args, **_kwargs):
+        raise AssertionError("Image.resize must not be called on already-aligned inputs")
+
+    with patch.object(Image.Image, "resize", side_effect=_forbid_resize):
+        # 1. Gemma 4: patch_size=16, pooling=3 -> align 48; 768x768 is the exact
+        # fixed point for max_soft_tokens=280 (16*16=256 <= 280 < 17*17=289).
+        g_img = Image.new("RGB", (768, 768), (120, 120, 120))
+        g_proc = Gemma4ImageProcessor(patch_size=16, pooling_kernel_size=3, max_soft_tokens=280)
+        g_proc.preprocess([g_img])
+
+        # 2. Qwen 3.5 & 3. Qwen 4 (Qwen4Processor inherits Qwen3VLProcessor / Qwen3VLImageProcessor).
+        assert Qwen4Processor.__mro__[1].__name__ == "Qwen3VLProcessor"
+        q_img = Image.new("RGB", (256, 256), (120, 120, 120))
+        q35_proc = Qwen3VLImageProcessor(
+            patch_size=16,
+            merge_size=2,
+            size={"shortest_edge": 32 * 32 * 4, "longest_edge": 32 * 32 * 1024},
+        )
+        q35_proc.preprocess([q_img])
+
+        # 4. Muse-Glimmer: patch_size=14, merge_size=2 -> align 28; 280x280 = 100 tokens <= 256.
+        m_img = Image.new("RGB", (280, 280), (120, 120, 120))
+        muse_proc = MuseGlimmerImageProcessor(patch_size=14, merge_size=2, max_image_tokens=256)
+        muse_proc._process_one(m_img)
+
+        # 5. Mistral 5: patch_size=16, longest_edge=1540; 256x256 exact match (cv2 also forbidden).
+        ms_img = Image.new("RGB", (256, 256), (120, 120, 120))
+        ms_proc = Mistral5ImageProcessor(patch_size=16, size={"longest_edge": 1540})
+        try:
+            import cv2
+
+            with patch.object(cv2, "resize", side_effect=_forbid_resize):
+                ms_proc.preprocess([ms_img])
+        except ImportError:
+            ms_proc.preprocess([ms_img])
+
+
+def test_mlx_describe_and_image_max_tokens_all_five_native_vlms(tmp_path):
+    import json
+    from PIL import Image
+
+    from heylook_llm.config import MLXModelConfig
+    from heylook_llm.models.gemma4.processor import Gemma4ImageProcessor
+    from heylook_llm.models.mistral5.processor import Mistral5ImageProcessor
+    from heylook_llm.models.muse_glimmer.processor import MuseGlimmerImageProcessor
+    from heylook_llm.models.qwen3_5.processor import Qwen3VLImageProcessor
+    from heylook_llm.providers import mlx_describe
+    from heylook_llm.providers.common.vision_resize import image_budget_processor_kwargs
+
+    assert "image_max_tokens" in MLXModelConfig.model_fields
+
+    # Synthetic Gemma 4 checkpoint exposes supported_soft_tokens=[70, 140, 280, 560, 1120]
+    # and snaps image_max_tokens cleanly (including unlocking 560/1120 above default 280).
+    g_dir = tmp_path / "gemma4_mock"
+    g_dir.mkdir()
+    (g_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "gemma4",
+                "vision_config": {"patch_size": 16, "pooling_kernel_size": 3},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (g_dir / "processor_config.json").write_text(
+        json.dumps(
+            {
+                "image_processor": {
+                    "patch_size": 16,
+                    "pooling_kernel_size": 3,
+                    "max_soft_tokens": 280,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    vis_default = mlx_describe._vision("g", {"model_path": str(g_dir), "vision": True})
+    assert vis_default["supported_soft_tokens"] == [70, 140, 280, 560, 1120]
+    assert vis_default["max_soft_tokens"] == 280
+
+    vis_hi = mlx_describe._vision(
+        "g", {"model_path": str(g_dir), "vision": True, "image_max_tokens": 600}
+    )
+    assert vis_hi["max_soft_tokens"] == 560
+
+    vis_1120 = mlx_describe._vision(
+        "g", {"model_path": str(g_dir), "vision": True, "image_max_tokens": 1120}
+    )
+    assert vis_1120["max_soft_tokens"] == 1120
+
+    # Truthful image_budget_processor_kwargs & real token-count effect across all families.
+    g_ip = Gemma4ImageProcessor(patch_size=16, pooling_kernel_size=3, max_soft_tokens=280)
+    assert image_budget_processor_kwargs(
+        SimpleNamespace(image_processor=g_ip), 600
+    ) == {"max_soft_tokens": 560}
+    assert image_budget_processor_kwargs(
+        SimpleNamespace(image_processor=g_ip), 140
+    ) == {"max_soft_tokens": 140}
+    big = Image.new("RGB", (1024, 1024), (100, 100, 100))
+    _, tok_140 = g_ip.preprocess([big], max_soft_tokens=140)
+    _, tok_560 = g_ip.preprocess([big], max_soft_tokens=560)
+    assert tok_140[0] <= 140 and tok_560[0] > 280 and tok_560[0] <= 560
+
+    q_ip = Qwen3VLImageProcessor(
+        patch_size=16,
+        merge_size=2,
+        size={"shortest_edge": 32 * 32 * 4, "longest_edge": 32 * 32 * 1024},
+    )
+    q_kw = image_budget_processor_kwargs(SimpleNamespace(image_processor=q_ip), 100)
+    assert q_kw == {"max_pixels": 100 * 32 * 32}
+    q_out = q_ip.preprocess([big], **q_kw)
+    _, gh, gw = [int(v) for v in q_out["image_grid_thw"][0]]
+    assert (gh // 2) * (gw // 2) <= 100
+
+    class _MaxTokProc:
+        def __call__(self, images=None, text=None, max_image_tokens=None, **kwargs):
+            return None
+
+    m_ip = MuseGlimmerImageProcessor(patch_size=14, merge_size=2, max_image_tokens=256)
+    m_kw = image_budget_processor_kwargs(_MaxTokProc(), 64)
+    assert m_kw == {"max_image_tokens": 64}
+    m_out = m_ip([big], **m_kw)
+    _, mgh, mgw = [int(v) for v in m_out["image_grid_thw"][0]]
+    assert (mgh // 2) * (mgw // 2) <= 64
+
+    ms_ip = Mistral5ImageProcessor(patch_size=32, size={"longest_edge": 1540})
+    ms_kw = image_budget_processor_kwargs(_MaxTokProc(), 64)
+    assert ms_kw == {"max_image_tokens": 64}
+    ms_out = ms_ip.preprocess([big], patch_size=32, **ms_kw)
+    mh, mw = ms_out["image_sizes"][0]
+    assert (mh // 32) * (mw // 32) <= 64
+
+

@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+import math
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -123,6 +124,8 @@ def _to_rgb_pil(image: Any) -> Image.Image:
 
 
 def _resize_area(image: Image.Image, width: int, height: int) -> np.ndarray:
+    if (width, height) == image.size:
+        return np.asarray(image, dtype=np.float32)
     try:
         import cv2
 
@@ -181,6 +184,7 @@ class Mistral5ImageProcessor(ImageProcessingMixin):
         self,
         images: Any,
         patch_size: Optional[int] = None,
+        max_image_tokens: Optional[int] = None,
         **kwargs: Any,
     ) -> BatchFeature:
         del kwargs
@@ -188,6 +192,11 @@ class Mistral5ImageProcessor(ImageProcessingMixin):
         longest = int(self.size.get("longest_edge", 1540))
         mean = np.array(self.image_mean, dtype=np.float32)
         std = np.array(self.image_std, dtype=np.float32)
+        token_cap = (
+            int(max_image_tokens)
+            if (max_image_tokens is not None and max_image_tokens > 0)
+            else None
+        )
 
         values: list[np.ndarray] = []
         sizes: list[tuple[int, int]] = []
@@ -196,6 +205,26 @@ class Mistral5ImageProcessor(ImageProcessingMixin):
             scale = max(1.0, max(pil_img.size) / longest)
             w, h = (max(1, round(n / scale)) for n in pil_img.size)
             w, h = ((1 + (n - 1) // eff_patch) * eff_patch for n in (w, h))
+            if token_cap is not None:
+                gw, gh = w // eff_patch, h // eff_patch
+                if gw * gh > token_cap:
+                    aspect = w / h
+                    scale_t = math.sqrt(token_cap / (gw * gh))
+                    gw = max(1, round(gw * scale_t))
+                    gh = max(1, round(gh * scale_t))
+                    while gw * gh > token_cap and (gw > 1 or gh > 1):
+                        if gw == 1:
+                            gh -= 1
+                        elif gh == 1:
+                            gw -= 1
+                        else:
+                            err_w = abs(((gw - 1) / gh) - aspect)
+                            err_h = abs((gw / (gh - 1)) - aspect)
+                            if err_w <= err_h:
+                                gw -= 1
+                            else:
+                                gh -= 1
+                    w, h = gw * eff_patch, gh * eff_patch
             pixels = _resize_area(pil_img, w, h)
             pixels = (pixels / 255.0 - mean) / std
             values.append(pixels.transpose(2, 0, 1))
@@ -258,6 +287,7 @@ class Mistral5Processor(ProcessorMixin):
         images: Any = None,
         text: Any = None,
         add_special_tokens: bool = True,
+        max_image_tokens: Optional[int] = None,
         **kwargs: Any,
     ) -> BatchFeature:
         if text is None and images is None:
@@ -296,7 +326,9 @@ class Mistral5Processor(ProcessorMixin):
             ]
             merged_patch = self.patch_size * self.spatial_merge_size
             image_inputs = dict(
-                self.image_processor(images, patch_size=merged_patch)
+                self.image_processor(
+                    images, patch_size=merged_patch, max_image_tokens=max_image_tokens
+                )
             )
 
             if text is not None:

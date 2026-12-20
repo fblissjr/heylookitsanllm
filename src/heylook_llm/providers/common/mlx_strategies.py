@@ -19,6 +19,7 @@ from . import vlm_engine
 from .batch_vision import BatchVisionProcessor
 from .samplers import build as build_sampler
 from .vision_feature_cache import VisionFeatureCache, per_image_content_keys
+from .vision_resize import image_budget_processor_kwargs
 from .vlm_inputs import (
     _append_thinking_resume,
     _apply_chat_template,
@@ -62,6 +63,7 @@ def _system_prefixes(
     system_images: list | None = None,
     system_image_keys: tuple[str, ...] = (),
     image_token_index: int | None = None,
+    image_budget_kwargs: dict | None = None,
     protected_spans: dict[str, str] | None = None,
 ) -> list[list[int]]:
     """``[tokens]`` a new conversation opening with this request's system
@@ -103,6 +105,7 @@ def _system_prefixes(
                     images=system_images,
                     prompts=prompt,
                     image_token_index=image_token_index,
+                    **(image_budget_kwargs or {}),
                 )
                 if protected_spans:
                     from .vlm_inputs import splice_protected_vlm_inputs
@@ -137,6 +140,7 @@ def _leading_user_image_prefixes(
     images: list | None,
     image_keys: tuple[str, ...],
     image_token_index: int | None = None,
+    image_budget_kwargs: dict | None = None,
     protected_spans: dict[str, str] | None = None,
 ) -> list[list[int]]:
     """Extra APC checkpoint right after leading image blocks on the first user
@@ -195,6 +199,7 @@ def _leading_user_image_prefixes(
                 images=lead_images,
                 prompts=prompt,
                 image_token_index=image_token_index,
+                **(image_budget_kwargs or {}),
             )
             if protected_spans:
                 from .vlm_inputs import splice_protected_vlm_inputs
@@ -605,12 +610,17 @@ class VLMVisionStrategy:
 
         prep_fn = _resolve_vlm_prepare_inputs()
         image_token_index = getattr(model.config, "image_token_index", None)
+        image_max_tokens = effective_request.get("image_max_tokens")
+        if image_max_tokens is None:
+            image_max_tokens = self.model_config.get("image_max_tokens")
+        budget_kwargs = image_budget_processor_kwargs(processor, image_max_tokens)
         per_video_keys: list[str] = []
         with prepare_video_inputs(video_parts, self._batch_vision_processor) as prepared_videos:
             prep_kwargs: dict = {
                 "images": images if images else None,
                 "prompts": formatted_prompt,
                 "image_token_index": image_token_index,
+                **budget_kwargs,
             }
             if prepared_videos:
                 prep_kwargs["videos"] = [pv.value for pv in prepared_videos]
@@ -681,7 +691,7 @@ class VLMVisionStrategy:
         shared = _system_prefixes(
             self._system_prefixes,
             eff_prefix_req,
-            (enable_thinking, reasoning_effort),
+            (enable_thinking, reasoning_effort, image_max_tokens),
             lambda msgs: vlm_apply_chat_template(
                 processor, model.config, msgs, num_images=n_sys_images,
                 enable_thinking=enable_thinking, depth=depth,
@@ -691,13 +701,14 @@ class VLMVisionStrategy:
             system_images=sys_images,
             system_image_keys=sys_img_keys,
             image_token_index=image_token_index,
+            image_budget_kwargs=budget_kwargs,
             protected_spans=protected_spans,
         )
         if not n_sys_images and images:
             shared = shared + _leading_user_image_prefixes(
                 self._system_prefixes,
                 eff_prefix_req,
-                (enable_thinking, reasoning_effort),
+                (enable_thinking, reasoning_effort, image_max_tokens),
                 lambda msgs, n_img: vlm_apply_chat_template(
                     processor, model.config, msgs, num_images=n_img,
                     enable_thinking=enable_thinking, depth=depth,
@@ -707,6 +718,7 @@ class VLMVisionStrategy:
                 images=images,
                 image_keys=tuple(embed_extras.get("_per_image_keys", ())),
                 image_token_index=image_token_index,
+                image_budget_kwargs=budget_kwargs,
                 protected_spans=protected_spans,
             )
         if (

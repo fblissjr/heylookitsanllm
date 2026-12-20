@@ -20,10 +20,11 @@ Two responsibilities shared by the MLX provider and ``POST /v1/models/{id}/image
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 from functools import wraps
-from typing import Any
+from typing import Any, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,7 @@ def solve_aligned_size_for_budget(
     min_pixels: int | None = None,
     max_pixels: int | None = None,
     max_soft_tokens: int | None = None,
+    supported_soft_tokens: Sequence[int] | None = None,
 ) -> tuple[int, int]:
     """Compute the sharpest aspect-preserving ``(w, h)`` snapped to ``patch_align_px``.
 
@@ -133,15 +135,29 @@ def solve_aligned_size_for_budget(
       whenever ``effective_tokens >= 1``.
     - Never upscales past the source's aligned size unless the source falls below
       ``min_pixels`` (where the vision processor would upscale anyway).
-    - Clamps to ``max_pixels`` and ``max_soft_tokens`` when declared by the model.
+    - Clamps to ``max_pixels`` and either ``max(supported_soft_tokens)`` (snapping
+      the budget to the largest supported discrete tier <= ``max_tokens``) or
+      ``max_soft_tokens`` when ``supported_soft_tokens`` is unset.
     """
     align = max(1, int(patch_align_px))
     w = max(1, int(width))
     h = max(1, int(height))
 
+    tiers = (
+        sorted({int(t) for t in supported_soft_tokens if int(t) > 0})
+        if supported_soft_tokens
+        else []
+    )
+    soft_ceiling = tiers[-1] if tiers else (
+        int(max_soft_tokens) if (max_soft_tokens is not None and max_soft_tokens > 0) else None
+    )
+
     eff_tokens = max(1, int(max_tokens))
-    if max_soft_tokens is not None and max_soft_tokens > 0:
-        eff_tokens = min(eff_tokens, int(max_soft_tokens))
+    if tiers:
+        eff_tokens = min(eff_tokens, soft_ceiling)  # type: ignore[arg-type]
+        eff_tokens = max((t for t in tiers if t <= eff_tokens), default=tiers[0])
+    elif soft_ceiling is not None:
+        eff_tokens = min(eff_tokens, soft_ceiling)
 
     token_px = align * align
     budget_px = eff_tokens * token_px
@@ -194,8 +210,8 @@ def solve_aligned_size_for_budget(
         hard_max_tokens = max(hard_max_tokens, int(max_pixels) // token_px)
     else:
         hard_max_tokens = max(hard_max_tokens, math.ceil(min_px / token_px) + gw + gh)
-    if max_soft_tokens is not None and max_soft_tokens > 0:
-        hard_max_tokens = min(hard_max_tokens, int(max_soft_tokens))
+    if soft_ceiling is not None:
+        hard_max_tokens = min(hard_max_tokens, soft_ceiling)
 
     while gw * gh * token_px < min_px:
         cand_w = (gw + 1, gh) if (gw + 1) * gh <= eff_tokens else None
@@ -213,3 +229,45 @@ def solve_aligned_size_for_budget(
             gw, gh = cand_w or cand_h  # type: ignore[misc]
 
     return gw * align, gh * align
+
+
+def image_budget_processor_kwargs(
+    processor: Any, image_max_tokens: int | None
+) -> dict[str, Any]:
+    """Map ``image_max_tokens`` to the loaded native VLM processor's real resize kwarg."""
+    if image_max_tokens is None or isinstance(image_max_tokens, bool):
+        return {}
+    budget = int(image_max_tokens)
+    if budget <= 0:
+        return {}
+    ip = getattr(processor, "image_processor", None)
+    tiers = getattr(ip, "supported_soft_tokens", None)
+    if isinstance(tiers, (list, tuple)) and tiers:
+        norm = sorted({int(t) for t in tiers if isinstance(t, int) and not isinstance(t, bool) and t > 0})
+        if norm:
+            capped = min(budget, norm[-1])
+            tier = max((t for t in norm if t <= capped), default=norm[0])
+            return {"max_soft_tokens": tier}
+    call_fn = getattr(processor, "__call__", None)
+    try:
+        params = inspect.signature(call_fn).parameters if callable(call_fn) else {}
+    except (TypeError, ValueError):
+        params = {}
+    if "max_image_tokens" in params:
+        return {"max_image_tokens": budget}
+    if ip is not None and (
+        getattr(ip, "min_pixels", None) is not None
+        or getattr(ip, "max_pixels", None) is not None
+    ):
+        ps = getattr(ip, "patch_size", None)
+        merge = (
+            getattr(ip, "merge_size", None)
+            or getattr(ip, "spatial_merge_size", None)
+            or getattr(ip, "pooling_kernel_size", None)
+            or 1
+        )
+        if isinstance(ps, int) and ps > 0:
+            align = ps * int(merge)
+            floor_px = int(getattr(ip, "min_pixels", 0) or (align * align))
+            return {"max_pixels": max(floor_px, budget * align * align)}
+    return {}

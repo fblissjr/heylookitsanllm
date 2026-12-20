@@ -157,6 +157,7 @@ class TestSystemMediaProbeAndVisionContract:
             "native_grid_px": 768,
             "temporal_patch_size": 2,
             "max_soft_tokens": None,
+            "supported_soft_tokens": None,
         }
 
         gemma_dir = tmp_path / "gemma4"
@@ -191,6 +192,7 @@ class TestSystemMediaProbeAndVisionContract:
             "native_grid_px": None,
             "temporal_patch_size": None,
             "max_soft_tokens": 280,
+            "supported_soft_tokens": [70, 140, 280, 560, 1120],
         }
 
         text_dir = tmp_path / "text_only"

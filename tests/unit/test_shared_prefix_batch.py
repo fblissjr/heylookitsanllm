@@ -1,0 +1,368 @@
+"""Unit tests for ``fork_cache`` and shared-prefix ``B > 1`` lockstep decode parity."""
+
+from __future__ import annotations
+
+import pytest
+
+from helpers.metal import require_metal
+
+
+@pytest.mark.unit
+def test_fork_cache_all_native_cache_types_and_guards():
+    mx = require_metal("Metal required")
+    from heylook_llm.models._primitives.caches import (
+        ArraysCache,
+        BufferedRotatingKVCache,
+        CacheList,
+        KVCache,
+        QSAKVCache,
+        QuantizedKVCache,
+        RotatingKVCache,
+        fork_cache,
+    )
+
+    kv = KVCache()
+    kv.update_and_fetch(
+        mx.arange(12, dtype=mx.float32).reshape(1, 2, 3, 2),
+        mx.arange(12, 24, dtype=mx.float32).reshape(1, 2, 3, 2),
+    )
+
+    rot = RotatingKVCache(max_size=8, keep=1)
+    rot.update_and_fetch(
+        mx.ones((1, 2, 4, 2), dtype=mx.float32),
+        mx.full((1, 2, 4, 2), 2.0, dtype=mx.float32),
+    )
+
+    brot = BufferedRotatingKVCache(max_size=8, keep=0, buffer_size=4)
+    brot.update_and_fetch(
+        mx.full((1, 2, 3, 2), 3.0, dtype=mx.float32),
+        mx.full((1, 2, 3, 2), 4.0, dtype=mx.float32),
+    )
+
+    qkv = QuantizedKVCache(group_size=32, bits=8)
+    qkv.update_and_fetch(
+        mx.random.normal((1, 1, 2, 32), dtype=mx.float32),
+        mx.random.normal((1, 1, 2, 32), dtype=mx.float32),
+    )
+
+    qsa_3d = QSAKVCache()
+    qsa_3d.update_and_fetch(
+        mx.ones((1, 1, 3, 4), dtype=mx.float32),
+        mx.full((1, 1, 3, 4), 2.0, dtype=mx.float32),
+    )
+    pos_3d = mx.broadcast_to(mx.arange(3, dtype=mx.int32).reshape(1, 1, 3), (3, 1, 3))
+    qsa_3d.update_indexer(mx.ones((1, 3, 4), dtype=mx.float32), pos_3d)
+    qsa_3d.index_block_keys = mx.full((1, 1, 4), 5.0, dtype=mx.float32)
+    qsa_3d.index_block_ratio = 2
+
+    qsa_2d = QSAKVCache()
+    qsa_2d.update_indexer(
+        mx.ones((1, 2, 4), dtype=mx.float32),
+        mx.arange(2, dtype=mx.int32).reshape(1, 2),
+    )
+
+    arr = ArraysCache(2, left_padding=[1])
+    arr[0] = mx.full((1, 2, 4), 7.0, dtype=mx.float32)
+    arr[1] = mx.full((1, 3, 4), 9.0, dtype=mx.float32)
+
+    clist = CacheList(KVCache(), ArraysCache(1))
+    clist[0].update_and_fetch(
+        mx.ones((1, 1, 2, 2), dtype=mx.float32),
+        mx.ones((1, 1, 2, 2), dtype=mx.float32),
+    )
+    clist[1][0] = mx.ones((1, 2, 2), dtype=mx.float32)
+
+    donor = [None, kv, rot, brot, qkv, qsa_3d, qsa_2d, arr, clist]
+    forked = fork_cache(donor, 4, consume_donor=True)
+
+    # Donor entries dropped immediately after per-layer materialization.
+    assert all(entry is None for entry in donor)
+    assert forked[0] is None
+    assert tuple(forked[1].keys.shape[:1]) == (4,)
+    assert tuple(forked[2].keys.shape[:1]) == (4,)
+    assert tuple(forked[3].keys.shape[:1]) == (4,)
+    assert tuple(forked[4].keys[0].shape[:1]) == (4,)
+    # QSAKVCache keeps its step=256 allocation; state slices to offset=3.
+    # 3D index_position_ids tiles on axis 1: (3, 1, 3) -> (3, 4, 3).
+    assert forked[5].offset == 3
+    assert tuple(forked[5].keys.shape[:2]) == (4, 1)
+    assert tuple(forked[5].state[0].shape) == (4, 1, 3, 4)
+    assert tuple(forked[5].index_keys.shape) == (4, 3, 4)
+    assert tuple(forked[5].index_position_ids.shape) == (3, 4, 3)
+    assert tuple(forked[5].index_block_keys.shape) == (4, 1, 4)
+    assert forked[5].index_block_ratio == 2
+    # QSAKVCache 2D index_position_ids tiles on axis 0: (1, 2) -> (4, 2).
+    assert tuple(forked[6].index_position_ids.shape) == (4, 2)
+    # ArraysCache state + left_padding tiled cleanly.
+    assert tuple(forked[7][0].shape) == (4, 2, 4)
+    assert tuple(forked[7].left_padding.shape) == (4,)
+    # CacheList forked recursively.
+    assert tuple(forked[8][0].keys.shape[:1]) == (4,)
+    assert tuple(forked[8][1][0].shape) == (4, 2, 2)
+
+    # Forked rows are independent contiguous copies.
+    forked[1].keys[0, 0, 0, 0] = -99.0
+    mx.eval(forked[1].keys)
+    assert float(forked[1].keys[1, 0, 0, 0].item()) == 0.0
+
+    # Fail-closed guards.
+    with pytest.raises(ValueError, match="batch_size"):
+        fork_cache([], 0)
+
+    class _UnknownCache:
+        pass
+
+    with pytest.raises(TypeError, match="_UnknownCache"):
+        fork_cache([_UnknownCache()], 2)
+
+    spec_arr = ArraysCache(1)
+    spec_arr.start_speculation(2)
+    with pytest.raises(ValueError, match="speculative transaction"):
+        fork_cache([spec_arr], 2)
+
+
+def _assert_shared_prefix_parity(
+    model,
+    prefix,
+    branch_steps,
+    *,
+    atol: float,
+    make_cache_fn=None,
+) -> None:
+    import mlx.core as mx
+    from heylook_llm.models._primitives.caches import fork_cache
+
+    b = int(branch_steps.shape[0])
+    n_steps = int(branch_steps.shape[1])
+
+    def _new_cache():
+        return make_cache_fn() if make_cache_fn is not None else model.make_cache()
+
+    # Batched: prefill once at B=1, fork to B=4, decode N lockstep (B, 1) steps.
+    c_prefill = _new_cache()
+    _ = model(prefix, cache=c_prefill)
+    c_batch = fork_cache(c_prefill, b, consume_donor=True)
+    batch_logits = []
+    for s in range(n_steps):
+        out = model(branch_steps[:, s : s + 1], cache=c_batch)
+        batch_logits.append(out.logits)
+    mx.eval(*batch_logits)
+
+    # Reference: 4 independent B=1 runs.
+    for row in range(b):
+        c_ref = _new_cache()
+        _ = model(prefix, cache=c_ref)
+        for s in range(n_steps):
+            out_ref = model(branch_steps[row : row + 1, s : s + 1], cache=c_ref)
+            got = batch_logits[s][row : row + 1]
+            ref = out_ref.logits
+            mx.eval(got, ref)
+            diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
+            assert diff <= atol, f"row={row} step={s} max_abs={diff} > {atol}"
+            assert mx.array_equal(
+                mx.argmax(got, axis=-1), mx.argmax(ref, axis=-1)
+            ).item(), f"row={row} step={s} greedy token mismatch"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("family", ["gemma4", "qwen3_5", "qwen4", "mistral5", "muse_glimmer"])
+def test_shared_prefix_b4_matches_b1_all_five_families(family: str):
+    mx = require_metal("Metal required")
+    mx.random.seed(123)
+    prefix = mx.array([[1, 5, 9, 13, 17, 21]], dtype=mx.int32)
+    branch_steps = mx.array(
+        [
+            [2, 6],
+            [3, 7],
+            [4, 8],
+            [10, 14],
+        ],
+        dtype=mx.int32,
+    )
+
+    if family == "gemma4":
+        from heylook_llm.models.gemma4 import Gemma4LanguageModel, Gemma4TextConfig
+
+        cfg = Gemma4TextConfig.from_dict(
+            {
+                "model_type": "gemma4_text",
+                "vocab_size": 128,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "num_global_key_value_heads": 1,
+                "head_dim": 32,
+                "global_head_dim": 32,
+                "num_kv_shared_layers": 0,
+                "hidden_size_per_layer_input": 0,
+                "vocab_size_per_layer_input": 0,
+                "sliding_window": 16,
+                "layer_types": ["sliding_attention", "full_attention"],
+                "attention_k_eq_v": True,
+                "tie_word_embeddings": True,
+                "rms_norm_eps": 1e-6,
+            }
+        )
+        model = Gemma4LanguageModel(cfg)
+        atol = 1e-3
+    elif family == "qwen3_5":
+        from heylook_llm.models.qwen3_5 import Qwen3_5LanguageModel, Qwen3_5TextConfig
+
+        cfg = Qwen3_5TextConfig.from_dict(
+            {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 32,
+                "linear_num_value_heads": 4,
+                "linear_num_key_heads": 2,
+                "linear_key_head_dim": 16,
+                "linear_value_head_dim": 16,
+                "linear_conv_kernel_dim": 4,
+                "full_attention_interval": 2,
+                "vocab_size": 128,
+                "max_position_embeddings": 256,
+                "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": False,
+                "rope_parameters": {
+                    "type": "default",
+                    "mrope_section": [2, 1, 1],
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 0.25,
+                },
+            }
+        )
+        model = Qwen3_5LanguageModel(cfg)
+        atol = 1e-3
+    elif family == "qwen4":
+        from heylook_llm.models.qwen4 import Qwen4TextConfig, Qwen4TextLanguageModel
+
+        cfg = Qwen4TextConfig.from_dict(
+            {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 32,
+                "linear_value_head_dim": 32,
+                "linear_conv_kernel_dim": 4,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 128,
+                "max_position_embeddings": 256,
+                "hc_count": 4,
+                "hc_lowrank": 32,
+                "full_attention_interval": 4,
+                "indexer_n_heads": 2,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 32,
+                "indexer_budget": 16,
+                "indexer_compress_ratio": 4,
+                "output_gate_type": "silu",
+                "hidden_act": "silu",
+                "eos_token_id": 0,
+                "tie_word_embeddings": False,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 64,
+                "shared_expert_intermediate_size": 64,
+                "norm_topk_prob": True,
+                "rope_parameters": {
+                    "type": "default",
+                    "mrope_section": [3, 3, 2],
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 0.5,
+                },
+            }
+        )
+        model = Qwen4TextLanguageModel(cfg, cfg)
+        atol = 2e-3
+    elif family == "mistral5":
+        from heylook_llm.models.mistral5 import Mistral5LanguageModel, Mistral5TextConfig
+
+        cfg = Mistral5TextConfig.from_dict(
+            {
+                "dim": 128,
+                "hidden_dim": 128,
+                "n_layers": 6,
+                "n_heads": 4,
+                "n_kv_heads": 1,
+                "head_dim": 32,
+                "vocab_size": 128,
+                "norm_eps": 1e-5,
+                "max_position_embeddings": 1024,
+                "squared_relu_tanh_clamp_scale": 16.0,
+                "hybrid_layer_pattern": "M-ME*E",
+                "gdp": {
+                    "n_qk_heads": 2,
+                    "n_v_heads": 2,
+                    "qk_head_dim": 32,
+                    "v_head_dim": 32,
+                    "num_householder": 3,
+                    "conv_kernel_size": 4,
+                    "decay": {"lower_bound": -10.0},
+                },
+                "dsa": {
+                    "topk": 6,
+                    "n_heads": 2,
+                    "head_dim": 32,
+                    "norm_eps": 1e-6,
+                    "fp8_indexer": False,
+                    "fp8_kv_cache": False,
+                },
+                "moe": {
+                    "num_experts": 4,
+                    "num_experts_per_tok": 2,
+                    "expert_latent_dim": 64,
+                    "expert_hidden_dim": 64,
+                    "routed_scale": 1.0,
+                    "router_bias_space": "score",
+                },
+                "residual": {
+                    "wide_residual": {
+                        "num_residuals": 3,
+                        "retention": {"max_forget": 0.1},
+                    }
+                },
+            }
+        )
+        model = Mistral5LanguageModel(cfg)
+        atol = 2e-3
+    else:
+        from heylook_llm.models.muse_glimmer import (
+            MuseGlimmerLanguageModel,
+            MuseGlimmerTextConfig,
+        )
+
+        cfg = MuseGlimmerTextConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            max_position_embeddings=256,
+            sliding_window=8,
+            rms_norm_eps=1e-5,
+            post_norm_eps=1e-8,
+            qk_scale_factor=3.87,
+            output_multiplier=0.2,
+            final_logit_softcapping=20.0,
+            tie_word_embeddings=False,
+        )
+        model = MuseGlimmerLanguageModel(cfg)
+        atol = 1e-3
+
+    mx.eval(model.parameters())
+    model.eval()
+    _assert_shared_prefix_parity(model, prefix, branch_steps, atol=atol)

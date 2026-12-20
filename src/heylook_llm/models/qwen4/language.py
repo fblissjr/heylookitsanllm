@@ -51,6 +51,7 @@ from .._primitives.kernels.linear_kernels import (
     quantized_head_logits,
 )
 from .._primitives.kernels.moe_kernels import (
+    WINDOW_MAX_ROWS,
     bind_native_qwen4_moe_fused,
     run_fused_qwen4_moe,
 )
@@ -715,8 +716,7 @@ class Qwen4SparseMoeBlock(nn.Module):
             not self.training
             and self._heylook_moe_fused_bound
             and x.ndim == 3
-            and x.shape[0] == 1
-            and x.shape[1] == 1
+            and 1 <= int(x.shape[0]) * int(x.shape[1]) <= WINDOW_MAX_ROWS
         ):
             out = run_fused_qwen4_moe(self, x)
             if out is not None:
@@ -2061,7 +2061,10 @@ class Qwen4LanguageModel(nn.Module):
                 delta = mx.array(cache_offset + delta_src)
                 if delta.ndim == 0:
                     delta = mx.expand_dims(delta, axis=0)
-                delta = delta[:batch_size]
+                if delta.shape[0] < batch_size:
+                    delta = mx.tile(delta, (batch_size, 1))
+                else:
+                    delta = delta[:batch_size]
                 position_ids = mx.add(
                     mx.broadcast_to(mx.arange(seq_len).reshape(1, -1), (batch_size, seq_len)),
                     delta,

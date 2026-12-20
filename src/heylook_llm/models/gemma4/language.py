@@ -436,6 +436,22 @@ class Gemma4DecoderLayer(nn.Module):
         return h, kvs, offset
 
 
+def _uses_bidirectional_vision(
+    config: Gemma4TextConfig, token_types: Optional[mx.array]
+) -> bool:
+    """Return True when SWA layers apply bidirectional blockwise vision attention.
+
+    Matches HF ``modeling_gemma4.get_block_sequence_ids_for_mask``: vision spans
+    (``mm_token_type_ids`` in ``{1, 2}``) stay bidirectional even when causal
+    audio tokens (``3``) are also present.
+    """
+    return (
+        getattr(config, "use_bidirectional_attention", None) == "vision"
+        and token_types is not None
+        and bool(mx.any((token_types == 1) | (token_types == 2)).item())
+    )
+
+
 class Gemma4TextModel(nn.Module):
     def __init__(
         self, config: Gemma4TextConfig, *, kv_shared_only: bool = False
@@ -570,11 +586,8 @@ class Gemma4TextModel(nn.Module):
     ) -> list[Any]:
         """Build deduplicated attention masks without per-step syncs or redundant 4D masks."""
         n = int(h.shape[1])
-        use_bidirectional_vision = (
-            n > 1
-            and mm_token_type_ids is not None
-            and getattr(self.config, "use_bidirectional_attention", None) == "vision"
-            and bool(mx.any((mm_token_type_ids == 1) | (mm_token_type_ids == 2)).item())
+        use_bidirectional_vision = n > 1 and _uses_bidirectional_vision(
+            self.config, mm_token_type_ids
         )
         native_window_sdpa = (
             not getattr(self.config, "exact_speculative_verify", False)
@@ -874,6 +887,7 @@ class _ExactGemma4Verifier:
         *,
         cache: Optional[list[Any]] = None,
         inputs_embeds: Optional[mx.array] = None,
+        per_layer_inputs: Optional[mx.array] = None,
         capture_layer_ids: Optional[list[int]] = None,
     ) -> LanguageModelOutput:
         model = lm.model
@@ -886,6 +900,26 @@ class _ExactGemma4Verifier:
             cache = [None] * len(model.layers)
         elif len(cache) < len(model.layers):
             cache = list(cache) + [None] * (len(model.layers) - len(cache))
+
+        if model.hidden_size_per_layer_input:
+            if inputs is not None and per_layer_inputs is None:
+                per_layer_inputs = model.get_per_layer_inputs(inputs)
+            elif per_layer_inputs is not None:
+                target_len = int(hidden.shape[1])
+                if int(per_layer_inputs.shape[1]) != target_len:
+                    cache_offset = next(
+                        (
+                            int(c.offset)
+                            for c in cache
+                            if c is not None and hasattr(c, "offset")
+                        ),
+                        0,
+                    )
+                    max_start = max(int(per_layer_inputs.shape[1]) - target_len, 0)
+                    start = min(cache_offset, max_start)
+                    per_layer_inputs = per_layer_inputs[:, start : start + target_len]
+            if per_layer_inputs is not None or inputs is not None:
+                per_layer_inputs = model.project_per_layer_inputs(hidden, per_layer_inputs)
 
         masks = model._make_masks(hidden, cache, None)
         capture_set = set(capture_layer_ids) if capture_layer_ids else set()
@@ -921,6 +955,12 @@ class _ExactGemma4Verifier:
                 hidden = residual + layer.post_feedforward_layernorm(
                     target_verify_linear(layer.mlp.down_proj, geglu(gate, up))
                 )
+            if layer.hidden_size_per_layer_input and per_layer_inputs is not None:
+                pli = per_layer_inputs[:, :, idx, :]
+                residual = hidden
+                gate = geglu(layer.per_layer_input_gate(hidden), pli)
+                hidden = layer.post_per_layer_input_norm(layer.per_layer_projection(gate))
+                hidden = residual + hidden
             if layer.layer_scalar is not None:
                 hidden = hidden * layer.layer_scalar
             intermediates[idx] = (kvs, offset)
@@ -1084,20 +1124,14 @@ class Gemma4LanguageModel(nn.Module):
         token_types = prefill_kwargs.get("mm_token_type_ids")
         if token_types is None:
             token_types = prefill_kwargs.get("token_type_ids")
-        if (
-            getattr(self.config, "use_bidirectional_attention", None) == "vision"
-            and token_types is not None
-        ):
-            has_visual = bool(mx.any((token_types == 1) | (token_types == 2)).item())
-            has_audio = bool(mx.any(token_types == 3).item())
-            if has_visual and not has_audio:
-                # Span-safe chunking guarantees no chunk boundary cuts an image span,
-                # so SWA blockwise vision attention stays exact across chunked prefill.
-                if not (
-                    span_safe_chunking
-                    or prefill_kwargs.get("_heylook_span_safe_chunking", False)
-                ):
-                    return False
+        if _uses_bidirectional_vision(self.config, token_types):
+            # Span-safe chunking guarantees no chunk boundary cuts an image span,
+            # so SWA blockwise vision attention stays exact across chunked prefill.
+            if not (
+                span_safe_chunking
+                or prefill_kwargs.get("_heylook_span_safe_chunking", False)
+            ):
+                return False
 
         if draft_model is not None:
             return (
@@ -1127,6 +1161,7 @@ class Gemma4LanguageModel(nn.Module):
                         inputs,
                         cache=cache,
                         inputs_embeds=inputs_embeds,
+                        per_layer_inputs=per_layer_inputs,
                         capture_layer_ids=capture_layer_ids,
                     )
                 else:

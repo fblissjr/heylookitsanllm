@@ -30,7 +30,7 @@ Unlock high-throughput single-user multi-branch decoding (`B = 2..8`, e.g., Loom
   - `tests/unit/test_shared_prefix_batch.py`, `tests/contract/test_branch_routes.py`
 - **Do not collide with:**
   - `b1_runner.py` hot loop (must remain strictly untouched for `B=1` latency).
-  - [./substrate-and-vision-hardening.md](./substrate-and-vision-hardening.md) (owns `qmv_mma_min_rows(bits, mode)` + flattened `M = B * T` pad-to-MMA in `linear_kernels.py` / `verify_linear.py` once for both tracks so Wave 0 does not re-edit them).
+  - `substrate-and-vision-hardening.md` (closed `v2.0.552`; landed `qmv_mma_min_rows(bits, mode)` + flattened `M = B * T` pad-to-MMA in `linear_kernels.py` / `verify_linear.py` once for both tracks).
   - Active [template-sampling-diversity.md](./template-sampling-diversity.md) track (writes `Top-NSigma`, `SS_XTC`, and `ThinkingPhaseSession` row-vectorized over `(B, V)` so Wave 1 `branch_runner.py` reuses them directly; coordinate on `samplers.py` / `scripts/chat_templates.py` before editing).
 
 ## Open Decisions
@@ -83,18 +83,18 @@ All 5 native model forward passes (`gemma4`, `qwen3_5`, `qwen4`, `mistral5`, `mu
 
 ### 4. Patterns Borrowed from `mlx-swift-lm`, `omlx`, and `vllm`
 
-- **From `mlx-swift` / `mlx-swift-lm`:** Single pinned `generation_stream` (never per-branch streams, `ml-explore/mlx#2118`); typed `checkpointStrategy` leaf classification (tile KV vs deep-copy recurrent `ArraysCache`); fail-closed `ContinuationStateError` guard on unsupported M-RoPE warm-cache continuation; `mediaSalt` equality guard before sharing prefixes; explicit per-branch `LogitProcessor.copy()`.
+- **From `mlx-swift` / `mlx-swift-lm`:** Single pinned `generation_stream` (never per-branch streams, `ml-explore/mlx#2118`); typed `checkpointStrategy` leaf classification (tile KV vs deep-copy recurrent `ArraysCache`); preserve Python warm-cache M-RoPE vision continuation (native `qwen3_5` and `qwen4` already persist `rope_deltas` and media digests in `PrefixCacheStore`, so do NOT port Swift's fail-closed `ContinuationStateError`); `mediaSalt` equality guard before sharing prefixes; explicit per-branch `LogitProcessor.copy()`.
 - **From `omlx`:** Keep `B = 1` strictly on unpadded singleton `KVCache` (never route `B = 1` through batch wrappers); materialize (`mx.eval`) per layer during cache fork/extend and drop donor refs immediately to avoid `3×` lazy-graph memory spikes; bind per-branch samplers/detokenizers to monotonic request IDs (never pool streaming detokenizers); clamp `RotatingKVCache.size()` to `keys.shape[2]`.
 - **From `vllm` (`merge_attn_states.py`, arXiv:2501.01005 §2.2):** Exact FP32 Cascade LSE merge in natural-log base ($\ell = m + \log\sum e^{s_j - m}$, mapping empty `+inf -> -inf`, guarding `m == -inf -> 0`, computing normalized weights first via $\alpha = \sigma(\ell_{\text{suf}} - \ell_{\text{pre}})$, $O = O_{\text{pre}} + \alpha(O_{\text{suf}} - O_{\text{pre}})$); apply attention sinks `s_aux` in **only one partition** (suffix) to avoid double-counting.
 
 ## Waves
 
 ### Wave 0 — Surgical `B > 1` Fixes & Capabilities
-- [ ] Add `mx.contiguous(position_ids)` guard in `src/heylook_llm/models/_primitives/rope.py:_run_mrope_kernel`.
-- [ ] Fix `delta` tiling in `src/heylook_llm/models/qwen4/language.py:2060-2072` and relax `x.shape[0] == 1` in `Qwen4SparseMoeBlock.__call__` (`L718`).
-- [ ] Generalize `pad4` in `src/heylook_llm/models/_primitives/kernels/linear_kernels.py` and `verify_linear.py` to pad `M = B * T in (2, 3)` to `4`.
-- [ ] Probe `mx.fast.gated_delta_update` with `B > 1, T = 1` in `src/heylook_llm/models/_primitives/capabilities.py`.
-- [ ] Add `fork_cache(prompt_cache, batch_size)` in `src/heylook_llm/models/_primitives/caches.py` (per-layer eval + drop donor refs, `QSAKVCache` axis-1 3D `index_position_ids`, deep-copy `ArraysCache`, fail-closed on unsupported cache layouts).
+- [x] Add `mx.contiguous(position_ids)` guard in `src/heylook_llm/models/_primitives/rope.py:_run_mrope_kernel`.
+- [x] Fix `delta` tiling in `src/heylook_llm/models/qwen4/language.py:2060-2072` and relax `x.shape[0] == 1` in `Qwen4SparseMoeBlock.__call__` (`L718`).
+- [x] Generalize `pad4` in `src/heylook_llm/models/_primitives/kernels/linear_kernels.py` and `verify_linear.py` via `qmv_mma_min_rows(bits, mode)` (`3 / 4 / 6`) over flattened `M = B * T` with `MIN_QMV_OUT_ROWS = 32768`.
+- [x] Probe `mx.fast.gated_delta_update` with `B > 1, T = 1` in `src/heylook_llm/models/_primitives/capabilities.py`.
+- [x] Add `fork_cache(prompt_cache, batch_size)` in `src/heylook_llm/models/_primitives/caches.py` (per-layer eval + drop donor refs, `QSAKVCache` axis-1 3D `index_position_ids`, deep-copy `ArraysCache`, fail-closed on unsupported cache layouts).
 - **Gate:** Synthetic Metal unit tests across `gemma4`, `qwen3_5`, `qwen4`, `mistral5`, `muse_glimmer` verifying `B = 4` forked decode matches `B = 1` greedy logits (`max_abs` within BF16 ULP tolerance).
 
 ### Wave 1 — Pure-MLX `branch_runner.py` & Batched Sampling
@@ -110,7 +110,7 @@ All 5 native model forward passes (`gemma4`, `qwen3_5`, `qwen4`, `mistral5`, `mu
 
 ### Wave 3 — Custom Metal Shared-Prefix Split-K LSE Attention (Cascade Merge)
 - [ ] Implement 2-pass FlashDecoding `shared_prefix_sdpa_lse` Metal kernel (`src/heylook_llm/models/_primitives/kernels/prefix_sdpa.py`, off-switch `HEYLOOK_SHARED_PREFIX_SDPA=0`) supporting `D in {64, 128, 256, 512}`, reading immutable `[1, Hkv, L_pre, D]` once across `B = 2..16` queries and emitting FP32 `(O_pre, lse_pre)` in natural-log base. **Plan dedicated `D=512` tiling** (high split-K `blocks=128/256` + small `B_tile` to avoid gen-14 register/occupancy cliffs observed in Wave 3 Gemma 4 `D=512` benchmarking) rather than one shared tile config across all head dims.
-- [ ] Implement `ForkedPrefixKVCache` (immutable prefix `[1, Hkv, P, D]` + mutable suffix `[B, Hkv, S_cap, D]`, plus shared SWA prefix window `[1, Hkv, min(P, W), D]` so Gemma 4's 50 sliding layers also avoid `B×` per-step KV bandwidth) and exact Cascade LSE merge (sinks `s_aux` on suffix only, `+inf -> -inf` and `m == -inf -> 0` guards).
+- [ ] Implement `ForkedPrefixKVCache` (immutable prefix `[1, Hkv, P, D]` + mutable suffix `[B, Hkv, S_cap, D]`, plus shared SWA prefix window `[1, Hkv, min(P, W), D]` so Gemma 4's 50 sliding layers also avoid `B×` per-step KV bandwidth) and exact Cascade LSE merge (sinks `s_aux` on suffix only, `+inf -> -inf` and `m == -inf -> 0` guards). Because `mx.fast.scaled_dot_product_attention` returns no `lse`, `(O_suf, lse_suf)` must come from a batched suffix LSE kernel pass or explicit FP32 attention + `mx.logsumexp` for short suffixes (`L_suf <= 512`), never stock fused SDPA.
 - [ ] Optionally generalize `run_fused_gdn_conv1d_silu` (`gated_delta.py:488-543`) to `grid.y = batch`.
 - **Gate:** Exact parity against dense `Q @ K.T` across `D={64,128,256,512}`, `B={2,4,8,16}`, empty suffix, and attention sinks; uncontended `scripts/perf_ab.py` confirming net win starting around `P >= 4k–8k` before enabling by default.
 

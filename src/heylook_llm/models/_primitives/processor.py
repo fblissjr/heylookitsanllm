@@ -613,7 +613,14 @@ def process_inputs(
             args[param] = kwargs.get(param, None)
 
     if has_var_kw:
-        for key in ("min_pixels", "max_pixels", "resized_height", "resized_width"):
+        for key in (
+            "min_pixels",
+            "max_pixels",
+            "resized_height",
+            "resized_width",
+            "max_soft_tokens",
+            "max_image_tokens",
+        ):
             if kwargs.get(key) is not None:
                 args[key] = kwargs[key]
 

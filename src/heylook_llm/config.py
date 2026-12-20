@@ -792,6 +792,19 @@ class MLXModelConfig(BaseModel):
             "effect": EFFECT_REQUIRES_RELOAD,
             "enum": list(CHAT_TEMPLATE_SOURCE_CHOICES),
         })
+    image_max_tokens: Optional[int] = Field(
+        default=None,
+        ge=16,
+        le=16384,
+        description=(
+            "Per-model default vision token budget per image across native MLX "
+            "VLMs. Gemma 4 snaps to the largest supported tier in "
+            "`[70, 140, 280, 560, 1120]` at or below this value (unlocking "
+            "`560` and `1120` above the checkpoint's default `280`); Qwen "
+            "3.5/3.8/4 maps it to `max_pixels = max(min_pixels, image_max_tokens "
+            "* patch_align_px^2)`; Muse-Glimmer sets `max_image_tokens`; "
+            "Mistral 5 caps the patch-grid token area. Unset = checkpoint default."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST, "is_runtime_default": True})
     # Asymmetric distributed pipeline split ratios across MLX ranks (e.g.
     # [0.8, 0.2] for a larger primary and a smaller worker).
     pipeline_ratios: Optional[List[float]] = Field(

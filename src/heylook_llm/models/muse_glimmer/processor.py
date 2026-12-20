@@ -90,16 +90,22 @@ class MuseGlimmerImageProcessor(ImageProcessingMixin):
         self.image_std = image_std or [0.5, 0.5, 0.5]
         self.rescale_factor = rescale_factor
 
-    def _process_one(self, image):
+    def _process_one(self, image, *, max_image_tokens: Optional[int] = None):
         image = _to_pil(image)
         width, height = image.size
+        eff_max = (
+            self.max_image_tokens
+            if max_image_tokens is None
+            else max(1, int(max_image_tokens))
+        )
         resized_h, resized_w = smart_resize(
             height,
             width,
             self.patch_size * self.merge_size,
-            self.max_image_tokens,
+            eff_max,
         )
-        image = image.resize((resized_w, resized_h), resample=Image.Resampling.LANCZOS)
+        if (resized_w, resized_h) != (width, height):
+            image = image.resize((resized_w, resized_h), resample=Image.Resampling.LANCZOS)
         array = np.asarray(image, dtype=np.float32).transpose(2, 0, 1)
         array *= self.rescale_factor
         mean = np.asarray(self.image_mean, dtype=np.float32)[:, None, None]
@@ -123,10 +129,13 @@ class MuseGlimmerImageProcessor(ImageProcessingMixin):
         )
         return patches, [1, grid_h, grid_w]
 
-    def __call__(self, images, **kwargs):
+    def __call__(self, images, max_image_tokens: Optional[int] = None, **kwargs):
         if not isinstance(images, list):
             images = [images]
-        processed = [self._process_one(image) for image in images]
+        processed = [
+            self._process_one(image, max_image_tokens=max_image_tokens)
+            for image in images
+        ]
         return {
             "pixel_values": np.concatenate([item[0] for item in processed], axis=0),
             "image_grid_thw": np.asarray(
@@ -170,11 +179,14 @@ class MuseGlimmerProcessor(ProcessorMixin):
         images=None,
         text: Optional[Union[str, List[str]]] = None,
         add_special_tokens: bool = False,
+        max_image_tokens: Optional[int] = None,
         **kwargs,
     ):
         image_inputs = {}
         if images is not None:
-            image_inputs = self.image_processor(images=images)
+            image_inputs = self.image_processor(
+                images=images, max_image_tokens=max_image_tokens
+            )
 
         if not isinstance(text, list):
             text = [text]

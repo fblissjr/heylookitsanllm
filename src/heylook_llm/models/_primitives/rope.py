@@ -665,6 +665,8 @@ def _run_mrope_kernel(
     inv_freq: mx.array,
     position_selector: mx.array,
 ) -> mx.array:
+    x = mx.contiguous(x)
+    position_ids = mx.contiguous(position_ids)
     half_dim = inv_freq.shape[0]
     slots = half_dim + x.shape[-1] - half_dim * 2
     work_size = x.shape[0] * x.shape[1] * x.shape[2] * slots

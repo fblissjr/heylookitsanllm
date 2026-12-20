@@ -843,3 +843,63 @@ def test_qwen4_media_prefix_pure_text_suffix_skips_get_input_embeddings():
     assert chunks2[0].cache.cached_tokens == 10
     assert chunks2[0].cache.vision_cached_images == 1
     assert chunks2[0].cache.vision_total_images == 1
+
+
+@pytest.mark.unit
+def test_media_salt_distinguishes_aspect_swapped_grids_and_trims_4d_padding():
+    # Qwen Layout 1: identical flat patch tensor with swapped (H, W) grids must differ.
+    pv_flat = mx.full((8, 3), 0.5, dtype=mx.float32)
+    h_q_a = vlm_engine._extract_per_image_hashes(
+        {"pixel_values": pv_flat, "image_grid_thw": mx.array([[1, 2, 4]], dtype=mx.int32)},
+        [(0, 4)],
+    )
+    h_q_b = vlm_engine._extract_per_image_hashes(
+        {"pixel_values": pv_flat, "image_grid_thw": mx.array([[1, 4, 2]], dtype=mx.int32)},
+        [(0, 4)],
+    )
+    assert h_q_a != h_q_b
+
+    # Gemma 4 Layout 3: identical flat patches with transposed position_ids must differ.
+    pos_a = mx.array([[[0, 0], [1, 0], [2, 0], [3, 0]]], dtype=mx.int32)
+    pos_b = mx.array([[[0, 0], [0, 1], [0, 2], [0, 3]]], dtype=mx.int32)
+    pv_g = mx.full((1, 4, 3), 0.5, dtype=mx.float32)
+    h_g_a = vlm_engine._extract_per_image_hashes(
+        {"pixel_values": pv_g, "image_position_ids": pos_a}, [(0, 4)]
+    )
+    h_g_b = vlm_engine._extract_per_image_hashes(
+        {"pixel_values": pv_g, "image_position_ids": pos_b}, [(0, 4)]
+    )
+    assert h_g_a != h_g_b
+
+    # Mistral 5 Layout 3 (4D pixel_values + image_sizes): aspect-swapped solid-color
+    # tensors must differ, and single-image vs padded multi-image image-0 must match!
+    pv_4d_a = mx.full((1, 3, 2, 4), 0.5, dtype=mx.float32)
+    pv_4d_b = mx.full((1, 3, 4, 2), 0.5, dtype=mx.float32)
+    h_m_a = vlm_engine._extract_per_image_hashes(
+        {"pixel_values": pv_4d_a, "image_sizes": mx.array([[2, 4]], dtype=mx.int32)},
+        [(0, 4)],
+    )
+    h_m_b = vlm_engine._extract_per_image_hashes(
+        {"pixel_values": pv_4d_b, "image_sizes": mx.array([[4, 2]], dtype=mx.int32)},
+        [(0, 4)],
+    )
+    assert h_m_a != h_m_b
+
+    pv_single = mx.full((1, 3, 2, 4), 0.25, dtype=mx.float32)
+    pv_batched = mx.zeros((2, 3, 4, 4), dtype=mx.float32)
+    pv_batched[0, :, :2, :4] = 0.25
+    pv_batched[1] = 0.75
+    h_single = vlm_engine._extract_per_image_hashes(
+        {"pixel_values": pv_single, "image_sizes": mx.array([[2, 4]], dtype=mx.int32)},
+        [(0, 4)],
+    )
+    h_batched = vlm_engine._extract_per_image_hashes(
+        {
+            "pixel_values": pv_batched,
+            "image_sizes": mx.array([[2, 4], [4, 4]], dtype=mx.int32),
+        },
+        [(0, 4), (6, 10)],
+    )
+    assert h_single is not None and h_batched is not None
+    assert h_single[0] == h_batched[0]
+

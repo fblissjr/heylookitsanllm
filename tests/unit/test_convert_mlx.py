@@ -708,7 +708,7 @@ def test_ct_zero_point_guard_and_asymmetric_packed_zp():
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("num_bits", "group_size"),
-    [(2, 32), (3, 32), (5, 64), (6, 64), (8, 128)],
+    [(2, 32), (4, 32), (8, 128)],
 )
 def test_ct_arbitrary_bit_widths_exact_repack(num_bits: int, group_size: int):
     rng = np.random.default_rng(100 + num_bits)
@@ -758,6 +758,42 @@ def test_ct_arbitrary_bit_widths_exact_repack(num_bits: int, group_size: int):
         )
     )
     np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("num_bits", [3, 5, 6])
+def test_ct_unverified_bit_widths_fail_closed(num_bits: int):
+    cfg = {
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "config_groups": {
+                "g0": {
+                    "weights": {
+                        "num_bits": num_bits,
+                        "type": "int",
+                        "symmetric": True,
+                        "strategy": "group",
+                        "group_size": 32,
+                    }
+                }
+            },
+        }
+    }
+    # --mode auto must still recognize CT configs so conversion fails closed instead of RTN.
+    assert _CONV.is_compressed_tensors_config(cfg) is True
+    packed = mx.zeros((16, 128 // (32 // num_bits)), dtype=mx.int32)
+    with pytest.raises(ValueError, match="3/5/6-bit"):
+        _CONV.unpack_ct_int32(packed, num_bits, 128, packed_dim=1)
+    with pytest.raises(ValueError, match="3/5/6-bit"):
+        _CONV.convert_compressed_tensors(
+            {
+                "layer.proj.weight_packed": packed,
+                "layer.proj.weight_scale": mx.ones((16, 4), dtype=mx.bfloat16),
+                "layer.proj.weight_shape": mx.array([16, 128], dtype=mx.int64),
+            },
+            raw_cfg=cfg,
+        )
 
 
 @pytest.mark.unit
@@ -882,6 +918,21 @@ def test_ct_mxfp4_mxfp8_and_nvfp4_repack_and_guards():
     )
     assert specs_sw["e"] == {"group_size": 16, "bits": 4, "mode": "nvfp4"}
     assert float(out_sw["e.global_scale"].item()) == pytest.approx(0.5 * 2688.0)
+
+    # Divergent NVFP4 global scales across sibling fusion groups fail closed.
+    with pytest.raises(ValueError, match="Divergent NVFP4 global scale"):
+        _CONV.convert_compressed_tensors(
+            {
+                "layer.mlp.gate_proj.weight_packed": w_nv.view(mx.uint8),
+                "layer.mlp.gate_proj.weight_scale": s_nv,
+                "layer.mlp.gate_proj.weight_scale_2": mx.array([0.5], dtype=mx.float32),
+                "layer.mlp.up_proj.weight_packed": w_nv.view(mx.uint8),
+                "layer.mlp.up_proj.weight_scale": s_nv,
+                "layer.mlp.up_proj.weight_scale_2": mx.array([1.0], dtype=mx.float32),
+            },
+            raw_cfg=nv_cfg,
+            switch_linear_prefixes={"layer.mlp.gate_proj", "layer.mlp.up_proj"},
+        )
 
 
 @pytest.mark.unit
@@ -1369,4 +1420,83 @@ def test_oqe_metal_offswitch_matches_fallback(monkeypatch):
     deq_rf = np.asarray(mx.dequantize(wq_rf, sc_f, bi_f, group_size=32, bits=4).astype(mx.float32))
     assert np.allclose(deq_rm, deq_rf, atol=1e-2)
     assert np.isclose(after_m, after_f, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.unit
+def test_convert_qwen3_5_preserves_and_quantizes_bundled_mtp_shard(tmp_path: Path):
+    from heylook_llm.models.qwen3_5 import Qwen3_5ModelConfig, Qwen3_5ModelWrapper
+    from heylook_llm.models.qwen3_5.mtp import (
+        Qwen3_5MTPConfig,
+        Qwen3_5MTPDraftModel,
+        has_bundled_qwen3_5_mtp,
+        load_bundled_qwen3_5_mtp,
+    )
+
+    cfg = _tiny_qwen3_5_vlm_config(tie_word_embeddings=True)
+    cfg["text_config"]["mtp_num_hidden_layers"] = 1
+    src = tmp_path / "qwen35_mtp_src"
+    dst = tmp_path / "qwen35_mtp_dst"
+    src.mkdir(parents=True, exist_ok=True)
+
+    mx.random.seed(51)
+    model = Qwen3_5ModelWrapper(Qwen3_5ModelConfig.from_dict(cfg))
+    mtp = Qwen3_5MTPDraftModel(
+        Qwen3_5MTPConfig.from_dict(
+            {"model_type": "qwen3_5_mtp", "text_config": cfg["text_config"]}
+        )
+    )
+    weights: dict[str, mx.array] = {}
+    for k, v in nn.utils.tree_flatten(model.parameters()):
+        if k.startswith("language_model.model."):
+            hf_k = "model.language_model." + k[len("language_model.model.") :]
+        elif k.startswith("vision_tower."):
+            hf_k = "model.visual." + k[len("vision_tower.") :]
+        else:
+            hf_k = k
+        weights[hf_k] = v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v
+    for k, v in nn.utils.tree_flatten(mtp.parameters()):
+        # Use HF zero-centered norm convention so sanitize shifts +1.0 once.
+        val = v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v
+        if k.endswith(("norm.weight", "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight")):
+            val = mx.full(val.shape, 0.25, dtype=mx.bfloat16)
+        weights[f"model.language_model.mtp.{k}"] = val
+    mx.eval(list(weights.values()))
+    mx.save_safetensors(str(src / "model.safetensors"), weights)
+    (src / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    # --hadamard-rotate must fail closed when bundled MTP shares embeddings/head.
+    with pytest.raises(ValueError, match="bundled MTP"):
+        _CONV.convert_checkpoint(
+            src,
+            tmp_path / "qwen35_had_fail",
+            mode="quantize",
+            bits=4,
+            group_size=64,
+            hadamard_rotate=True,
+            overwrite=True,
+            verbose=False,
+        )
+
+    summary = _CONV.convert_checkpoint(
+        src,
+        dst,
+        mode="quantize",
+        bits=4,
+        group_size=64,
+        overwrite=True,
+        verify=True,
+        verbose=False,
+    )
+    assert "model-mtp.safetensors" in summary["shards"]
+    assert has_bundled_qwen3_5_mtp(dst)
+    mtp_tensors = mx.load(str(dst / "model-mtp.safetensors"))
+    assert any(k.endswith(".scales") for k in mtp_tensors)
+    assert all(k.startswith("language_model.mtp.") for k in mtp_tensors)
+    # Norm weight shifted once (+1.0 -> 1.25), and reloading does not double-shift.
+    reloaded = load_bundled_qwen3_5_mtp(dst, lazy=True)
+    mx.eval(reloaded.norm.weight)
+    assert float(mx.mean(reloaded.norm.weight.astype(mx.float32)).item()) == pytest.approx(
+        1.25, abs=1e-2
+    )
+
 

@@ -13,11 +13,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ..capabilities import apple_gpu_generation, env_enabled
+from ..capabilities import apple_gpu_generation, env_enabled, qmv_mma_min_rows
 
 MIN_QMV_OUT_ROWS = 32768
 MIN_VERIFY_T = 2
 MAX_VERIFY_T = 8
+ENV_VERIFY_PAD4 = "HEYLOOK_VERIFY_PAD4"
 
 # Dense prefill: an affine-quantized projection over at least this many rows
 # dequantizes its weight and runs MLX's dense GEMM instead of
@@ -147,32 +148,56 @@ def _has_additive_bias(mod: Any) -> bool:
     )
 
 
+def _pad_and_project_qmv_mma(
+    x: mx.array,
+    project_fn: Any,
+    *,
+    bits: int,
+    mode: str,
+    out_rows: int,
+    min_out_rows: int = MIN_QMV_OUT_ROWS,
+) -> mx.array:
+    """Flatten 3D ``(B, T, K)`` and zero-pad ``M = B * T`` up to ``qmv_mma_min_rows``."""
+    if (
+        str(mode or "affine") == "affine"
+        and x.ndim == 3
+        and out_rows >= min_out_rows
+        and env_enabled(ENV_VERIFY_PAD4, default=True)
+    ):
+        b, t, k = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+        m = b * t
+        min_rows = qmv_mma_min_rows(bits, mode)
+        if MIN_VERIFY_T <= m < min_rows:
+            x_flat = x.reshape(1, m, k)
+            pad = mx.zeros((1, min_rows - m, k), dtype=x.dtype)
+            out = project_fn(mx.concatenate([x_flat, pad], axis=1))[:, :m, :]
+            return out.reshape(b, t, -1)
+    return project_fn(x)
+
+
 def quantized_head_logits(
     head: Any, hidden: mx.array, *, min_out_rows: int = MIN_QMV_OUT_ROWS
 ) -> mx.array:
-    """Project ``hidden`` through an LM head / tied embedding, padding ``T in (2, 3)`` to 4.
+    """Project ``hidden`` through an LM head / tied embedding, padding ``M = B * T`` to ``qmv_mma_min_rows``.
 
-    MLX 0.33.0's ``quantized_matmul`` dispatches ``M < 4`` to repeated ``qmv`` (1.8x-2.8x
-    slower on wide vocab heads on non-NAX GPUs; up to ``M < 6`` for 8-bit on NAX) and switches
-    to ``affine_qmv_mma`` at ``M >= 4``. Zero-padding ``T in (2, 3)`` to 4 and slicing
-    ``[:, :T, :]`` hits ``affine_qmv_mma`` without custom Metal kernels.
+    Flattens 3D ``(B, T, K)`` inputs with ``2 <= B * T < qmv_mma_min_rows(bits, mode)``
+    to ``(1, min_rows, K)``, projects once through MLX's ``affine_qmv_mma`` kernel,
+    slices back to ``M`` rows, and restores ``(B, T, N)``.
     """
     project = (
         head.as_linear
         if isinstance(head, (nn.Embedding, nn.QuantizedEmbedding))
         else head
     )
-    if (
-        isinstance(head, (nn.QuantizedLinear, nn.QuantizedEmbedding))
-        and str(getattr(head, "mode", "affine")) == "affine"
-        and hidden.ndim == 3
-        and int(hidden.shape[0]) == 1
-        and int(hidden.shape[1]) in (2, 3)
-        and int(head.weight.shape[0]) >= min_out_rows
-    ):
-        t = int(hidden.shape[1])
-        pad = mx.zeros((1, 4 - t, int(hidden.shape[2])), dtype=hidden.dtype)
-        return project(mx.concatenate([hidden, pad], axis=1))[:, :t, :]
+    if isinstance(head, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+        return _pad_and_project_qmv_mma(
+            hidden,
+            project,
+            bits=int(getattr(head, "bits", 4)),
+            mode=str(getattr(head, "mode", "affine")),
+            out_rows=int(head.weight.shape[0]),
+            min_out_rows=min_out_rows,
+        )
     return project(hidden)
 
 
@@ -205,34 +230,21 @@ class FusedQuantizedLinears:
     mode: str
 
     def project_raw(self, x: mx.array) -> mx.array:
-        if (
-            self.mode == "affine"
-            and x.ndim == 3
-            and int(x.shape[0]) == 1
-            and int(x.shape[1]) in (2, 3)
-            and int(self.weight.shape[0]) >= MIN_QMV_OUT_ROWS
-        ):
-            t = int(x.shape[1])
-            pad = mx.zeros((1, 4 - t, int(x.shape[2])), dtype=x.dtype)
-            out = mx.quantized_matmul(
-                mx.concatenate([x, pad], axis=1),
+        return _pad_and_project_qmv_mma(
+            x,
+            lambda inp: quantized_linear_matmul(
+                inp,
                 self.weight,
-                scales=self.scales,
-                biases=self.biases,
-                transpose=True,
+                self.scales,
+                self.biases,
                 group_size=self.group_size,
                 bits=self.bits,
                 mode=self.mode,
-            )
-            return out[:, :t, :]
-        return quantized_linear_matmul(
-            x,
-            self.weight,
-            self.scales,
-            self.biases,
-            group_size=self.group_size,
+            ),
             bits=self.bits,
             mode=self.mode,
+            out_rows=int(self.weight.shape[0]),
+            min_out_rows=MIN_QMV_OUT_ROWS,
         )
 
     def project(self, x: mx.array) -> tuple[mx.array, ...]:
@@ -328,6 +340,7 @@ __all__ = [
     "DENSE_PREFILL_MIN_ROWS",
     "DensePrefillQuantizedLinear",
     "ENV_DENSE_PREFILL",
+    "ENV_VERIFY_PAD4",
     "FusedQuantizedLinears",
     "MAX_VERIFY_T",
     "MIN_QMV_OUT_ROWS",
