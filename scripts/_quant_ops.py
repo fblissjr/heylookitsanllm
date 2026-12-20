@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections import defaultdict
 import functools
 import math
+import os
 from pathlib import Path
 from typing import Any, Optional
 
@@ -23,6 +24,22 @@ import numpy as np
 
 # Bounded repack/quantization chunk size (16M elements) for large vocab tables.
 REPACK_CHUNK_ELEMENTS = 1 << 24
+
+ENV_OQE_METAL = "HEYLOOK_OQE_METAL"
+
+
+def _oqe_metal_enabled() -> bool:
+    if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return False
+    try:
+        from heylook_llm.models._primitives.capabilities import env_enabled
+
+        return env_enabled(ENV_OQE_METAL, default=True)
+    except Exception:
+        raw = os.environ.get(ENV_OQE_METAL)
+        if raw is None:
+            return True
+        return raw.strip().lower() not in ("0", "off", "false", "no", "disabled")
 
 # MXFP4 / NVFP4 constants (OCP MX & MLX fp_quantized.h).
 _MXFP4_GROUP_SIZE = 32
@@ -1116,11 +1133,7 @@ def weighted_affine_quantize_oqe(
     rows_per_chunk = max(1, REPACK_CHUNK_ELEMENTS // max(in_dim * 2, 1))
     n_bins = mx.array((1 << bits) - 1, dtype=mx.float32)
     eps = mx.array(1e-7, dtype=mx.float32)
-    use_metal = (
-        group_size in (32, 64, 128)
-        and mx.metal.is_available()
-        and mx.default_device() == mx.gpu
-    )
+    use_metal = group_size in (32, 64, 128) and _oqe_metal_enabled()
 
     packed_parts: list[mx.array] = []
     scale_parts: list[mx.array] = []
@@ -1284,7 +1297,7 @@ def macac_flip_refine_affine(
     s_all = scales.astype(mx.float32).reshape(n_exp, n_rows, in_dim // group_size)
     b_all = biases.astype(mx.float32).reshape(n_exp, n_rows, in_dim // group_size)
 
-    use_metal = mx.metal.is_available() and mx.default_device() == mx.gpu
+    use_metal = _oqe_metal_enabled()
     qmax = float((1 << bits) - 1)
     chunk_rows = max(1, _OQE_REFINE_CHUNK_ELEMS // max(n_exp * in_dim, 1))
     refined_chunks: list[mx.array] = []

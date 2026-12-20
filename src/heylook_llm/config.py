@@ -631,8 +631,8 @@ class MLXModelConfig(BaseModel):
                            "reason": "process-wide: the first provider created "
                                      "wins, so reloading this model cannot "
                                      "change it"})
-    # Chunk size for prompt prefill. None lets mlx-vlm use its default
-    # (mlx_vlm.generate.common.DEFAULT_PREFILL_STEP_SIZE).
+    # Chunk size for prompt prefill. None lets b1_runner use its default
+    # (b1_runner._DEFAULT_PREFILL_STEP_SIZE).
     # Larger values reduce kernel-launch overhead on very long prompts at the
     # cost of higher peak memory during prefill.
     prefill_step_size: Optional[int] = Field(

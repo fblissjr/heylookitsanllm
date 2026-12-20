@@ -180,7 +180,7 @@ class TestRequestSchemaParity:
         expected_effective = {
             "temperature", "top_p", "top_k", "min_p", "max_tokens",
             "repetition_penalty", "repetition_context_size", "presence_penalty",
-            "enable_thinking", "reasoning_effort", "thinking_budget_tokens",
+            "enable_thinking", "preserve_thinking", "reasoning_effort", "thinking_budget_tokens",
             "thinking_loop_guard", "loop_contrast", "layer_contrast",
         }
         assert set(EFFECTIVE_SAMPLER_KEYS) == expected_effective

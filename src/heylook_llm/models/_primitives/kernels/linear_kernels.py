@@ -7,14 +7,13 @@ Qwen 4, and Muse-Glimmer native models and runtime shims.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from typing import Any, Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ..capabilities import apple_gpu_generation
+from ..capabilities import apple_gpu_generation, env_enabled
 
 MIN_QMV_OUT_ROWS = 32768
 MIN_VERIFY_T = 2
@@ -32,9 +31,10 @@ MAX_VERIFY_T = 8
 # tiling can move the last bit elsewhere). Decode and speculative verify rows
 # never reach it. Measurement record: ``internal/log/log_2026-12-20.md``.
 DENSE_PREFILL_MIN_ROWS = 512
+DENSE_PREFILL_MIN_OUT_ROWS = 256
+DENSE_PREFILL_MAX_OUT_ROWS = 131072
 DENSE_PREFILL_GPU_GENERATIONS = frozenset({13, 14})
 ENV_DENSE_PREFILL = "HEYLOOK_DENSE_PREFILL"
-_ENV_OFF_VALUES = frozenset({"0", "off", "false", "no"})
 
 
 def dense_prefill_enabled() -> bool:
@@ -43,7 +43,7 @@ def dense_prefill_enabled() -> bool:
     M3 and later keep ``quantized_matmul``: the dense route lost there in
     omlx's measurement, and M5+ has its own ``qmm_nax`` kernels.
     """
-    if os.environ.get(ENV_DENSE_PREFILL, "1").strip().lower() in _ENV_OFF_VALUES:
+    if not env_enabled(ENV_DENSE_PREFILL, default=True):
         return False
     return apple_gpu_generation() in DENSE_PREFILL_GPU_GENERATIONS
 
@@ -60,13 +60,16 @@ def quantized_linear_matmul(
 ) -> mx.array:
     """``x @ W.T`` for a quantized ``W``, taking dense prefill on wide inputs.
 
-    Rows below ``DENSE_PREFILL_MIN_ROWS``, non-affine modes, and inputs whose
+    Rows below ``DENSE_PREFILL_MIN_ROWS``, output shapes outside
+    ``[DENSE_PREFILL_MIN_OUT_ROWS, DENSE_PREFILL_MAX_OUT_ROWS]`` (tiny MoE
+    routers and giant untied vocab heads), non-affine modes, and inputs whose
     dtype differs from the scales (a mixed-dtype GEMM would promote to fp32)
     stay on ``quantized_matmul`` unchanged.
     """
     if (
         x.ndim >= 2
         and x.size >= DENSE_PREFILL_MIN_ROWS * x.shape[-1]
+        and DENSE_PREFILL_MIN_OUT_ROWS <= int(weight.shape[0]) <= DENSE_PREFILL_MAX_OUT_ROWS
         and mode == "affine"
         and x.dtype == scales.dtype
         and dense_prefill_enabled()
@@ -100,6 +103,11 @@ class DensePrefillQuantizedLinear(nn.QuantizedLinear):
         if (
             x.ndim < 2
             or x.size < DENSE_PREFILL_MIN_ROWS * x.shape[-1]
+            or not (
+                DENSE_PREFILL_MIN_OUT_ROWS
+                <= int(self["weight"].shape[0])
+                <= DENSE_PREFILL_MAX_OUT_ROWS
+            )
             or self.mode != "affine"
         ):
             return super().__call__(x)
@@ -314,12 +322,21 @@ def fuse_quantized_linears(
 
 
 __all__ = [
+    "DENSE_PREFILL_GPU_GENERATIONS",
+    "DENSE_PREFILL_MAX_OUT_ROWS",
+    "DENSE_PREFILL_MIN_OUT_ROWS",
+    "DENSE_PREFILL_MIN_ROWS",
+    "DensePrefillQuantizedLinear",
+    "ENV_DENSE_PREFILL",
     "FusedQuantizedLinears",
     "MAX_VERIFY_T",
     "MIN_QMV_OUT_ROWS",
     "MIN_VERIFY_T",
     "_has_additive_bias",
+    "adopt_dense_prefill_linears",
+    "dense_prefill_enabled",
     "fuse_quantized_linears",
     "quantized_head_logits",
+    "quantized_linear_matmul",
     "verified_one_expert_view",
 ]

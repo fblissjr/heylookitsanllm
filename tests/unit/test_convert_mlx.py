@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -1330,4 +1331,42 @@ def test_oqe_moe_switch_linear_per_expert_imatrix_and_zero_token_fallback():
     assert sc.dtype == mx.bfloat16 and bi.dtype == mx.bfloat16
     deq = np.asarray(mx.dequantize(wq, sc, bi, group_size=32, bits=4).astype(mx.float32))
     assert np.all(np.isfinite(deq))
+
+
+@pytest.mark.unit
+def test_oqe_metal_offswitch_matches_fallback(monkeypatch):
+    mx.random.seed(123)
+    w = (mx.random.normal((16, 64)) * 0.1).astype(mx.bfloat16)
+    x = mx.random.normal((8, 64)).astype(mx.float32)
+    gram = (x.T @ x) / 8.0 + mx.eye(64, dtype=mx.float32) * 0.25
+
+    monkeypatch.setenv("HEYLOOK_OQE_METAL", "1")
+    wq_m, sc_m, bi_m = _CONV.weighted_affine_quantize_oqe(
+        w, group_size=32, bits=4, scale_dtype=mx.bfloat16
+    )
+    ref_m = _CONV.macac_flip_refine_affine(
+        w, wq_m, sc_m, bi_m, gram[None], bits=4, group_size=32
+    )
+
+    monkeypatch.setenv("HEYLOOK_OQE_METAL", "0")
+    wq_f, sc_f, bi_f = _CONV.weighted_affine_quantize_oqe(
+        w, group_size=32, bits=4, scale_dtype=mx.bfloat16
+    )
+    ref_f = _CONV.macac_flip_refine_affine(
+        w, wq_f, sc_f, bi_f, gram[None], bits=4, group_size=32
+    )
+
+    deq_m = np.asarray(mx.dequantize(wq_m, sc_m, bi_m, group_size=32, bits=4).astype(mx.float32))
+    deq_f = np.asarray(mx.dequantize(wq_f, sc_f, bi_f, group_size=32, bits=4).astype(mx.float32))
+    assert np.allclose(deq_m, deq_f, atol=1e-2)
+
+    assert ref_m is not None and ref_f is not None
+    wq_rm, before_m, after_m = ref_m
+    wq_rf, before_f, after_f = ref_f
+    assert math.isfinite(before_m) and math.isfinite(after_m) and after_m <= before_m
+    assert math.isfinite(before_f) and math.isfinite(after_f) and after_f <= before_f
+    deq_rm = np.asarray(mx.dequantize(wq_rm, sc_m, bi_m, group_size=32, bits=4).astype(mx.float32))
+    deq_rf = np.asarray(mx.dequantize(wq_rf, sc_f, bi_f, group_size=32, bits=4).astype(mx.float32))
+    assert np.allclose(deq_rm, deq_rf, atol=1e-2)
+    assert np.isclose(after_m, after_f, rtol=1e-3, atol=1e-4)
 

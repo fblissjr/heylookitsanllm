@@ -860,4 +860,28 @@ def test_d512_verify_chunk_parity_and_offswitch(monkeypatch):
             assert called == [3, 2]
 
 
+def test_gemma4_speculative_argmax_from_hidden_matches_softcapped_logits():
+    import mlx.nn as nn
+
+    raw = _dense_text_cfg(num_layers=2)
+    raw["final_logit_softcapping"] = 30.0
+    mx.random.seed(77)
+    lm = Gemma4LanguageModel(Gemma4TextConfig.from_dict(raw))
+    mx.eval(lm.parameters())
+    assert lm.final_logit_softcapping == 30.0
+
+    for label in ("bf16", "q4g32"):
+        if label == "q4g32":
+            nn.quantize(lm, group_size=32, bits=4)
+            mx.eval(lm.parameters())
+        for t in (1, 3, 5):
+            h = mx.random.normal((1, t, raw["hidden_size"]), dtype=mx.bfloat16)
+            got = lm.speculative_argmax_from_hidden(h)
+            ref = mx.argmax(lm.speculative_logits_from_hidden(h), axis=-1).astype(mx.int32)
+            mx.eval(got, ref)
+            assert got.dtype == mx.int32
+            assert tuple(got.shape) == (1, t)
+            assert mx.array_equal(got, ref).item(), f"{label} T={t} argmax mismatch"
+
+
 

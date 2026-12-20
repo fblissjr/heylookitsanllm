@@ -22,7 +22,11 @@ from .hc_verify import (
     qwen4_qsa_attentions,
 )
 from .linear_kernels import (
+    DENSE_PREFILL_GPU_GENERATIONS,
+    DENSE_PREFILL_MAX_OUT_ROWS,
+    DENSE_PREFILL_MIN_OUT_ROWS,
     DENSE_PREFILL_MIN_ROWS,
+    ENV_DENSE_PREFILL,
     MAX_VERIFY_T,
     MIN_QMV_OUT_ROWS,
     MIN_VERIFY_T,
@@ -45,8 +49,12 @@ from .moe_kernels import (
 )
 
 __all__ = [
+    "DENSE_PREFILL_GPU_GENERATIONS",
+    "DENSE_PREFILL_MAX_OUT_ROWS",
+    "DENSE_PREFILL_MIN_OUT_ROWS",
     "DENSE_PREFILL_MIN_ROWS",
     "DensePrefillQuantizedLinear",
+    "ENV_DENSE_PREFILL",
     "FusedHCDownInject",
     "FusedQuantizedLinears",
     "MAX_VERIFY_T",

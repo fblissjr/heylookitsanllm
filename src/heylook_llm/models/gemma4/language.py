@@ -999,6 +999,13 @@ class Gemma4LanguageModel(nn.Module):
     def speculative_logits_from_hidden(self, hidden: mx.array) -> mx.array:
         return self.logits_from_hidden(self.model.norm(hidden))
 
+    def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
+        normed = self.model.norm(hidden)
+        if self.final_logit_softcapping is not None and self.final_logit_softcapping <= 0:
+            return mx.argmax(self.logits_from_hidden(normed), axis=-1).astype(mx.int32)
+        head = self.lm_head if self.lm_head is not None else self.model.embed_tokens
+        return mx.argmax(quantized_head_logits(head, normed), axis=-1).astype(mx.int32)
+
     def speculative_draft_hidden(self, hidden: mx.array) -> mx.array:
         return self.model.norm(hidden)
 

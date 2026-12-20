@@ -382,6 +382,26 @@ class TestNativeRoPEAndFusedLinears:
             assert calls["n"] == before
             monkeypatch.setattr(lk, "apple_gpu_generation", lambda: 14)
 
+            # Output-row bounds keep narrow MoE routers and giant untied vocab heads on qmm.
+            router_box = nn.Module()
+            router_box.r = nn.Linear(512, 128, bias=False)
+            router_box.r.update({"weight": (mx.random.normal((128, 512)) * 0.05).astype(mx.bfloat16)})
+            nn.quantize(router_box, group_size=gs, bits=bits)
+            assert lk.adopt_dense_prefill_linears(router_box) == 1
+            before = calls["n"]
+            mx.eval(router_box.r(wide))
+            assert calls["n"] == before
+
+            monkeypatch.setattr(lk, "DENSE_PREFILL_MAX_OUT_ROWS", 512)
+            before = calls["n"]
+            mx.eval(box.a(wide))
+            assert calls["n"] == before
+            mx.eval(box.b(wide))
+            assert calls["n"] == before + 1
+            monkeypatch.undo()
+            monkeypatch.setattr(lk, "apple_gpu_generation", lambda: 14)
+            monkeypatch.setattr(lk.mx, "dequantize", counting_dequantize)
+
 
 @pytest.mark.unit
 class TestNativeMTPDraftAndSpeculativeOps:
