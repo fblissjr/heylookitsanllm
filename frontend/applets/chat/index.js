@@ -3,6 +3,8 @@
 // cross-applet handoffs (Chat -> Loom, Chat -> Anatomy, Embeddings/Anatomy -> Chat).
 
 import { createApplet } from '../../core/applet.js';
+import { createDocumentSettings } from '../../core/ui/document-settings.js';
+import { createModelPicker } from '../../core/ui/model-picker.js';
 import * as drawer from '../../core/drawer.js';
 import { createEl, autoGrow, armedConfirm, createUnloadGuard, debounce, formatTokens, setStatus, dismissPaneOnOutsideClick } from '../../js/utils.js';
 import { STORAGE_KEYS, lsRead, lsWrite } from '../../js/storage.js';
@@ -10,13 +12,12 @@ import { api } from '../../js/api.js';
 import { isSttModel, isTtsModel, createPcmStreamPlayer } from '../../js/audio-client.js';
 import { stopGenerate } from '../../js/streaming.js';
 import {
-  createSettingsBag, rowThinking, rowModel, unrepresentableNote,
-  droppedNote, defaultDepthIsOff, defaultOnDepthLevel, isOffDepth,
+  rowThinking, rowModel, unrepresentableNote,
+  defaultDepthIsOff, defaultOnDepthLevel, isOffDepth,
   isThinkingOff, activeDepthLevel, documentScopeNote, PARAM_META,
-  carrySamplerParamsForNewDoc, createCarriedBar,
 } from '../../js/settings.js';
 import { buildPrefixSnapshotPanel } from '../../js/model-config.js';
-import { createPresetBar, paintPresetChip } from '../../js/preset-bar.js';
+import { paintPresetChip } from '../../js/preset-bar.js';
 import { createPromptSection } from '../../js/prompt-section.js';
 import { createDocumentWriter } from '../../js/document-writer.js';
 import { createLoadPanel } from '../../js/load-panel.js';
@@ -119,7 +120,24 @@ export default createApplet({
     s.editingId = null;
     s.msgNodes = new Map();
     s.composerDrafts = new Map();
-    s.settingsBag = createSettingsBag();
+    s.docSettings = createDocumentSettings(ctx, {
+      noun: 'conversation',
+      docId: () => s.activeId,
+      getModelRow: () => currentModelRow(ctx),
+      getAdminRow: () => s.adminRows.get(s.modelSelect.value) ?? null,
+      getPrompt: () => s.systemPrompt,
+      setPrompt: (v) => setSystemPrompt(ctx, v),
+      getMedia: () => s.systemMedia,
+      setMedia: (blocks) => setSystemMedia(ctx, blocks),
+      getStack: () => s.appliedPresetIds,
+      setStack: (ids) => setAppliedPresetStack(ctx, ids),
+      onStatus: (text, isError) => showStatus(ctx, text, isError),
+      onIndicator: (info) => { paintPresetChip(s.presetChip, info); paintSysPromptChip(ctx); },
+      onBagChange: ctx.guard(() => refreshThinkBtn(ctx)),
+    });
+    s.settingsBag = s.docSettings.bag;
+    s.presetBar = s.docSettings.presetBar;
+    s.carriedBar = s.docSettings.carriedBar;
 
     // Shared internal facade passed via ctx.chat so submodules (voice,
     // attachments, thread, stream) stay decoupled and circular-import-free.
@@ -153,20 +171,6 @@ export default createApplet({
 
     buildSkeleton(ctx);
 
-    s.presetBar = createPresetBar(ctx, {
-      noun: 'conversation',
-      bag: s.settingsBag,
-      getPrompt: () => s.systemPrompt,
-      setPrompt: (v) => setSystemPrompt(ctx, v),
-      getMedia: () => s.systemMedia,
-      setMedia: (blocks) => setSystemMedia(ctx, blocks),
-      onStatus: (text, isError) => showStatus(ctx, text, isError),
-      docId: () => s.activeId,
-      onIndicator: (info) => { paintPresetChip(s.presetChip, info); paintSysPromptChip(ctx); },
-      getStack: () => s.appliedPresetIds,
-      setStack: (ids) => setAppliedPresetStack(ctx, ids),
-      model: () => currentModel(ctx),
-    });
     s.presetBar.refresh().then(() => { if (ctx.alive) s.presetBar.syncIndicator(); });
 
     s.docWriter = createDocumentWriter({
@@ -178,7 +182,7 @@ export default createApplet({
 
     const unregisterSettings = ctx.shell.registerDrawer({
       bag: s.settingsBag,
-      caps: () => currentCaps(ctx),
+      ...s.docSettings.drawerProps(),
       samplers: 'enabled',
       scope: () => documentScopeNote('conversation', Boolean(s.activeId)),
       onOpen: s.presetBar.onDrawerOpen,
@@ -186,12 +190,6 @@ export default createApplet({
         s.promptSection?.release?.();
         s.promptSection = null;
       },
-      modelDefaults: () => ({ enable_thinking: currentThinkingDefault(ctx) }),
-      samplerDefaults: () => currentModelRow(ctx)?.sampler_defaults ?? null,
-      samplerSources: () => currentModelRow(ctx)?.sampler_sources ?? null,
-      thinking: () => currentThinking(ctx),
-      requestFields: () => readFact(
-        (s.adminRows.get(s.modelSelect.value) ?? currentModelRow(ctx))?.engine?.decoding?.request_fields),
       tabs: (samplersPanel) => {
         const samplerNodes = [samplersPanel];
         const adminRow = s.adminRows.get(s.modelSelect.value);
@@ -288,8 +286,8 @@ export default createApplet({
       s.loadedIds = new Set((adminModels ?? []).filter((m) => m.loaded).map((m) => m.id));
       s.adminRows = new Map((adminModels ?? []).map((m) => [m.id, m]));
       s.loadedKnown = true;
+      s.modelPicker?.setLoadedState(s.loadedIds, true);
       if (ctx.active && s.models.length) {
-        fillModelSelect(ctx);
         refreshLoadBtn(ctx);
         refreshThinkBtn(ctx);
       }
@@ -446,7 +444,15 @@ function buildSkeleton(ctx) {
     s.convListEl,
   ]);
 
-  s.modelSelect = createEl('select', { title: 'Model' });
+  s.modelPicker = createModelPicker({
+    server: ctx.server,
+    attrs: { title: 'Model' },
+    filter: (m) => !m.engine?.embedding && !m.engine?.audio,
+    showLoadedDot: true,
+    signal: ctx.signal,
+    autoSubscribe: false,
+  });
+  s.modelSelect = s.modelPicker.el;
   s.loadedIds = new Set();
   s.adminRows = new Map();
   s.loadedKnown = false;
@@ -508,7 +514,6 @@ function buildSkeleton(ctx) {
   }, ['↓ Latest']);
   s.jumpBottomBtn.addEventListener('click', () => scrollMessages(ctx, true));
 
-  s.carriedBar = createCarriedBar();
   s.statusEl = createEl('div', { class: 'chat__status', role: 'status' });
   s.switchWarnEl = createEl('div', { class: 'chat__status chat__switch-host', role: 'status', hidden: true });
 
@@ -618,10 +623,6 @@ function buildSkeleton(ctx) {
     }
     flash();
   });
-  ctx.onTeardown(s.settingsBag.onChange(ctx.guard(() => {
-    s.carriedBar?.clear?.();
-    refreshThinkBtn(ctx);
-  })));
 
   s.promptBtn = createEl('button', {
     type: 'button',
@@ -834,16 +835,8 @@ const ICON_MIC =
 function fillModelSelect(ctx) {
   const s = ctx.state;
   const prev = s.modelSelect.value;
-  s.modelSelect.replaceChildren(...s.models.map((m) => {
-    const label = s.loadedKnown
-      ? `${s.loadedIds.has(m.id) ? '●' : '○'} ${m.id}`
-      : m.id;
-    return createEl('option', {
-      value: m.id,
-      title: s.loadedKnown ? (s.loadedIds.has(m.id) ? `${m.id} — loaded` : `${m.id} — not loaded`) : m.id,
-    }, [label]);
-  }));
-  if (prev && s.models.some((m) => m.id === prev)) s.modelSelect.value = prev;
+  s.modelPicker.setLoadedState(s.loadedIds, s.loadedKnown);
+  s.modelPicker.setModels(s.models, { preferValue: prev });
 }
 
 async function refreshLoadFields(ctx) {
@@ -1156,7 +1149,7 @@ function clearSwitchWarning(ctx) {
 function commitModelSwitch(ctx, to) {
   const s = ctx.state;
   clearSwitchWarning(ctx);
-  const removed = droppedNote(s.settingsBag.reconcile(currentModel(ctx)));
+  const { note: removed } = s.docSettings.reconcile(currentModel(ctx), { silent: true });
 
   const midReply = Boolean(s.stream) && s.stream.targetConvId === s.activeId;
   s.committedModelId = to;
@@ -1575,7 +1568,7 @@ async function newConversation(ctx) {
     const carryComposed = !draft && (s.appliedPresetIds.length > 1 || preset?.kind === 'recipe');
     const carryPromptMedia = draft || carryComposed;
     const basePresetParams = preset?.params ? { ...preset.params } : {};
-    const carried = carrySamplerParamsForNewDoc(s.settingsBag, currentModel(ctx), basePresetParams);
+    const carried = s.docSettings.carryForNewDoc({ basePresetParams, apply: false, showBar: false });
     const nextIds = carryPromptMedia
       ? [...s.appliedPresetIds]
       : (preset?.id ? [preset.id] : []);
@@ -1594,10 +1587,8 @@ async function newConversation(ctx) {
     s.conversations.unshift(conv);
     await selectConversation(ctx, conv.id, { preserveAttachments: draft });
     if (!draft && !carryComposed && carried.carriedKeys.length > 0 && s.activeId === conv.id) {
-      s.carriedBar?.show(`Carried: ${carried.summary}`, () => {
-        s.settingsBag.apply(basePresetParams);
-        s.paramsBinder?.flush?.();
-        drawer.requestRebuild({ force: true });
+      s.docSettings.showCarriedBar(carried, basePresetParams, {
+        onAfterReset: () => s.paramsBinder?.flush?.(),
       });
     }
     s.rootEl.classList.remove('chat--convs-open');
@@ -1648,11 +1639,9 @@ async function deleteConversation(ctx, convId) {
     if (s.conversations.length) await selectConversation(ctx, s.conversations[0].id);
     else {
       setLocalPresetStack(ctx, []);
-      s.settingsBag.hydrate(null);
-      s.carriedBar?.clear?.();
+      s.docSettings.clearNoDocument();
       refreshThinkBtn(ctx);
       drawer.requestRebuild({ force: true });
-      s.presetBar.syncIndicator();
       renderMessages(ctx);
     }
   }
@@ -1746,7 +1735,7 @@ async function selectConversation(ctx, convId, { preserveAttachments = false } =
     refreshThinkBtn(ctx);
     refreshAttachBtn(ctx);
     s.committedModelId = s.modelSelect.value || null;
-    const removed = droppedNote(s.settingsBag.reconcile(currentModel(ctx)));
+    const { note: removed } = s.docSettings.reconcile(currentModel(ctx), { silent: true });
     refreshLoadBtn(ctx);
     drawer.requestRebuild({ force: true });
     s.presetBar.syncIndicator();
@@ -1966,8 +1955,7 @@ async function refreshAfterResume(ctx) {
           const typingPrompt = document.activeElement?.classList.contains('sysprompt-input') ?? false;
           const stackEditedInFlight = (s.presetStackVersion || 0) !== stackVerBefore;
           adoptConversationMeta(ctx, conv, { keepPrompt: typingPrompt, keepPresetStack: stackEditedInFlight });
-          const removed = droppedNote(s.settingsBag.reconcile(currentModel(ctx)));
-          if (removed) showStatus(ctx, removed);
+          s.docSettings.reconcile(currentModel(ctx));
           refreshThinkBtn(ctx);
           const rowsMerged = !s.stream;
           if (rowsMerged) mergeServerRows(ctx, conv.messages ?? []);

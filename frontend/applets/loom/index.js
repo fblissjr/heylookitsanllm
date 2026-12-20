@@ -3,16 +3,14 @@
 // /core/drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
 
 import { createApplet } from '../../core/applet.js';
-import { armedConfirm, createEl, downloadBlob, fillOptions, setStatus } from '../../js/utils.js';
+import { createDocumentSettings } from '../../core/ui/document-settings.js';
+import { createModelPicker } from '../../core/ui/model-picker.js';
+import { armedConfirm, createEl, downloadBlob, setStatus } from '../../js/utils.js';
 import { appendPlainText } from '../../js/markdown-stream.js';
 import { createTailFollower } from '../../js/tail-follow.js';
 import { api } from '../../js/api.js';
-import {
-  createSettingsBag, rowModel, rowThinking, droppedNote,
-  carrySamplerParamsForNewDoc, createCarriedBar,
-} from '../../js/settings.js';
+import { rowModel, rowThinking } from '../../js/settings.js';
 import * as drawer from '../../core/drawer.js';
-import { createPresetBar } from '../../js/preset-bar.js';
 import { createPromptSection } from '../../js/prompt-section.js';
 import { mountHotkeysModal } from '../../js/hotkeys.js';
 
@@ -75,33 +73,24 @@ export default createApplet({
     s.savedWeaveId = null;
     s.weaveDirty = false;
     s.savedWeaves = [];
-    s.settingsBag = createSettingsBag();
-
-    buildShell(ctx);
-
-    s.presetBar = createPresetBar(ctx, {
+    s.docSettings = createDocumentSettings(ctx, {
       noun: 'weave',
-      bag: s.settingsBag,
+      docId: () => s.weave.id,
+      getModelRow: () => selectedModelRow(ctx),
       getPrompt: () => s.systemPrompt || null,
       setPrompt: (v) => {
         s.systemPrompt = v ?? '';
-        s.promptSection.setValue(s.systemPrompt);
-      },
-      onStatus: (text, isError) => showStatus(ctx, text, isError),
-      docId: () => s.weave.id,
-      onIndicator: (info) => {
-        const hasOverrides = Boolean(
-          info || s.appliedPresetIds?.length || s.systemPrompt || Object.keys(s.settingsBag.snapshot()).length,
-        );
-        ctx.shell.setSettingsBadge(
-          hasOverrides,
-          info ? `Settings — active preset: ${info.name}` : 'Settings — active weave overrides',
-        );
+        s.promptSection?.setValue(s.systemPrompt);
       },
       getStack: () => s.appliedPresetIds,
       setStack: (ids) => { s.appliedPresetIds = Array.isArray(ids) ? ids.filter(Boolean) : []; },
-      model: () => selectedRowModel(ctx),
+      onStatus: (text, isError) => showStatus(ctx, text, isError),
     });
+    s.settingsBag = s.docSettings.bag;
+    s.presetBar = s.docSettings.presetBar;
+    s.carriedBar = s.docSettings.carriedBar;
+
+    buildShell(ctx);
 
     s.promptSection = createPromptSection(ctx, {
       owner: () => s.weave.id,
@@ -116,12 +105,7 @@ export default createApplet({
 
     const unregister = ctx.shell.registerDrawer({
       bag: s.settingsBag,
-      caps: () => selectedModelRow(ctx)?.capabilities ?? [],
-      thinking: () => rowThinking(selectedModelRow(ctx)),
-      requestFields: () => selectedModelRow(ctx)?.engine?.decoding?.request_fields?.value ?? null,
-      modelDefaults: () => ({ enable_thinking: selectedModelRow(ctx)?.thinking_default ?? null }),
-      samplerDefaults: () => selectedModelRow(ctx)?.sampler_defaults ?? null,
-      samplerSources: () => selectedModelRow(ctx)?.sampler_sources ?? null,
+      ...s.docSettings.drawerProps(),
       samplers: 'enabled',
       scope: () => 'Applies to Fork 1 and any Arm without an override.',
       sections: () => [s.presetBar.buildSection(), s.promptSection.element],
@@ -168,10 +152,9 @@ export default createApplet({
     ]);
     if (!ctx.alive) return;
 
-    s.models = (modelsList ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
+    s.models = s.modelPicker.setModels(modelsList);
     s.presets = [...(presetsList ?? [])];
     s.presetBar.refresh({ force: false }).catch(() => {});
-    fillOptions(s.modelSelect, s.models.map((m) => m.id));
     s.modelId = s.modelSelect.value || '';
     reconcileArmLensesForModel(ctx);
     reconcileForModel(ctx);
@@ -193,11 +176,7 @@ export default createApplet({
         if (!ctx.alive) return;
         const s = ctx.state;
         const prev = s.modelId;
-        s.models = (modelsList ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
-        fillOptions(s.modelSelect, s.models.map((m) => m.id));
-        if (prev && s.models.some((m) => m.id === prev)) {
-          s.modelSelect.value = prev;
-        }
+        s.models = s.modelPicker.setModels(modelsList, { preferValue: prev });
         s.modelId = s.modelSelect.value || '';
         reconcileArmLensesForModel(ctx);
         reconcileForModel(ctx);
@@ -233,8 +212,7 @@ function reconcileArmLensesForModel(ctx) {
 }
 
 function reconcileForModel(ctx) {
-  const removed = droppedNote(ctx.state.settingsBag.reconcile(selectedRowModel(ctx)));
-  if (removed) showStatus(ctx, removed);
+  ctx.state.docSettings.reconcile(selectedRowModel(ctx));
   drawer.requestRebuild({ force: true });
 }
 
@@ -520,8 +498,7 @@ function buildShell(ctx) {
     if (s.running) stopRun(ctx);
     const preset = s.presetBar.presetForNewDoc();
     const basePresetParams = preset?.params ? { ...preset.params } : {};
-    const carried = carrySamplerParamsForNewDoc(s.settingsBag, selectedRowModel(ctx), basePresetParams);
-    s.settingsBag.apply(carried.params, { silent: true });
+    const carried = s.docSettings.carryForNewDoc({ basePresetParams, showBar: false });
     s.weave = createWeave();
     s.savedWeaveId = null;
     s.weaveDirty = false;
@@ -533,14 +510,7 @@ function buildShell(ctx) {
     s.canvasCtrl?.resetFit();
     s.weavesPopover.hidePopover?.();
     renderAll(ctx);
-    if (carried.carriedKeys.length > 0) {
-      s.carriedBar?.show(`Carried: ${carried.summary}`, () => {
-        s.settingsBag.apply(basePresetParams);
-        drawer.requestRebuild({ force: true });
-      });
-    } else {
-      s.carriedBar?.clear?.();
-    }
+    s.docSettings.showCarriedBar(carried, basePresetParams);
     showStatus(ctx, 'Started new weave.');
   };
 
@@ -586,14 +556,21 @@ function buildShell(ctx) {
   weaveSlot?.replaceChildren(weavesTrigger, s.weavesPopover, s.titleInput);
 
   // Top bar center: model selector + streamlined mode switcher (Weave | Voices | Slot)
-  s.modelSelect = createEl('select', { class: 'input loom-model-select', 'aria-label': 'Model' });
-  s.modelSelect.addEventListener('change', () => {
-    s.modelId = s.modelSelect.value;
-    reconcileArmLensesForModel(ctx);
-    reconcileForModel(ctx);
-    renderActionBar(ctx);
-    renderArmPopovers(ctx);
+  s.modelPicker = createModelPicker({
+    server: ctx.server,
+    attrs: { class: 'input loom-model-select', 'aria-label': 'Model' },
+    filter: (m) => !m.engine?.embedding && !m.engine?.audio,
+    signal: ctx.signal,
+    autoSubscribe: false,
+    onChange: () => {
+      s.modelId = s.modelSelect.value;
+      reconcileArmLensesForModel(ctx);
+      reconcileForModel(ctx);
+      renderActionBar(ctx);
+      renderArmPopovers(ctx);
+    },
   });
+  s.modelSelect = s.modelPicker.el;
 
   s.substrateBtns = {};
   const modeSeg = createEl(
@@ -773,8 +750,6 @@ function buildShell(ctx) {
     dataset: { armNum: String(armNum) },
   }));
 
-  s.carriedBar = createCarriedBar();
-  ctx.onTeardown(s.settingsBag.onChange(ctx.guard(() => s.carriedBar?.clear?.())));
   s.actionBarEl = createEl('div', { class: 'loom-actionbar' });
   s.rightEl = createEl('section', { class: 'loom-right', 'aria-label': 'Active weave document' }, [
     s.modeStripEl,

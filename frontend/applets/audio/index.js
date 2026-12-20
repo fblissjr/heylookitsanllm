@@ -3,6 +3,7 @@
 // server-side named voice management.
 
 import { createApplet } from '../../core/applet.js';
+import { createModelPicker } from '../../core/ui/model-picker.js';
 import { createEl as el, armedConfirm, setStatus, formatBytes } from '../../js/utils.js';
 import { api, requestId } from '../../js/api.js';
 import {
@@ -135,7 +136,14 @@ export default createApplet({
 
     // ---- TTS Pane ----------------------------------------------------------
 
-    const ttsModelSelect = el('select', { class: 'input' });
+    const ttsPicker = createModelPicker({
+      attrs: { class: 'input' },
+      filter: isTtsModel,
+      pickInitial: (rows) => pickBestTtsModel(rows, { preferVoiceCloning: true }),
+      signal: ctx.signal,
+      autoSubscribe: false,
+    });
+    const ttsModelSelect = ttsPicker.el;
     const ttsBadges = el('div', { class: 'audio__badges' });
     const ttsWarmBtn = el('button', { type: 'button', class: 'btn btn--sm' }, ['Warm']);
     const ttsVoiceSelect = el('select', { class: 'input' });
@@ -259,7 +267,15 @@ export default createApplet({
 
     // ---- STT Pane ----------------------------------------------------------
 
-    const sttModelSelect = el('select', { class: 'input' });
+    const sttPicker = createModelPicker({
+      attrs: { class: 'input' },
+      filter: isSttModel,
+      formatOption: (m) => (isAneAudio(m) ? `${m.id} (ANE)` : m.id),
+      pickInitial: (rows) => pickBestSttModel(rows),
+      signal: ctx.signal,
+      autoSubscribe: false,
+    });
+    const sttModelSelect = sttPicker.el;
     const sttBadges = el('div', { class: 'audio__badges' });
     const sttWarmBtn = el('button', { type: 'button', class: 'btn btn--sm' }, ['Warm']);
     const sttLangInput = el('input', {
@@ -1028,29 +1044,11 @@ export default createApplet({
       s.ttsModels = nextTts;
       s.sttModels = nextStt;
 
-      ttsModelSelect.replaceChildren(
-        ...s.ttsModels.map((m) => el('option', { value: m.id }, [m.id])),
-      );
-      sttModelSelect.replaceChildren(
-        ...s.sttModels.map((m) => el('option', { value: m.id }, [
-          isAneAudio(m) ? `${m.id} (ANE)` : m.id,
-        ])),
-      );
+      ttsPicker.setModels(all, { preferValue: preserveSelection ? prevTts : '', allowPickInitial: true });
+      sttPicker.setModels(all, { preferValue: preserveSelection ? prevStt : '', allowPickInitial: true });
 
-      if (s.ttsModels.length) {
-        const bestTts = pickBestTtsModel(s.ttsModels, { preferVoiceCloning: true });
-        ttsModelSelect.value = (preserveSelection && s.ttsModels.some((m) => m.id === prevTts))
-          ? prevTts
-          : bestTts.id;
-        syncTtsUi();
-      }
-      if (s.sttModels.length) {
-        const bestStt = pickBestSttModel(s.sttModels);
-        sttModelSelect.value = (preserveSelection && s.sttModels.some((m) => m.id === prevStt))
-          ? prevStt
-          : bestStt.id;
-        syncSttUi();
-      }
+      if (s.ttsModels.length) syncTtsUi();
+      if (s.sttModels.length) syncSttUi();
 
       tabTts.disabled = !s.ttsModels.length;
       tabStt.disabled = !s.sttModels.length;

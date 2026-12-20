@@ -29,12 +29,10 @@ LIFECYCLE_LISTENER_ALLOWLIST = frozenset({
     "frontend/core/server.js",
 })
 
-# Temporary allowlists drained in frontend-unification.md Wave 2A.
+# All temporary Wave 1 / Wave 2A allowlists are drained.
 BREAKPOINT_MATCHMEDIA_ALLOWLIST = frozenset()
 GLOBAL_LISTENER_NO_SIGNAL_ALLOWLIST = frozenset()
-SAMPLER_KEY_LIST_ALLOWLIST = frozenset({
-    "frontend/applets/loom/substrates.js",  # Wave 2A -> PARAM_META / settings.js
-})
+SAMPLER_KEY_LIST_ALLOWLIST = frozenset()
 
 CANONICAL_SAMPLER_KEYS = frozenset({
     "temperature",

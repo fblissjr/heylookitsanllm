@@ -7,8 +7,9 @@
 // Side-by-Side Run Diff. Uses tokens.css OKLCH variables only (zero literals).
 
 import { createApplet } from '../../core/applet.js';
+import { createSheetDialog, openModalDialog } from '../../core/ui/dialog.js';
 import { request } from '../../js/api.js';
-import { armedConfirm, createEl, debounce, wireDialogLightDismiss } from '../../js/utils.js';
+import { armedConfirm, createEl, debounce } from '../../js/utils.js';
 
 const METRICS = {
   ple_gate:    { label: 'PLE Gate',          tone: 'ple',       desc: 'Layer-1 Per-Layer Embedding gate magnitude' },
@@ -727,7 +728,7 @@ export default createApplet({
         <pre class="raw-json-pre" data-ref="raw-json-pre"></pre>
       </dialog>
 
-      <dialog class="capture-dialog" closedby="any" data-ref="capture-dialog" aria-labelledby="anatomy-capture-title">
+      <dialog class="capture-dialog" closedby="closerequest" data-ref="capture-dialog" aria-labelledby="anatomy-capture-title">
         <div class="anatomy-panel__head">
           <h2 id="anatomy-capture-title">Live Resident Capture</h2>
           <button type="button" class="btn btn--sm btn--ghost" data-ref="capture-close-x">Close</button>
@@ -1894,18 +1895,20 @@ export default createApplet({
       ref('inspector-aside').scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
 
-    const rawDlg = ref('raw-json-dialog');
-    ref('btn-raw-json').addEventListener('click', () => {
-      updateRawJsonContent();
-      rawDlg.returnValue = '';
-      rawDlg.showModal();
+    const rawDlgHandle = openModalDialog({
+      element: ref('raw-json-dialog'),
+      closedby: 'any',
+      signal: ctx.signal,
+      onBeforeOpen: updateRawJsonContent,
     });
-    rawDlg.addEventListener('close', () => { rawDlg.returnValue = ''; });
+    const rawDlg = rawDlgHandle.element;
+    ref('btn-raw-json').addEventListener('click', () => {
+      rawDlgHandle.show();
+    });
     ref('raw-json-scope').addEventListener('change', updateRawJsonContent);
     ref('btn-copy-json').addEventListener('click', () => {
       copyText(ref('raw-json-pre').textContent, ref('btn-copy-json'), 'Copy JSON');
     });
-    wireDialogLightDismiss(rawDlg);
 
     // Live resident-model capture dialog (never cold-loads weights)
     const deleteRunBtn = ref('btn-delete-run');
@@ -2093,13 +2096,25 @@ export default createApplet({
       }
     }
 
+    const captureDlgHandle = createSheetDialog({
+      element: captureDlg,
+      closedby: 'closerequest',
+      signal: ctx.signal,
+      onCancel: (e) => {
+        if (captureAbort) {
+          e.preventDefault();
+          captureAbort.abort();
+          setCaptureStatus('Cancelling capture…');
+        }
+      },
+    });
+
     function openCaptureDialog({ prefillPrompt = '' } = {}) {
       if (prefillPrompt) {
         capturePromptEl.value = prefillPrompt;
       }
       setCaptureStatus('');
-      captureDlg.returnValue = '';
-      if (!captureDlg.open) captureDlg.showModal();
+      captureDlgHandle.show();
       refreshCaptureStatus();
     }
 
@@ -2109,41 +2124,13 @@ export default createApplet({
         setCaptureStatus('Cancelling capture…');
         return;
       }
-      if (captureDlg.open) captureDlg.close('cancel');
+      captureDlgHandle.close('cancel');
     }
 
     ref('btn-live-capture').addEventListener('click', () => openCaptureDialog());
     ref('capture-close-x').addEventListener('click', cancelOrCloseCapture);
     captureCancelBtn.addEventListener('click', cancelOrCloseCapture);
     captureModelSel.addEventListener('change', syncCaptureModelOptions);
-
-    captureDlg.addEventListener('cancel', (e) => {
-      if (captureAbort) {
-        e.preventDefault();
-        captureAbort.abort();
-        setCaptureStatus('Cancelling capture…');
-      }
-    });
-    captureDlg.addEventListener('close', () => {
-      captureDlg.returnValue = '';
-    });
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      let captureBackdropDown = false;
-      const isOutsideCapture = (e) => {
-        const r = captureDlg.getBoundingClientRect();
-        return !(r.top <= e.clientY && e.clientY <= r.top + r.height
-          && r.left <= e.clientX && e.clientX <= r.left + r.width);
-      };
-      captureDlg.addEventListener('pointerdown', (e) => {
-        captureBackdropDown = e.target === captureDlg && isOutsideCapture(e);
-      });
-      captureDlg.addEventListener('pointerup', (e) => {
-        const shouldClose = captureBackdropDown && e.target === captureDlg && isOutsideCapture(e);
-        captureBackdropDown = false;
-        if (shouldClose) cancelOrCloseCapture();
-      });
-      captureDlg.addEventListener('pointercancel', () => { captureBackdropDown = false; });
-    }
 
     captureForm.addEventListener('submit', async (e) => {
       e.preventDefault();

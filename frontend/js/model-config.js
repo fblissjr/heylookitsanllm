@@ -23,6 +23,7 @@ import { createEl, armedConfirm, debounce, formatBytes } from './utils.js';
 import { api } from './api.js';
 import { readFact } from './engine.js';
 import { prefersReducedMotion } from '../core/shell.js';
+import { createSheetDialog } from '../core/ui/dialog.js';
 
 const LIVE_EFFECTS = new Set(['per_request', 'applies_live', 'descriptive']);
 
@@ -521,33 +522,33 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
       class: 'btn btn--sm btn--ghost',
     }, ['Close']);
     closeBtn.addEventListener('click', () => {
-      if (editorDialog?.open) editorDialog.close('close');
+      editorDialog?.close('close');
     });
-    editorDialog = createEl('dialog', {
-      class: 'cfg-tmpl-sheet',
+    editorDialog = createSheetDialog({
+      className: 'cfg-tmpl-sheet',
       closedby: 'closerequest',
-      'aria-labelledby': titleId,
-    }, [
-      createEl('header', { class: 'cfg-tmpl-sheet__head' }, [
-        closeBtn,
-        createEl('h2', { id: titleId, class: 'cfg-tmpl-sheet__title' }, ['Edit raw Jinja']),
-        saveBtn,
-      ]),
-      sheetStatusEl,
-      area,
-    ]);
-    editorDialog.addEventListener('cancel', () => {
-      // Allow Escape inside the dialog to close the sheet without discarding the draft.
+      ariaLabelledBy: titleId,
+      children: [
+        createEl('header', { class: 'cfg-tmpl-sheet__head' }, [
+          closeBtn,
+          createEl('h2', { id: titleId, class: 'cfg-tmpl-sheet__title' }, ['Edit raw Jinja']),
+          saveBtn,
+        ]),
+        sheetStatusEl,
+        area,
+      ],
+      onCancel: () => {
+        // Allow Escape inside the dialog to close the sheet without discarding the draft.
+      },
+      focusTarget: area,
     });
-    document.body.append(editorDialog);
     return editorDialog;
   };
 
   const openEditorSheet = () => {
     const dlg = ensureEditorDialog();
     syncDirty();
-    if (!dlg.open && typeof dlg.showModal === 'function') dlg.showModal();
-    else dlg.setAttribute('open', '');
+    dlg.show();
     area.focus();
   };
 
@@ -919,8 +920,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
       clearTimeout(previewTimer);
       previewCtl?.abort();
       tmplCtl.abort();
-      if (editorDialog?.open) editorDialog.close('close');
-      editorDialog?.remove();
+      editorDialog?.dispose?.();
       editorDialog = null;
     },
   };

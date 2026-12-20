@@ -540,7 +540,7 @@ test('form overflow safety, active template preview contrast, and safe variant-o
   const modelConfigJs = readFileSync(new URL('../../frontend/js/model-config.js', import.meta.url), 'utf8');
   assert.match(modelConfigJs, /\[topBar,\s*pickerRow,\s*pickerSummaryEl,\s*statusEl,\s*previewBox,\s*ladderEl\]/);
   assert.match(modelConfigJs, /class:\s*'input cfg-tmpl__picker'/);
-  assert.match(modelConfigJs, /class:\s*'cfg-tmpl-sheet'/);
+  assert.match(modelConfigJs, /className:\s*'cfg-tmpl-sheet'/);
   assert.match(modelConfigJs, /function isTemplateVariant\(src\)[\s\S]*?'heylook variant'[\s\S]*?'bundled variant'/);
   assert.match(modelConfigJs, /const canApply = isTemplateVariant\(src\) && !src\.in_force && !area\.disabled;/);
   assert.match(modelConfigJs, /armedConfirm\(\s*pickerApplyBtn,/);
@@ -564,10 +564,12 @@ test('body-mounted cfg-tmpl-sheet lives in app.css and Chat/Loom clear carriedBa
   assert.match(appCss, /\.cfg-tmpl-sheet\s*\{[\s\S]*?height:\s*var\(--vvh,\s*100dvh\);/);
   assert.match(appCss, /\.cfg-tmpl-sheet__status\s*\{/);
   assert.match(appCss, /\.cfg-tmpl-sheet__input\s*\{[\s\S]*?overflow-anchor:\s*none;/);
-  assert.match(modelConfigJs, /class:\s*'cfg-tmpl-sheet',\s*closedby:\s*'closerequest'/);
+  assert.match(modelConfigJs, /className:\s*'cfg-tmpl-sheet',\s*closedby:\s*'closerequest'/);
 
-  // Chat delete-last-conversation (no-document state) clears carriedBar.
-  assert.match(chatJs, /s\.settingsBag\.hydrate\(null\);\s*s\.carriedBar\?\.clear\?\.\(\);/);
+  const docSettingsJs = readFileSync(new URL('../../frontend/core/ui/document-settings.js', import.meta.url), 'utf8');
+  assert.match(docSettingsJs, /bag\.hydrate\(null\);\s*clearCarried\(\);/);
+  // Chat delete-last-conversation (no-document state) clears carriedBar via docSettings.
+  assert.match(chatJs, /s\.docSettings\.clearNoDocument\(\);/);
   // Loom import and openSavedWeave both clear carriedBar after replacing s.weave.
   assert.match(loomJs, /s\.weave = deserializeWeave\(text\);\s*s\.carriedBar\?\.clear\?\.\(\);/);
   assert.match(loomJs, /s\.weave = deserializeWeave\(res\.weave\);\s*s\.carriedBar\?\.clear\?\.\(\);/);

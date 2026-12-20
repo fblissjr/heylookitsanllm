@@ -30,8 +30,10 @@
 // names it.
 
 import { createApplet } from '../../core/applet.js';
+import { openModalDialog } from '../../core/ui/dialog.js';
+import { createModelPicker } from '../../core/ui/model-picker.js';
 import { api } from '../../js/api.js';
-import { createEl, debounce, downloadBlob, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes, wireDialogLightDismiss } from '../../js/utils.js';
+import { createEl, debounce, downloadBlob, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes } from '../../js/utils.js';
 import { readFact } from '../../js/engine.js';
 import { PARAM_META } from '../../js/settings.js';
 import { registerPageHotkeys } from '../../js/hotkeys.js';
@@ -168,12 +170,15 @@ export default createApplet({
       'No presets match the current filter.',
     ]);
 
-    s.importDialog = buildModalDialog('preset-import-dialog', 'preset-import-title');
-    s.assistDialog = buildModalDialog('preset-assist-dialog', 'preset-assist-title');
-    s.assistDialog.addEventListener('close', () => {
-      s.assistAbort?.abort();
-      s.assistAbort = null;
+    s.importDialogHandle = buildModalDialog(ctx, 'preset-import-dialog', 'preset-import-title');
+    s.importDialog = s.importDialogHandle.element;
+    s.assistDialogHandle = buildModalDialog(ctx, 'preset-assist-dialog', 'preset-assist-title', {
+      onClose: () => {
+        s.assistAbort?.abort();
+        s.assistAbort = null;
+      },
     });
+    s.assistDialog = s.assistDialogHandle.element;
     s.statusEl = createEl('div', { class: 'presets__status', role: 'status' });
     s.listEl = createEl('div', { class: 'presets__list' }, [
       createEl('div', { class: 'empty-state' }, ['Loading presets…']),
@@ -1614,14 +1619,15 @@ function exportAllMarkdown(ctx) {
 // shared modal dialog + AI preset assistant + import review modal
 // ---------------------------------------------------------------------------
 
-function buildModalDialog(className, labelledBy) {
-  const dialog = createEl('dialog', {
-    class: className,
+function buildModalDialog(ctx, className, labelledBy, { onClose = null } = {}) {
+  return openModalDialog({
+    className,
     closedby: 'any',
-    'aria-labelledby': labelledBy,
+    ariaLabelledBy: labelledBy,
+    mount: null,
+    signal: ctx.signal,
+    onClose,
   });
-  wireDialogLightDismiss(dialog);
-  return dialog;
 }
 
 async function openAssistDialog(ctx) {
@@ -1659,13 +1665,17 @@ async function openAssistDialog(ctx) {
   ]);
 
   const modelSelectId = 'preset-assist-model';
-  const modelSelect = createEl('select', { id: modelSelectId, class: 'input' },
-    models.length
-      ? models.map((m) => createEl('option', { value: m.id }, [
-        m.supportsTools ? m.id : `${m.id} (no tool support detected)`,
-      ]))
-      : [createEl('option', { value: '' }, ['No generative models available'])],
-  );
+  const modelPicker = createModelPicker({
+    attrs: { id: modelSelectId, class: 'input' },
+    filter: (m) => !m?.engine?.embedding && !m?.engine?.audio,
+    sort: (a, b) => Number(Boolean(b?.capabilities?.includes('tools'))) - Number(Boolean(a?.capabilities?.includes('tools'))),
+    formatOption: (m) => (m?.capabilities?.includes('tools') ? m.id : `${m.id} (no tool support detected)`),
+    emptyLabel: 'No generative models available',
+    signal: ctx.signal,
+    autoSubscribe: false,
+  });
+  const modelSelect = modelPicker.el;
+  modelPicker.setModels(models);
   const modelHint = createEl('div', { class: 'muted small' });
   const syncModelHint = () => {
     const chosen = models.find((m) => m.id === modelSelect.value);
@@ -1850,8 +1860,7 @@ async function openAssistDialog(ctx) {
     createEl('footer', { class: 'preset-import__foot' }, [runBtn, cancelBtn]),
   ]);
   dialog.replaceChildren(box);
-  if (typeof dialog.showModal === 'function') dialog.showModal();
-  else dialog.setAttribute('open', '');
+  ctx.state.assistDialogHandle.show();
   if (ctx.shell.isFinePointer()) {
     queueMicrotask(() => instructionEl.focus());
   }
@@ -2262,8 +2271,7 @@ function openImportDialog(ctx, plan, { source = 'import', assistantText = '' } =
     createEl('footer', { class: 'preset-import__foot' }, footerBtns),
   ]);
   dialog.replaceChildren(box);
-  if (typeof dialog.showModal === 'function') dialog.showModal();
-  else dialog.setAttribute('open', '');
+  ctx.state.importDialogHandle.show();
 }
 
 // Update only the cards affected by an import/assist so open editors on

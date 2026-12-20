@@ -1,6 +1,8 @@
 // Embeddings studio applet (#/embeddings): Compare workbench and Embedding Lab (retrieval benchmark).
 import { createApplet } from "../../core/applet.js";
-import { createEl as el, downloadBlob, wireDialogLightDismiss } from "../../js/utils.js";
+import { openModalDialog } from "../../core/ui/dialog.js";
+import { createModelPicker } from "../../core/ui/model-picker.js";
+import { createEl as el, downloadBlob } from "../../js/utils.js";
 import { requestId, httpError } from "../../js/api.js";
 import {
   buildPlan, buildSampleDataset, embedWithRetry,
@@ -40,7 +42,15 @@ export default createApplet({
     s.labConfigs = [];
     s.labResults = [];
 
-    const model = el("select", { "aria-label": "Embedding model" });
+    const modelPicker = createModelPicker({
+      server: ctx.server,
+      attrs: { "aria-label": "Embedding model" },
+      filter: (m) => Boolean(m.engine?.embedding),
+      sort: (a, b) => Number(isMlx(b)) - Number(isMlx(a)),
+      signal: ctx.signal,
+      autoSubscribe: false,
+    });
+    const model = modelPicker.el;
     const dimensions = el("select", { "aria-label": "Embedding dimensions" });
     const status = el("p", { role: "status", "aria-live": "polite" }, ["Loading embedding models…"]);
     const note = el("p", { class: "muted small" });
@@ -75,15 +85,23 @@ export default createApplet({
       preload: "metadata",
     });
     const previewFrames = el("div", { class: "embeddings__win-frames" });
-    const previewDialog = el("dialog", { class: "embeddings__dialog", closedby: "any", "aria-label": "Video window preview" }, [
-      el("div", { class: "embeddings__dialog-head" }, [
-        previewTitle,
-        button("Close", () => previewDialog.close()),
-      ]),
-      previewVideo,
-      previewFrames,
-    ]);
-    wireDialogLightDismiss(previewDialog);
+    const previewDialogHandle = openModalDialog({
+      className: "embeddings__dialog",
+      closedby: "any",
+      ariaLabel: "Video window preview",
+      mount: null,
+      signal: ctx.signal,
+      children: [
+        el("div", { class: "embeddings__dialog-head" }, [
+          previewTitle,
+          button("Close", () => previewDialogHandle.close()),
+        ]),
+        previewVideo,
+        previewFrames,
+      ],
+      onClose: cleanupPreview,
+    });
+    const previewDialog = previewDialogHandle.element;
     function cleanupPreview() {
       previewVideo.onloadedmetadata = null;
       previewVideo.pause?.();
@@ -92,7 +110,6 @@ export default createApplet({
       previewFrames.replaceChildren();
       if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
     }
-    previewDialog.addEventListener("close", cleanupPreview);
     function openWindowPreview(hit) {
       cleanupPreview();
       previewTitle.textContent = `${hit.label} (${hit.score.toFixed(3)})`;
@@ -105,8 +122,7 @@ export default createApplet({
           ...hit.frameTimes.map((t) => button(fmtSec(t), () => { previewVideo.currentTime = t; })),
         );
       }
-      if (typeof previewDialog.showModal === "function") previewDialog.showModal();
-      else previewDialog.setAttribute("open", "");
+      previewDialogHandle.show();
     }
 
     // Mode tabs: Compare (default) | Embedding Lab
@@ -727,8 +743,7 @@ export default createApplet({
     try {
       const list = await ctx.server.getModels({ signal: ctx.signal });
       if (!ctx.alive) return;
-      s.models = (list ?? []).filter((m) => m.engine?.embedding).sort((a, b) => Number(isMlx(b)) - Number(isMlx(a)));
-      model.replaceChildren(...s.models.map((m) => el("option", { value: m.id }, [m.id])));
+      s.models = modelPicker.setModels(list);
       refreshModel();
       if (s.models.length) {
         const names = Object.keys(selected()?.engine.embedding.prompts ?? {});

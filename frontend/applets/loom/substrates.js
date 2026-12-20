@@ -271,16 +271,18 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
     delete src.enable_thinking;
   }
 
-  const INT_KEYS = new Set(['max_tokens', 'top_k', 'repetition_context_size', 'seed']);
-  for (const key of [
-    'temperature', 'max_tokens', 'top_p', 'top_k', 'min_p',
-    'top_n_sigma', 'xtc_probability', 'xtc_threshold',
-    'repetition_penalty', 'repetition_context_size', 'presence_penalty', 'seed',
-  ]) {
+  // Derive numeric and integer sampler keys directly from PARAM_META (Derive, Don't Copy).
+  const numericEntries = Object.entries(PARAM_META)
+    .filter(([key, meta]) => meta.type === 'number' && key !== 'thinking_budget_tokens' && key !== 'layer_contrast');
+  for (const [key, meta] of numericEntries) {
     const raw = src[key];
     if (raw === null || raw === undefined || raw === '') continue;
-    const meta = PARAM_META[key];
-    const parsed = INT_KEYS.has(key) ? Math.floor(Number(raw)) : Number(raw);
+    if (hasCaps && meta.requiresCap && !caps.has(meta.requiresCap)) {
+      warnings.push(`Dropped ${key} (not supported by ${modelRow.id}).`);
+      continue;
+    }
+    const isInt = Number.isInteger(meta.step) && meta.step >= 1;
+    const parsed = isInt ? Math.floor(Number(raw)) : Number(raw);
     if (!Number.isFinite(parsed)) continue;
     if (key === 'seed') {
       if (parsed >= (meta?.min ?? 0) && parsed <= (meta?.max ?? 4294967294)) {

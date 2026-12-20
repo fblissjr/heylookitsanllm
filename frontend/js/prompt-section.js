@@ -32,6 +32,7 @@
 //             that keeps one for the mount never calls it
 
 import { createEl, debounce, armedConfirm } from './utils.js';
+import { createSheetDialog } from '../core/ui/dialog.js';
 import { prepareImage, blobToBase64 } from './image-prep.js';
 import {
   extractDataTransferMediaFiles,
@@ -438,46 +439,41 @@ export function createPromptSection(ctx, adapter) {
       const titleId = `sysprompt-sheet-title-${Math.random().toString(36).slice(2, 8)}`;
       // closedby="closerequest": Esc / Cancel / Done close it, but accidental
       // edge taps on the backdrop never dismiss an edited prompt.
-      sheetDialog = createEl('dialog', {
-        class: 'sysprompt-sheet',
+      sheetDialog = createSheetDialog({
+        className: 'sysprompt-sheet',
         closedby: 'closerequest',
-        'aria-labelledby': titleId,
-      }, [
-        createEl('header', { class: 'sysprompt-sheet__head' }, [
-          cancelBtn,
-          createEl('h2', { id: titleId, class: 'sysprompt-sheet__title' }, ['System Prompt']),
-          sheetClearBtn,
-          doneBtn,
-        ]),
-        sheetArea,
-      ]);
-
-      // Reset returnValue on close (covers Done, Cancel, and Escape equally).
-      sheetDialog.addEventListener('close', () => {
-        sheetClearBtn?.disarm();
-        const reason = sheetDialog?.returnValue ?? '';
-        if (sheetDialog) sheetDialog.returnValue = '';
-        if (reason === 'cancel' && openSnapshot !== null) {
-          if (openSnapshot !== rawText) {
-            commitRaw(openSnapshot, { flushNow: true });
+        ariaLabelledBy: titleId,
+        children: [
+          createEl('header', { class: 'sysprompt-sheet__head' }, [
+            cancelBtn,
+            createEl('h2', { id: titleId, class: 'sysprompt-sheet__title' }, ['System Prompt']),
+            sheetClearBtn,
+            doneBtn,
+          ]),
+          sheetArea,
+        ],
+        onClose: (reason) => {
+          sheetClearBtn?.disarm();
+          if (reason === 'cancel' && openSnapshot !== null) {
+            if (openSnapshot !== rawText) {
+              commitRaw(openSnapshot, { flushNow: true });
+            } else {
+              schedulePersist.cancel();
+              schedulePreviewAndEdit.cancel();
+            }
           } else {
-            schedulePersist.cancel();
-            schedulePreviewAndEdit.cancel();
+            schedulePreviewAndEdit.flush();
+            schedulePersist.flush(currentValue());
           }
-        } else {
-          schedulePreviewAndEdit.flush();
-          schedulePersist.flush(currentValue());
-        }
-        openSnapshot = null;
+          openSnapshot = null;
+        },
+        focusTarget: sheetArea,
       });
-      document.body.append(sheetDialog);
     }
 
     sheetArea.value = rawText;
     sheetClearBtn.disabled = !normalize(rawText);
-    if (!sheetDialog.open && typeof sheetDialog.showModal === 'function') {
-      sheetDialog.showModal();
-    }
+    sheetDialog.show();
     sheetArea.focus();
   };
 
@@ -556,8 +552,7 @@ export function createPromptSection(ctx, adapter) {
   }
 
   const cleanupSheet = () => {
-    if (sheetDialog?.open) sheetDialog.close('done');
-    sheetDialog?.remove();
+    sheetDialog?.dispose();
     sheetDialog = null;
     sheetArea = null;
     sheetClearBtn = null;

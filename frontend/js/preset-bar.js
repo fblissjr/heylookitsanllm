@@ -16,7 +16,8 @@
 //     offer "Save stack as recipe" (`composition`) and never ambiguous Overwrite;
 //     single-preset modified docs offer armed "Overwrite X" below create.
 
-import { createEl, armedConfirm, debounce, wireDialogLightDismiss } from './utils.js';
+import { createEl, armedConfirm, debounce } from './utils.js';
+import { openModalDialog } from '../core/ui/dialog.js';
 import { api } from './api.js';
 import { readFact } from './engine.js';
 import { createSettingsBag, withoutInapplicable, PARAM_META } from './settings.js';
@@ -941,31 +942,27 @@ export function createPresetBar(ctx, {
 
     pickerListEl = createEl('div', { class: 'preset-picker-dialog__list' });
 
-    pickerDialog = createEl('dialog', {
-      class: 'preset-picker-dialog',
+    pickerDialog = openModalDialog({
+      className: 'preset-picker-dialog',
       closedby: 'any',
-      'aria-labelledby': pickerTitleId,
-    }, [
-      createEl('header', { class: 'preset-picker-dialog__head' }, [
-        createEl('div', { class: 'preset-picker-dialog__top' }, [
-          pickerTitleEl,
-          createEl('div', { class: 'preset-picker-dialog__actions' }, [pickerNewBtn, doneBtn]),
+      ariaLabelledBy: pickerTitleId,
+      signal: ctx.signal,
+      children: [
+        createEl('header', { class: 'preset-picker-dialog__head' }, [
+          createEl('div', { class: 'preset-picker-dialog__top' }, [
+            pickerTitleEl,
+            createEl('div', { class: 'preset-picker-dialog__actions' }, [pickerNewBtn, doneBtn]),
+          ]),
+          createEl('div', { class: 'preset-picker-dialog__filters' }, [pickerSearchEl, pickerNsEl]),
         ]),
-        createEl('div', { class: 'preset-picker-dialog__filters' }, [pickerSearchEl, pickerNsEl]),
-      ]),
-      pickerListEl,
-    ]);
-
-    wireDialogLightDismiss(pickerDialog);
-    // Native close event is queued asynchronously by the browser. Guard with
-    // `pickerDialog.open` so a stale queued close from a prior role picker
-    // cannot wipe the list of a picker that was immediately re-opened.
-    pickerDialog.addEventListener('close', () => {
-      if (!pickerDialog || pickerDialog.open) return;
-      pickerDialog.returnValue = '';
-      pickerListEl?.replaceChildren();
-    });
-    document.body.append(pickerDialog);
+        pickerListEl,
+      ],
+      onClose: () => {
+        pickerListEl?.replaceChildren();
+      },
+      focusTarget: () => pickerSearchEl,
+      focusOnFinePointerOnly: true,
+    }).element;
     return pickerDialog;
   }
 
