@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.554] - 2026-12-20
+
+Modularize `docs/api_contract.md` (110 KB) and `docs/api_integration.md` (96 KB) into thin progressive-disclosure routers backed by 5 route-grouped sheets each under `docs/api_contract/` and `docs/api_integration/`, and enforce a 40 KB/file cap (`docs/api_contract.md`, `docs/api_contract/*.md`, `docs/api_integration.md`, `docs/api_integration/*.md`, `tests/unit/test_status_doc_size.py`).
+- **Router-preserving split:** Kept `docs/api_contract.md` (1.5 KB) and `docs/api_integration.md` (1.1 KB) at their original paths as progressive-disclosure routing tables so all internal and external links stay intact while every sheet stays 9–34 KB; rewrote all cross-file `#anchor` links cleanly and removed the dead `J-space` tombstone plus minor stale `mlx_vlm.tools` / `diffusion` / duplicate `layer_contrast` lines in `docs/api_integration/messages_call.md`.
+- **Size guard (`test_status_doc_size.py`):** Added `API_DOC_MAX_BYTES = 40_000` checks across both routers and all 10 sheets.
+- **Checks:** Full 102-file markdown link/anchor audit (`0` broken) and `pytest tests/unit/test_docs_hygiene.py tests/unit/test_status_doc_size.py` (`62/62` green).
+
 ## [2.0.553] - 2026-12-20
 
 Unlock MLX multi-token channel-hop `thinking.budget_tokens`, `thinking_loop_guard`, and mid-stream `end_reasoning` for Muse recipient-channel models (`src/heylook_llm/providers/common/{template_info,thinking_budget,thinking_phase,vlm_inputs,mlx_strategies}.py`, `src/heylook_llm/{capabilities,samplers}.py`, `src/heylook_llm/providers/mlx_describe.py`, `tests/{unit/test_thinking_budget.py,helpers/mlx_mock.py}`, `docs/project/active/template-sampling-diversity.md`).

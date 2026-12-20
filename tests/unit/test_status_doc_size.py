@@ -25,6 +25,15 @@ SHARP_EDGES_DIR = ROOT / "docs" / "architecture" / "sharp_edges"
 WIKI_MAX_BYTES = 40_000
 WIKI_DIR = ROOT / "docs" / "wiki"
 
+API_DOC_MAX_BYTES = 40_000
+API_CONTRACT_DIR = ROOT / "docs" / "api_contract"
+API_INTEGRATION_DIR = ROOT / "docs" / "api_integration"
+API_DOC_PATHS = (
+    [ROOT / "docs" / "api_contract.md", ROOT / "docs" / "api_integration.md"]
+    + sorted(API_CONTRACT_DIR.glob("*.md"))
+    + sorted(API_INTEGRATION_DIR.glob("*.md"))
+)
+
 WHERE_HISTORY_GOES = (
     "Move finished history out instead of raising the cap: old TODO sections to "
     "docs/project/BACKLOG.md (searched before work in an area, not read at start), "
@@ -95,4 +104,24 @@ def test_wiki_page_stays_under_cap(page):
     assert size <= WIKI_MAX_BYTES, (
         f"docs/wiki/{page.relative_to(WIKI_DIR)} is {size} bytes, over its {WIKI_MAX_BYTES}-byte cap. "
         "Split into a docs/wiki/<area>/ subdirectory instead of growing a monolith."
+    )
+
+
+@pytest.mark.unit
+def test_api_doc_dirs_populated():
+    assert list(API_CONTRACT_DIR.glob("*.md")), "no docs/api_contract/*.md found"
+    assert list(API_INTEGRATION_DIR.glob("*.md")), "no docs/api_integration/*.md found"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "doc",
+    API_DOC_PATHS,
+    ids=lambda p: str(p.relative_to(ROOT)),
+)
+def test_api_doc_stays_under_cap(doc):
+    size = doc.stat().st_size
+    assert size <= API_DOC_MAX_BYTES, (
+        f"{doc.relative_to(ROOT)} is {size} bytes, over its {API_DOC_MAX_BYTES}-byte cap. "
+        "Split by endpoint group under docs/api_contract/ or docs/api_integration/ instead of growing a monolith."
     )
