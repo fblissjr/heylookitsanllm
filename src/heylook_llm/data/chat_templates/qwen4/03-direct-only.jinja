@@ -1,0 +1,57 @@
+{#- Qwen 4 -- 03: Always-off direct prose (no thinking UI, keeps effort='off' header).
+    Always emits 'Reasoning effort is set to off.', drops prior reasoning traces, and
+    prefills <think></think> so every turn jumps straight into prose. -#}
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') == 'text' -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- elif item.get('type') in ('image', 'image_url') -%}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('video', 'video_url') -%}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('audio', 'audio_url') -%}
+                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+            {%- else -%}
+                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '.') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_reasoning(reasoning) -%}
+    {%- if reasoning is string -%}
+        {{- reasoning -}}
+    {%- elif reasoning is iterable and reasoning is not mapping -%}
+        {%- for item in reasoning -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') in (none, 'text') -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- else -%}
+                {{- item | tojson -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif reasoning is not none -%}
+        {{- reasoning | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{{- '<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n' -}}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {%- if role in ('system', 'user') -%}
+        {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {{- '<|im_start|>assistant\n<think></think>' + (render_content(message.get('content')) | trim) + '<|im_end|>\n' -}}
+    {%- else -%}
+        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user and assistant.') -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think></think>' -}}
+{%- endif -%}

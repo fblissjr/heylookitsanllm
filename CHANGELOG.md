@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.538] - 2026-12-20
+
+Bundled creative chat-template library (`22` variants across `5` families), generator/validator CLI, and load-time variant discovery in **Models -> Configure -> Chat template** (`src/heylook_llm/data/chat_templates/`, `scripts/chat_templates.py`, `src/heylook_llm/chat_template_files.py`, `frontend/js/model-config.js`, `pyproject.toml`, `tests/unit/test_chat_template_files.py`, `scripts/README.md`, `docs/wiki/frontend/models-and-config.md`).
+- **Library & maintenance script (`src/heylook_llm/data/chat_templates/`, `scripts/chat_templates.py`):** Added single-source builders, drift checking, validator/parser/tokenizer verification, and override installer covering `muse_glimmer_1_5` (`7` variants), `muse_glimmer_1_0` (`3`), `gemma4` (`4`, 26B-A4B MoE & 31B Dense), `qwen4` (`4`), and `qwen3_8` (`4`, removing tool blocks and Coletti's `/slash` auto-tool injection). Packaged via `[tool.setuptools.package-data]` in `pyproject.toml`.
+- **Variant discovery (`chat_template_files.py`, `frontend/js/model-config.js`):** `template_sources()` appends model-local `chat_template.heylook.<name>.jinja` and matching bundled family variants after ladder rungs so `in_force` stays owned by the winning rung with zero schema change; excludes plain `qwen3_5`, `diffusion_gemma`, and `embedding_gemma2`. `model-config.js` filters `'heylook variant'` and `'bundled variant'` out of the `"it hides ..."` warning so only shadowed ladder files are flagged.
+- **Local checkpoints:** Restored stock `chat_template.jinja` on both Muse Glimmer 1.5 dirs (`8bit` and `INT4-mlx`), installed `muse_glimmer_1_5/01-clean-toggle` on `INT4-mlx`, `gemma4/01-clean-creative` on all three Gemma 4 dirs, and `qwen3_8/01-clean-medium` on `JonathanColetti_Qwen3.8-27B-Uncensored-GGUF` (neutralizing `/slash` auto-tools without modifying vendor files).
+- **Checks:** `scripts/chat_templates.py check` (22/22 across all 5 real HF tokenizers), `pytest` (147/147 across template, thinking, docs-hygiene, arch-invariant, CSS-invariant, decoupling, and stable-channel suites), `scripts/syntax_check.py` (231/231), `node --check frontend/js/model-config.js`, `node --test` (66/66 non-browser JS tests), live `template_sources()` check across 11 MLX model dirs. Coordinated with peer frontend session (`v2.0.533`-`v2.0.535`): zero file overlap.
+
 ## [2.0.537] - 2026-12-20
 
 Gemma 4 drafter sliding-window mask fix and active optimization track (`src/heylook_llm/models/gemma4/{assistant,language}.py`, `src/heylook_llm/models/_primitives/speculative_ops.py`, `tests/unit/{test_native_gemma4,test_native_protocols}.py`, `docs/project/active/gemma4-31b-optimization.md`, `docs/project/CURRENT.md`).

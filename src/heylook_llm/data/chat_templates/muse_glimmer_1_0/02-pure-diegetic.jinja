@@ -1,0 +1,73 @@
+{#- Muse Glimmer 1.0 -- 02: Pure diegetic history (drops prior to=self reasoning traces).
+    Same as 01-clean-toggle, except assistant history replays visible prose only.
+    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed. -#}
+{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
+{%- set enable_thinking = enable_thinking | default(false) -%}
+{%- set reasoning_strength = reasoning_strength | default('high', true) -%}
+{%- if reasoning_strength == 'low' -%}
+    {%- set strength = 'low' -%}
+{%- elif reasoning_strength == 'medium' -%}
+    {%- set strength = 'medium' -%}
+{%- elif reasoning_strength == 'high' -%}
+    {%- set strength = 'high' -%}
+{%- else -%}
+    {%- set strength = reasoning_strength | string -%}
+{%- endif -%}
+
+{%- macro esc(value) -%}
+    {{- value | string
+        | replace('<|', '< |')
+        | replace('<image>', '< image>')
+        | replace('<video>', '< video>') -}}
+{%- endmacro -%}
+
+{%- macro esc_header(value) -%}
+    {{- esc(value) | replace('\r', ' ') | replace('\n', ' ') -}}
+{%- endmacro -%}
+
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- esc(content) -}}
+    {%- elif content is not none -%}
+        {%- for part in content -%}
+            {%- set part_type = part.get('type', '') -%}
+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
+                {{- '<|patch|>' -}}
+            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
+                {{- '<|video|>' -}}
+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
+                {{- esc(part.get('text', '')) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- set ns = namespace(instructions=none, rest=messages) -%}
+{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
+    {%- set ns.instructions = render_content(messages[0]['content']) -%}
+    {%- set ns.rest = messages[1:] -%}
+{%- endif -%}
+{%- set thinking_on = enable_thinking -%}
+{%- set sys = namespace(parts=[]) -%}
+{%- if ns.instructions -%}
+    {%- set sys.parts = sys.parts + [ns.instructions] -%}
+{%- endif -%}
+{%- if thinking_on -%}
+    {%- set sys.parts = sys.parts + ['Reasoning strength: ' ~ esc_header(strength) ~ '.'] -%}
+    {%- set sys.parts = sys.parts + ['Use the appropriate recipient for each message:\n\n- "self": private reasoning.\n- "user": the reply that ends the assistant turn.\n\n# Valid recipients: "self", "user".'] -%}
+{%- endif -%}
+{%- if sys.parts -%}
+    {{- '<|start|>system<|message|>' ~ (sys.parts | join('\n\n')) ~ '<|eot|>' -}}
+{%- endif -%}
+{%- for message in ns.rest -%}
+    {%- set role = message['role'] -%}
+    {%- if role in ['system', 'developer', 'user'] -%}
+        {{- '<|start|>' ~ role ~ '<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
+    {%- elif role == 'assistant' -%}
+        {{- '<|start|>assistant to=user<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' if thinking_on else '<|start|>assistant to=user<|message|>' -}}
+{%- endif -%}

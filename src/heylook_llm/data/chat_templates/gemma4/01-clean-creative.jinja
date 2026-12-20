@@ -1,0 +1,96 @@
+{#- Gemma 4 -- 01: Clean de-tooled canonical creative template (MoE 26B-A4B & 31B Dense).
+    Strips ~250 lines of tool declaration/response macros, fixes unguarded system block-form
+    content (skips non-text blocks safely without claiming unverified system_media support),
+    keeps <|think|> toggle, empty thought prefill when off, image/audio/video markers,
+    strip_thinking, and preserve_thinking=false (drops prior turns' thoughts). -#}
+{%- macro strip_thinking(text) -%}
+    {%- set ns = namespace(result='') -%}
+    {%- for part in text.split('<channel|>') -%}
+        {%- if '<|channel>' in part -%}
+            {%- set ns.result = ns.result + part.split('<|channel>')[0] -%}
+        {%- else -%}
+            {%- set ns.result = ns.result + part -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- ns.result | trim -}}
+{%- endmacro -%}
+
+{%- set loop_messages = messages -%}
+{%- set enable_thinking = enable_thinking | default(false) -%}
+{%- set preserve_thinking = preserve_thinking | default(false) -%}
+{{- bos_token -}}
+{%- if enable_thinking or (messages and messages[0]['role'] in ['system', 'developer']) -%}
+    {{- '<|turn>system\n' -}}
+    {%- if enable_thinking -%}
+        {{- '<|think|>\n' -}}
+    {%- endif -%}
+    {%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
+        {%- if messages[0]['content'] is string -%}
+            {{- messages[0]['content'] | trim -}}
+        {%- elif messages[0]['content'] is sequence -%}
+            {%- for item in messages[0]['content'] -%}
+                {%- if item is mapping and item.get('type') == 'text' and item.get('text') -%}
+                    {{- item['text'] | trim + ' ' -}}
+                {%- elif item is string -%}
+                    {{- item | trim + ' ' -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- set loop_messages = messages[1:] -%}
+    {%- endif -%}
+    {{- '<turn|>\n' -}}
+{%- endif -%}
+
+{%- set ns_turn = namespace(last_user_idx=-1) -%}
+{%- for i in range(loop_messages | length) -%}
+    {%- if loop_messages[i]['role'] == 'user' -%}
+        {%- set ns_turn.last_user_idx = i -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- set ns = namespace(prev_role=None) -%}
+{%- for message in loop_messages -%}
+    {%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}
+    {%- if not (role == 'model' and ns.prev_role == 'assistant') -%}
+        {{- '<|turn>' + role + '\n' -}}
+    {%- endif -%}
+    {%- set thinking_text = message.get('reasoning') or message.get('reasoning_content') -%}
+    {%- if thinking_text and (preserve_thinking or loop.index0 > ns_turn.last_user_idx) -%}
+        {{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}
+    {%- endif -%}
+    {%- if message.get('content') is string -%}
+        {%- if role == 'model' -%}
+            {{- strip_thinking(message['content']) -}}
+        {%- else -%}
+            {{- message['content'] | trim -}}
+        {%- endif -%}
+    {%- elif message.get('content') is sequence -%}
+        {%- for item in message['content'] -%}
+            {%- if item.get('type') == 'text' -%}
+                {%- if role == 'model' -%}
+                    {{- strip_thinking(item['text']) -}}
+                {%- else -%}
+                    {{- item['text'] | trim -}}
+                {%- endif -%}
+            {%- elif item.get('type') in ['image', 'image_url'] -%}
+                {{- '<|image|>' -}}
+            {%- elif item.get('type') in ['audio', 'input_audio'] -%}
+                {{- '<|audio|>' -}}
+            {%- elif item.get('type') == 'video' -%}
+                {{- '<|video|>' -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- set continues = (role == 'model' and not loop.last and loop_messages[loop.index0 + 1]['role'] == 'assistant') -%}
+    {%- if not continues -%}
+        {{- '<turn|>\n' -}}
+    {%- endif -%}
+    {%- set ns.prev_role = message['role'] -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|turn>model\n' -}}
+    {%- if not enable_thinking -%}
+        {{- '<|channel>thought\n<channel|>' -}}
+    {%- endif -%}
+{%- endif -%}

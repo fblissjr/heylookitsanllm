@@ -305,6 +305,28 @@ def template_sources(model_id: str, provider: str, config: dict,
                 else:
                     file_entry("heylook override" if label == HEYLOOK_OVERRIDE else name, path)
 
+    # Named variants do not participate in the load ladder; append them after
+    # ladder entries so `in_force` is always claimed by the real winning rung.
+    from .data.chat_templates import (
+        family_for_model,
+        list_bundled_variants,
+        local_variant_paths,
+    )
+
+    for name, path in local_variant_paths(directory):
+        entries.append((f"variant: {name}", path, _read(path), "heylook variant"))
+
+    family_hint = in_force or (entries[0][2] if entries else None)
+    family = family_for_model(
+        directory,
+        provider=provider,
+        template_body=family_hint,
+        model_path=str(config.get("model_path") or ""),
+    )
+    if family:
+        for name, path in list_bundled_variants(family):
+            entries.append((f"library: {family}/{name}", path, _read(path), "bundled variant"))
+
     out, claimed = [], False
     for label, path, body, fixed in entries:
         if not body:

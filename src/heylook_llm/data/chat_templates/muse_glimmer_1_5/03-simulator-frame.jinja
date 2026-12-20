@@ -1,0 +1,70 @@
+{#- Muse Glimmer 1.5 -- 03: Simulator persona + clean enable_thinking / off toggle.
+    Keeps "You are a simulator." framing ahead of any system prompt, strips tools/ATEM,
+    Meta identity, dates, and "commentary". Prefills <|start|>assistant to=user<|message|>
+    when thinking is off so the model enters prose immediately. -#}
+{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
+{%- set enable_thinking = enable_thinking | default(false) -%}
+{%- set reasoning_effort_map = {'off': 0, 'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+{%- set reasoning_effort = reasoning_effort | default('medium', true) -%}
+{%- if enable_thinking and not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
+    {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: off, low, medium, high, xhigh.') -}}
+{%- endif -%}
+
+{%- macro esc(value) -%}
+    {{- value | string
+        | replace('<|', '< |')
+        | replace('<image>', '< image>')
+        | replace('<video>', '< video>') -}}
+{%- endmacro -%}
+
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- esc(content) -}}
+    {%- elif content is not none -%}
+        {%- for part in content -%}
+            {%- set part_type = part.get('type', '') -%}
+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
+                {{- '<|patch|>' -}}
+            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
+                {{- '<|video|>' -}}
+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
+                {{- esc(part.get('text', '')) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- set ns = namespace(instructions=none, rest=messages) -%}
+{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
+    {%- set ns.instructions = render_content(messages[0]['content']) -%}
+    {%- set ns.rest = messages[1:] -%}
+{%- endif -%}
+{%- set thinking_on = enable_thinking and (reasoning_effort != 'off') -%}
+{%- set sys = namespace(parts=['You are a simulator.']) -%}
+{%- if ns.instructions -%}
+    {%- set sys.parts = sys.parts + [ns.instructions] -%}
+{%- endif -%}
+{%- if thinking_on -%}
+    {%- set sys.parts = sys.parts + ['Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.'] -%}
+    {%- set sys.parts = sys.parts + ['Use the appropriate recipient for each message:\n\n- "self": private reasoning.\n- "user": the reply that ends the assistant turn.\n\n# Valid recipients: "self", "user".'] -%}
+{%- endif -%}
+{{- '<|start|>system<|message|>' ~ (sys.parts | join('\n\n')) ~ '<|eot|>' -}}
+{%- for message in ns.rest -%}
+    {%- set role = message['role'] -%}
+    {%- if role in ['system', 'developer', 'user'] -%}
+        {{- '<|start|>' ~ role ~ '<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
+    {%- elif role == 'assistant' -%}
+        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}
+        {%- if reasoning -%}
+            {{- '<|start|>assistant to=self<|message|>' ~ esc(reasoning) ~ '<|eom|>' -}}
+        {%- endif -%}
+        {%- set body = render_content(message.get('content')) -%}
+        {%- if body or not reasoning -%}
+            {{- '<|start|>assistant to=user<|message|>' ~ body ~ '<|eot|>' -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' if thinking_on else '<|start|>assistant to=user<|message|>' -}}
+{%- endif -%}

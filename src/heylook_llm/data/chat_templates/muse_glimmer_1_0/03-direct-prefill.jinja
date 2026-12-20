@@ -1,0 +1,41 @@
+{#- Muse Glimmer 1.0 -- 03: Always-direct completion (no thinking UI, no reasoning history).
+    Emits a system turn only if provided and always prefills <|start|>assistant to=user<|message|>.
+    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed. -#}
+{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
+
+{%- macro esc(value) -%}
+    {{- value | string
+        | replace('<|', '< |')
+        | replace('<image>', '< image>')
+        | replace('<video>', '< video>') -}}
+{%- endmacro -%}
+
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- esc(content) -}}
+    {%- elif content is not none -%}
+        {%- for part in content -%}
+            {%- set part_type = part.get('type', '') -%}
+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
+                {{- '<|patch|>' -}}
+            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
+                {{- '<|video|>' -}}
+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
+                {{- esc(part.get('text', '')) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- for message in messages -%}
+    {%- set role = message['role'] -%}
+    {%- if role in ['system', 'developer', 'user'] -%}
+        {{- '<|start|>' ~ role ~ '<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
+    {%- elif role == 'assistant' -%}
+        {{- '<|start|>assistant to=user<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant to=user<|message|>' -}}
+{%- endif -%}

@@ -116,3 +116,67 @@ def test_template_handles_media_matches_in_membership_list():
     assert not template_handles_media("message['role'] == 'user'")
     assert not template_handles_media("item['type'] in ['text', 'reasoning']")
 
+
+def test_template_sources_discover_local_and_bundled_variants(tmp_path):
+    """Named local variants (`chat_template.heylook.<name>.jinja`) and matching
+    bundled library variants appear after ladder rungs so `in_force` always
+    stays owned by the winning rung, and incompatible families are excluded."""
+    import json
+
+    from heylook_llm.chat_template_files import template_sources
+    from heylook_llm.data.chat_templates import resolve_bundled_variant
+
+    assert resolve_bundled_variant("gemma4/../presets/normal") is None
+    assert resolve_bundled_variant("gemma4/01-clean-creative") is not None
+
+    vendor = "{% for m in messages %}{{ m.content }}{% endfor %}<turn|>"
+    (tmp_path / "chat_template.jinja").write_text(vendor)
+    (tmp_path / "chat_template.heylook.custom.jinja").write_text(vendor + " ")
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4"}))
+    rows = template_sources("g4", "mlx", {"model_path": str(tmp_path)}, vendor)
+    by_source = {r["source"]: r for r in rows}
+    assert by_source["chat_template.jinja"]["in_force"] is True
+    assert by_source["variant: custom"]["provenance"] == "heylook variant"
+    assert by_source["variant: custom"]["in_force"] is False
+    assert by_source["library: gemma4/01-clean-creative"]["provenance"] == "bundled variant"
+    assert by_source["library: gemma4/01-clean-creative"]["in_force"] is False
+    assert not any(k.startswith("library: muse_glimmer_1_5/") for k in by_source)
+
+    # Muse 1.5 matches via use_ij_pos_encoding; Muse 1.0 matches via
+    # reasoning_strength; Qwen4 matches via qwen4_moe; Qwen3.8 matches via
+    # qwen3_5 + reasoning_effort; plain qwen3_5, DiffusionGemma, and
+    # EmbeddingGemma 2 must NOT pull in incompatible variants.
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "muse_glimmer", "vision_config": {"use_ij_pos_encoding": True}})
+    )
+    rows_m15 = template_sources("m15", "mlx", {"model_path": str(tmp_path)}, vendor)
+    assert any(r["source"] == "library: muse_glimmer_1_5/01-clean-toggle" for r in rows_m15)
+
+    m10_tpl = "to=self<|message|>{{ reasoning_strength | default('high') }}<|eot|>"
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
+    (tmp_path / "chat_template.jinja").write_text(m10_tpl)
+    rows_m10 = template_sources("m10", "mlx", {"model_path": str(tmp_path)}, m10_tpl)
+    assert any(r["source"] == "library: muse_glimmer_1_0/01-clean-toggle" for r in rows_m10)
+    assert not any(r["source"].startswith("library: muse_glimmer_1_5/") for r in rows_m10)
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    (tmp_path / "chat_template.jinja").write_text(vendor)
+    rows_q4 = template_sources("q4", "mlx", {"model_path": str(tmp_path)}, vendor)
+    assert any(r["source"] == "library: qwen4/01-clean-creative" for r in rows_q4)
+
+    q38_tpl = "{{ reasoning_effort | default('xhigh') }}<think></think><|im_end|>"
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+    (tmp_path / "chat_template.jinja").write_text(q38_tpl)
+    rows_q38 = template_sources("q38", "mlx", {"model_path": str(tmp_path)}, q38_tpl)
+    assert any(r["source"] == "library: qwen3_8/01-clean-medium" for r in rows_q38)
+
+    (tmp_path / "chat_template.jinja").write_text(vendor)
+    for cfg_obj in (
+        {"model_type": "qwen3_5"},
+        {"model_type": "diffusion_gemma"},
+        {"model_type": "embedding_gemma2"},
+    ):
+        (tmp_path / "config.json").write_text(json.dumps(cfg_obj))
+        rows_other = template_sources("x", "mlx", {"model_path": str(tmp_path)}, vendor)
+        assert not any(r["provenance"] == "bundled variant" for r in rows_other)
+

@@ -94,6 +94,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "heylook_llm.data.presets" = ["*.md"]
 "heylook_llm.data.services" = ["*.template"]
+"heylook_llm.data.chat_templates" = ["*.md", "*/*.jinja"]
 
 [tool.setuptools.dynamic]
 version = { attr = "heylook_llm.__version__" }

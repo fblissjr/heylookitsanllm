@@ -1,0 +1,80 @@
+{#- Muse Glimmer 1.5 -- 02: Verbatim numeric/named reasoning strength (free-text UI input).
+    Accepts named shortcuts (low=8, medium=32, high=256, xhigh=512) OR any raw word/number
+    such as 0, 2, 4, 16, 48, 96, 1024. Drops tools/ATEM, Meta identity, dates, and "commentary".
+    Because no thinking toggle is defined and unknown values pass through verbatim, heylook renders
+    a free-text box with autocomplete suggestions instead of a fixed dropdown. -#}
+{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
+{%- set reasoning_effort = reasoning_effort | default('medium', true) -%}
+{%- if reasoning_effort == 'low' -%}
+    {%- set strength = 8 -%}
+{%- elif reasoning_effort == 'medium' -%}
+    {%- set strength = 32 -%}
+{%- elif reasoning_effort == 'high' -%}
+    {%- set strength = 256 -%}
+{%- elif reasoning_effort == 'xhigh' -%}
+    {%- set strength = 512 -%}
+{%- else -%}
+    {%- set strength = reasoning_effort | string -%}
+{%- endif -%}
+
+{%- macro esc(value) -%}
+    {{- value | string
+        | replace('<|', '< |')
+        | replace('<image>', '< image>')
+        | replace('<video>', '< video>') -}}
+{%- endmacro -%}
+
+{%- macro esc_header(value) -%}
+    {{- esc(value) | replace('\r', ' ') | replace('\n', ' ') -}}
+{%- endmacro -%}
+
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- esc(content) -}}
+    {%- elif content is not none -%}
+        {%- for part in content -%}
+            {%- set part_type = part.get('type', '') -%}
+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
+                {{- '<|patch|>' -}}
+            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
+                {{- '<|video|>' -}}
+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
+                {{- esc(part.get('text', '')) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- set ns = namespace(instructions=none, rest=messages) -%}
+{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
+    {%- set ns.instructions = render_content(messages[0]['content']) -%}
+    {%- set ns.rest = messages[1:] -%}
+{%- endif -%}
+{%- set sys = namespace(parts=[]) -%}
+{%- if ns.instructions -%}
+    {%- set sys.parts = sys.parts + [ns.instructions] -%}
+{%- endif -%}
+{%- set sys.parts = sys.parts + ['Reasoning strength: ' ~ esc_header(strength) ~ '.'] -%}
+{%- set sys.parts = sys.parts + ['Use the appropriate recipient for each message:\n\n- "self": private reasoning.\n- "user": the reply that ends the assistant turn.\n\n# Valid recipients: "self", "user".'] -%}
+{%- if sys.parts -%}
+    {{- '<|start|>system<|message|>' ~ (sys.parts | join('\n\n')) ~ '<|eot|>' -}}
+{%- endif -%}
+{%- for message in ns.rest -%}
+    {%- set role = message['role'] -%}
+    {%- if role in ['system', 'developer', 'user'] -%}
+        {{- '<|start|>' ~ role ~ '<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
+    {%- elif role == 'assistant' -%}
+        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}
+        {%- if reasoning -%}
+            {{- '<|start|>assistant to=self<|message|>' ~ esc(reasoning) ~ '<|eom|>' -}}
+        {%- endif -%}
+        {%- set body = render_content(message.get('content')) -%}
+        {%- if body or not reasoning -%}
+            {{- '<|start|>assistant to=user<|message|>' ~ body ~ '<|eot|>' -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+{%- endif -%}

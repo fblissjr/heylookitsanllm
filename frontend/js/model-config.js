@@ -421,7 +421,9 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
     // override is why the model's own levels are gone" (owner, 2026-09-26).
     // Sources come in ladder order, so everything below the winner lost to it.
     const below = (view.sources ?? []).slice((view.sources ?? []).indexOf(inForce) + 1);
-    const hidden = inForce?.source === 'heylook override' ? below.filter((src) => src.file).map((src) => src.file) : [];
+    const hidden = inForce?.source === 'heylook override'
+      ? below.filter((src) => src.file && src.provenance !== 'heylook variant' && src.provenance !== 'bundled variant').map((src) => src.file)
+      : [];
     if (hidden.length) {
       bits.push(`it hides ${hidden.join(', ')}; Revert to use ${hidden.length > 1 ? 'them' : 'it'}`);
     }
