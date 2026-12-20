@@ -522,3 +522,16 @@ test('canBatchArms gates on shared_prefix_batch, min_branch_batch_size, identica
     false,
   );
 });
+
+test('Wave 3.4: weaves-io pure helpers detect weave content and unsaved state', async () => {
+  const { hasWeaveContent, hasUnsavedWeaveChanges } = await import('../../frontend/applets/loom/weaves-io.js');
+  const empty = createWeave();
+  assert.equal(hasWeaveContent(empty), false);
+  assert.equal(hasUnsavedWeaveChanges({ weave: empty, savedWeaveId: null, weaveDirty: true }), false);
+
+  const filled = createWeave({ text: 'opening line' });
+  assert.equal(hasWeaveContent(filled), true);
+  assert.equal(hasUnsavedWeaveChanges({ weave: filled, savedWeaveId: null, weaveDirty: false }), true);
+  assert.equal(hasUnsavedWeaveChanges({ weave: filled, savedWeaveId: filled.id, weaveDirty: false }), false);
+  assert.equal(hasUnsavedWeaveChanges({ weave: filled, savedWeaveId: filled.id, weaveDirty: true }), true);
+});
