@@ -124,4 +124,4 @@ All 5 native model forward passes (`gemma4`, `qwen3_5`, `qwen4`, `mistral5`, `mu
 
 ## Exit Rule
 
-When Waves 0–3 complete (or Wave 3 is consciously deferred), move any parked items to [../BACKLOG.md](../BACKLOG.md), remove the row from [../CURRENT.md](../CURRENT.md), update `docs/wiki/performance_optimizations.md` and `docs/api_contract.md`, and run `git rm docs/project/active/shared-prefix-batch-decode.md` in the closing commit.
+When Waves 0–3 complete (or Wave 3 is consciously deferred), move any parked items to [../BACKLOG.md](../BACKLOG.md), remove the row from [../CURRENT.md](../CURRENT.md), update `docs/wiki/performance/mlx_and_hardware.md` and `docs/api_contract.md`, and run `git rm docs/project/active/shared-prefix-batch-decode.md` in the closing commit.

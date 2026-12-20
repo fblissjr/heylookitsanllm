@@ -10,7 +10,7 @@
 // and one overwrite it cannot aim: the Save sheet's "Overwrite X", the document
 // written back to the preset it is stamped with (preset-bar.js).
 //
-// Three rules this page keeps (sharp_edges.md "Presets and the system
+// Three rules this page keeps (docs/architecture/sharp_edges/frontend.md "Presets and the system
 // prompt"):
 //   - a preset is a COPY, never a link: nothing here touches a conversation,
 //     and none of them is read. A document started from a preset keeps what it

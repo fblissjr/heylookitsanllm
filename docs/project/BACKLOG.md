@@ -30,7 +30,6 @@ Parked designs, upstream watches, and lower-priority follow-ups (not read at ses
 - [ ] **Small backend config/schema nits:** Serialize `extra_args` `items` type in OpenAPI; allow `null` clearing of top-level `description`/`tags`; warn when `$HEYLOOK_LLAMA_SERVER` points at an older build than the default; consider `-t`/`--threads` and `n_gpu_layers` `"auto"`/`"all"`.
 - [ ] **Local `data/conversations.db` preset curation (owner-driven):** Review app-owned presets missing `external_key` and legacy `bundle` presets to migrate or prune.
 - [ ] **Long-base `Base + Add-on` prefill measurement:** Measure TTFT with `scripts/perf_ab.py` on long composable stacks before considering open-system-turn boundary snapshots.
-- [ ] **Improvement-loops scoreboard setup:** Fill `docs/loops.md` Measurement with `/design-scoreboard` (user-invoked) and promote loop scenario runner from `internal/claude/improve/harness/` into `scripts/` if reused.
 - [ ] **CI/CD pipeline:** Add GitHub Actions workflows (`.github/workflows/test.yml`, `lint.yml`) if public CI is wanted.
 
 ### MLX Runtime Decoupling — Deferred Wave 3 Horizons (post-`v2.0.477`)

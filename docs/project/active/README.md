@@ -22,4 +22,4 @@ Keep each file concrete and scannable so any fresh session can resume in seconds
 ## Enforced invariants (`tests/unit/test_docs_hygiene.py`)
 
 - Every `docs/project/active/<slug>.md` (other than this README) must be listed in [../CURRENT.md](../CURRENT.md) under **Active Mini-Projects**.
-- No tracked doc *outside* `docs/project/` may link to an individual `docs/project/active/<slug>.md` (only `AGENTS.md` and `docs/README.md` link to this README). That guarantees deleting a finished mini-project can never leave broken links in `docs/wiki/`, `docs/architecture/sharp_edges.md`, or `.claude/rules/`.
+- No tracked doc *outside* `docs/project/` may link to an individual `docs/project/active/<slug>.md` (only `AGENTS.md` and `docs/README.md` link to this README). That guarantees deleting a finished mini-project can never leave broken links in `docs/wiki/`, `docs/architecture/sharp_edges/`, or `docs/rules/`.

@@ -11,8 +11,7 @@ system (status, backlog).
 
 Git-tracked docs for heylookitsanllm. Working notes, daily logs, strategy notes,
 and research live local-only in `internal/` (gitignored) and are not part of this
-tree. The agent operating guide is the root [AGENTS.md](../AGENTS.md) (the root
-CLAUDE.md imports it), with per-area rules in `.claude/rules/` that it indexes.
+tree. The agent operating guide is the root [AGENTS.md](../AGENTS.md), with per-area rules in `docs/rules/` that it indexes.
 Upstream projects and papers incorporated into the codebase are listed in
 [CREDITS.md](../CREDITS.md).
 
@@ -29,8 +28,8 @@ plus `/openapi.json`.
 - [architecture/](./architecture/) -- backend design records + invariants (config
   history, provider mechanisms, MLX ecosystem posture, crash postmortems).
   Narrower and decision-shaped. Start at its [README](./architecture/README.md).
-- [architecture/sharp_edges.md](./architecture/sharp_edges.md) -- the rationale and
-  incident history behind each rule in AGENTS.md and `.claude/rules/`, by subsystem.
+- [architecture/sharp_edges/](./architecture/sharp_edges/README.md) -- the rationale and
+  incident history behind each rule in AGENTS.md and `docs/rules/`, split by subsystem.
 - [parser_strip_unification.md](./parser_strip_unification.md) -- reasoning parser
   routing and `StripSpecials` holdback design record.
 
@@ -73,8 +72,6 @@ on, and both of these found checks that could not.
 
 ## Guides
 - [sampling_and_steering_recipes.md](./sampling_and_steering_recipes.md) -- practical scenario recipes (mapped to `--bundled` starter presets), every core sampler, penalty, thinking, contrastive-decoding (`layer_contrast`, `loop_contrast`), and TTS `prosody` knob explained, and known per-model behavior & gotchas
-- [loops.md](./loops.md) -- the loop profile: the sections `/improve`, `/optimize` and
-  `/design-scoreboard` (improvement-loops plugin) read as part of AGENTS.md
 - [api_integration.md](./api_integration.md) -- wiring an EXTERNAL app to this server
   (which wire to pick, capability discovery, media block spellings, SSE, errors, and the
   deliberate differences from Anthropic's Messages spec). A scoped view of

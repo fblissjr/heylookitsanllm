@@ -2,7 +2,7 @@
 
 last updated: 2026-12-15
 
-Concise v4 maps of what each frontend subsystem owns, its key state, the HTTP routes it calls, and the invariants it holds. They sit one level below [frontend_core.md](../frontend_core.md) (architecture overview) and alongside [.claude/rules/frontend.md](../../../.claude/rules/frontend.md) (rules) and [sharp_edges.md](../../architecture/sharp_edges.md) (why each rule exists).
+Concise v4 maps of what each frontend subsystem owns, its key state, the HTTP routes it calls, and the invariants it holds. They sit one level below [frontend_core.md](../frontend_core.md) (architecture overview) and alongside [docs/rules/frontend.md](../../rules/frontend.md) (rules) and [sharp_edges/frontend.md](../../architecture/sharp_edges/frontend.md) (why each rule exists).
 
 ## The pages
 

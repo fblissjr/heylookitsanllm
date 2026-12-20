@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.550] - 2026-12-20
+
+Retire Claude Code-specific scaffolding, slim `AGENTS.md` to a progressive-disclosure router, modularize `sharp_edges` and the 3 largest wiki monoliths, and scrub stale `mlx-vlm` / `mlx-lm` / `DiffusionStrategy` / `loop_cd` / `models.toml` doc passages (`AGENTS.md`, `docs/rules/`, `docs/architecture/sharp_edges/`, `docs/wiki/{gguf,providers,performance}/`, `tests/unit/test_status_doc_size.py`, `.gitignore`, `scripts/hooks/pre_commit_checks.sh`).
+- **Lean routing & harness-agnostic rules (`AGENTS.md`, `docs/rules/`):** Cut `AGENTS.md` from 12.9 KB to 2.9 KB as a Tier-0 subsystem routing table; moved and trimmed `.claude/rules/*.md` (41.1 KB -> 31.3 KB, frontmatter removed) into `docs/rules/`; deleted tracked `.claude/` files, `CLAUDE.md`, `docs/loops.md`, and Claude-only hook scripts/tests (`git_add_guard.py`, `config_toml_posttool.py`, `test_rule_paths.py`, `test_git_add_guard.py`).
+- **Modular `sharp_edges/` and `docs/wiki/`:** Split the 216 KB `docs/architecture/sharp_edges.md` monolith into 8 subsystem sheets + router (~184 KB after pruning stale prose), and split `llama_server_build_and_spawn.md` (59 KB), `providers_architecture.md` (49 KB), and `performance_optimizations.md` (49 KB) into `docs/wiki/{gguf,providers,performance}/` with all inbound links and anchors updated.
+- **Stale cleanup & size guards (`test_status_doc_size.py`):** Removed retired `loop_cd` / `loop_contrast`, `DiffusionStrategy`, `_load_embedding_gemma2_tf5`, and dead `mlx-vlm`/`mlx-lm`/`BatchGenerator` prose; added size caps for `AGENTS.md` (3 KB), `docs/rules/*.md` (7.5 KB / 35 KB total), `docs/architecture/sharp_edges/*.md` (42 KB), and `docs/wiki/**/*.md` (40 KB).
+- **Checks:** `pytest tests/unit/test_docs_hygiene.py tests/unit/test_status_doc_size.py tests/unit/test_arch_invariants.py tests/unit/test_wave1_backend_fixes.py` (green), full 92-file markdown link/anchor audit (`0` broken), and `scripts/syntax_check.py` (`231/231` clean).
+
 ## [2.0.549] - 2026-12-20
 
 Fix body-mounted raw Jinja editor sheet scoping, missing `carriedBar.clear()` transitions, and identical ternary cleanup from post-`v2.0.546` review (`frontend/applets/models/models.css`, `frontend/css/app.css`, `frontend/js/{model-config,settings}.js`, `frontend/applets/{chat,loom}/index.js`, `tests/unit/test_frontend_css_invariants.py`, `tests/e2e/frontend-fixes.test.mjs`).

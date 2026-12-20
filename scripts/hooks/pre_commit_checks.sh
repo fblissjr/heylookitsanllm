@@ -5,8 +5,8 @@
 # (or .git/hooks/pre-commit.local when chained behind path-privacy).
 #
 # Enforces:
-#   1. Blocked untracked/local-only paths (internal/, coderef/, .claude/* except
-#      the exact tracked allowlist, modelzoo/*, models.toml, .env)
+#   1. Blocked untracked/local-only paths (internal/, coderef/, .claude/,
+#      modelzoo/*, models.toml, .env)
 #   2. Blocked personal path and host machine identifiers in added lines
 #   3. Stable-channel dependency lock guard (scripts/guard_stable_channel.sh)
 #   4. Version/CHANGELOG sync (scripts/check_version_sync.py)
@@ -28,9 +28,6 @@ BLOCKED_PATHS=(
 
 ALLOWED_PATHS=(
     "^modelzoo/\.gitkeep$"
-    "^\.claude/settings\.json$"
-    "^\.claude/skills/(dev-server|eval-ab)/"
-    "^\.claude/rules/(api-and-store|dependencies|engine-contract|frontend|gguf|mlx|registry-config|scripts-and-apps|tests)\.md$"
 )
 
 BLOCKED_CONTENT_PATTERNS=(

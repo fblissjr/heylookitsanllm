@@ -19,7 +19,7 @@ from starlette.testclient import TestClient
 # .duckdb` -- the REAL store, repo-relative. A running dev server holds that
 # file lock, so the whole suite errors out with
 # `IOException: Could not set lock on data/conversations.duckdb` (87 of them,
-# observed 2026-08-31). CLAUDE.md says any failure is a regression and there
+# observed 2026-08-31). AGENTS.md says any failure is a regression and there
 # is no pre-existing-failure allowlist, so that reads as 87 regressions of
 # whatever branch you happen to be on -- the suite's green was silently
 # conditional on no server running.

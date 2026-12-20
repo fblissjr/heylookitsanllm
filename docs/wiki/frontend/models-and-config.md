@@ -2,7 +2,7 @@
 
 last updated: 2026-12-15
 
-Concise v4 ownership and invariant map for the Models admin applet (`frontend/applets/models/index.js`) and shared model-config / engine UI components. Sits below [frontend_core.md](../frontend_core.md) and [shell-and-lifecycle.md](shell-and-lifecycle.md); wire contract in [api_contract.md](../../api_contract.md), history in [sharp_edges.md](../../architecture/sharp_edges.md) ("Model switching and the config editor").
+Concise v4 ownership and invariant map for the Models admin applet (`frontend/applets/models/index.js`) and shared model-config / engine UI components. Sits below [frontend_core.md](../frontend_core.md) and [shell-and-lifecycle.md](shell-and-lifecycle.md); wire contract in [api_contract.md](../../api_contract.md), history in [sharp_edges/frontend.md](../../architecture/sharp_edges/frontend.md) ("Model switching and the config editor").
 
 ## Files and what each owns
 

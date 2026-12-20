@@ -8,12 +8,8 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import io
-import json
 import re
-import sys
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
@@ -215,37 +211,6 @@ def test_frontend_applets_have_no_unregistered_polling_intervals():
     )
 
 
-def test_git_add_guard_blocks_broad_staging_and_stage_alias():
-    """git_add_guard.py must block broad staging across add, stage alias, trailing slash, and commit -a."""
-    guard = _load_script_module("scripts/hooks/git_add_guard.py", "git_add_guard")
-    blocked = [
-        "git add -A",
-        "git add --all",
-        "git add -u",
-        "git add .",
-        "git add ./",
-        "git add .//",
-        "git stage .",
-        "git stage -A",
-        "git stage ./",
-        "git -C repo add --update",
-        "git commit -am 'wip'",
-        "git commit --all -m 'wip'",
-        "FOO=1 git add -u && git status",
-    ]
-    for cmd in blocked:
-        assert guard.refusal(cmd) is not None, f"expected refusal for: {cmd!r}"
-
-    allowed = [
-        "git add frontend/js/settings.js tests/unit/test_arch_invariants.py",
-        "git stage scripts/syntax_check.py",
-        "git commit -m 'stage files explicitly'",
-        "git commit -F - <<'EOF'\nNote: never run git add -A or git commit -a\nEOF",
-    ]
-    for cmd in allowed:
-        assert guard.refusal(cmd) is None, f"unexpected refusal for {cmd!r}: {guard.refusal(cmd)}"
-
-
 def test_syntax_check_fails_closed_when_ruff_missing(monkeypatch):
     """scripts/syntax_check.py must fail closed when ruff is missing unless HEYLOOK_ALLOW_NO_RUFF=1."""
     sc = _load_script_module("scripts/syntax_check.py", "syntax_check_mod")
@@ -255,31 +220,3 @@ def test_syntax_check_fails_closed_when_ruff_missing(monkeypatch):
 
     monkeypatch.setenv("HEYLOOK_ALLOW_NO_RUFF", "1")
     assert sc.check_lint() is True
-
-
-def test_config_toml_posttool_fails_closed_on_internal_import_error(tmp_path, monkeypatch):
-    """config_toml_posttool skips only unsynced venv (missing heylook_llm/pydantic), never internal ImportErrors."""
-    hook = _load_script_module("scripts/hooks/config_toml_posttool.py", "config_toml_posttool_mod")
-    toml_file = tmp_path / "heylook.toml"
-    toml_file.write_text('host = "127.0.0.1"\n', encoding="utf-8")
-    payload = json.dumps({"tool_input": {"file_path": str(toml_file)}})
-
-    real_import = __import__
-
-    def _raise_internal(name, *args, **kwargs):
-        if name == "heylook_llm.config":
-            raise ModuleNotFoundError("No module named 'broken_internal_dep'", name="broken_internal_dep")
-        return real_import(name, *args, **kwargs)
-
-    def _raise_missing_pkg(name, *args, **kwargs):
-        if name == "heylook_llm.config":
-            raise ModuleNotFoundError("No module named 'heylook_llm'", name="heylook_llm")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
-    with mock.patch("builtins.__import__", side_effect=_raise_internal):
-        assert hook.main() == 2
-
-    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
-    with mock.patch("builtins.__import__", side_effect=_raise_missing_pkg):
-        assert hook.main() == 0

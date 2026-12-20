@@ -180,7 +180,7 @@ Shipped in the same v1.31.1 release since the crash above had been
 shipping as fake assistant content: `MLXErrorChunk` (module-level,
 `is_error = True`) is now surfaced as a real error rather than delivered
 as `.text` content. See
-[providers_architecture.md](../../wiki/providers_architecture.md) for the
+[providers/contract_and_providers.md](../../wiki/providers/contract_and_providers.md) for the
 current provider architecture. The
 A/B verification run for this bug incidentally verified that fix live too
 -- crashes arrived as proper SSE error payloads / HTTP 500s, not garbled

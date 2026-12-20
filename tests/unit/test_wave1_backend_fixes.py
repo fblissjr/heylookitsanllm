@@ -73,30 +73,6 @@ async def test_host_check_bounds_reported_hosts_and_sanitizes_logs(caplog):
 
 
 @pytest.mark.unit
-def test_config_toml_posttool_accepts_override_only_and_rejects_bad_settings(tmp_path: Path):
-    hook = ROOT / "scripts" / "hooks" / "config_toml_posttool.py"
-    toml_path = tmp_path / "heylook.toml"
-
-    # Valid override-only heylook.toml (no [[models]]).
-    toml_path.write_text(
-        'max_loaded_models = 1\n\n[scan]\nfolders = ["/tmp"]\n\n[settings]\nobservability_level = "off"\n',
-        encoding="utf-8",
-    )
-    payload = json.dumps({"tool_input": {"file_path": str(toml_path)}})
-    res = subprocess.run([sys.executable, str(hook)], input=payload, text=True, capture_output=True)
-    assert res.returncode == 0, res.stderr
-
-    # Invalid [settings] key is rejected with exit code 2.
-    toml_path.write_text(
-        'max_loaded_models = 1\n\n[settings]\nunknown_typo_key = true\n',
-        encoding="utf-8",
-    )
-    res_bad = subprocess.run([sys.executable, str(hook)], input=payload, text=True, capture_output=True)
-    assert res_bad.returncode == 2
-    assert "unknown_typo_key" in res_bad.stderr
-
-
-@pytest.mark.unit
 def test_pipeline_recv_caps_length_and_blocks_traversal(tmp_path: Path):
     from heylook_llm.providers.common.mlx_pipeline import (
         _MAX_CONTROL_MSG_BYTES,

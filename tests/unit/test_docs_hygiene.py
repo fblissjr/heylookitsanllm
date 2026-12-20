@@ -2,7 +2,7 @@
 
 Why this exists:
 - Deleted ad-hoc `plan_*.md` files previously left broken links in permanent docs
-  (`sharp_edges.md`, `BACKLOG.md`, `docs/testing/`).
+  (`docs/architecture/sharp_edges/`, `BACKLOG.md`, `docs/testing/`).
 - Active multi-day mini-projects live one-per-file in `docs/project/active/<slug>.md`
   and are deleted (`git rm`) when complete. Forbidding permanent docs outside
   `docs/project/` from linking to individual active plans guarantees deletion can

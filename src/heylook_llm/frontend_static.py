@@ -1,7 +1,7 @@
 # src/heylook_llm/frontend_static.py
 """Static file serving for the frontend, mounted at `/`.
 
-Extracted from api.py in v1.79.77. It was sanctioned there -- CLAUDE.md names
+Extracted from api.py in v1.79.77. It was sanctioned there -- AGENTS.md names
 the static server as legitimate app-assembly content -- but it was ~100 of that
 file's ~425 lines and the only substantial logic in a module whose job is
 wiring. It also carries invariants bought with real bugs, which deserve

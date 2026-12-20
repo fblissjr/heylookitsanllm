@@ -136,7 +136,7 @@ What is worth carrying here is the shape and the two traps:
   - For cancellation (`DELETE /v1/requests/{request_id}` or `DELETE /v1/conversations/{id}/generate`): `MLXProvider` stops at the next token boundary, and `LlamaServerProvider` immediately closes the HTTP stream to `llama-server` (freeing the slot).
   - For mid-stream thinking termination (`POST /v1/requests/{request_id}/reasoning-end` or `POST /v1/conversations/{id}/generate/reasoning-end`): `AbortEvent.end_reasoning()` triggers `LlamaServerProvider`'s registered callback to POST `{"id": cmpl_id, "action": "reasoning_end"}` to `llama-server` `/v1/chat/completions/control`, or signals `vlm_engine` on MLX (`AbortEvent.pop_end_reasoning()`) to arm its standby `ThinkingBudgetCriteria` (`budget_exceeded = True`) and force the closing `\n` + `</think>` sequence on the next decode steps.
 
-A sibling annotation rides the same derivation and is required on every field for the same reason: **`description`** (what the field does and why you would reach for it, which `/v1/admin/model-options` is the only surface to publish -- these classes are never bound as a typed request body, so they do not appear in `/openapi.json`). Which engine a field reaches is its config class; see [providers_architecture.md §3.5](./providers_architecture.md#35-which-config-fields-apply-to-which-engine) for the one exception.
+A sibling annotation rides the same derivation and is required on every field for the same reason: **`description`** (what the field does and why you would reach for it, which `/v1/admin/model-options` is the only surface to publish -- these classes are never bound as a typed request body, so they do not appear in `/openapi.json`). Which engine a field reaches is its config class; see [providers/contract_and_providers.md §3.5](./providers/contract_and_providers.md#35-which-config-fields-apply-to-which-engine) for the one exception.
 
 The reload check set and the admin options API (`/v1/admin/model-options`) derive from these annotations rather than from a second hand-written list.
 
@@ -149,7 +149,7 @@ The reload check set and the admin options API (`/v1/admin/model-options`) deriv
   - **every** comment inside a `[[models]]` entry carries only if that whole model renders byte-identically through `tomli_w` (normalized, so the old file's hand-formatting pins nothing) -- change one field and that entry's comments all go;
   - a block at the end of a model's section sits visually above the *next* model's header, so it additionally requires that following model to be unchanged and still immediately next.
 - **Fails safe, never blocks**: on any parse failure, missing anchor, or merged text that no longer parses to exactly the fresh render's values, the comment-less render is written instead. Doubt degrades to a plain write, never to a refusal.
-- **The consequence worth holding**: a comment on the value you are *patching* is deliberately dropped. Provenance for a value you are changing belongs in the agent rules (`.claude/rules/registry-config.md`), `sharp_edges.md` or `internal/`, not next to the value.
+- **The consequence worth holding**: a comment on the value you are *patching* is deliberately dropped. Provenance for a value you are changing belongs in the agent rules (`docs/rules/registry-config.md`), `docs/architecture/sharp_edges/` or `internal/`, not next to the value.
 
 ---
 

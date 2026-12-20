@@ -2,7 +2,7 @@
 
 last updated: 2026-12-15
 
-Concise v4 ownership and invariant map for the `keepAlive` Chat applet (`frontend/applets/chat/`). Sits below [frontend_core.md](../frontend_core.md) and [shell-and-lifecycle.md](shell-and-lifecycle.md); behavioral rules live in [.claude/rules/frontend.md](../../../.claude/rules/frontend.md), wire payloads in [api_contract.md](../../api_contract.md), and incident history in [sharp_edges.md](../../architecture/sharp_edges.md).
+Concise v4 ownership and invariant map for the `keepAlive` Chat applet (`frontend/applets/chat/`). Sits below [frontend_core.md](../frontend_core.md) and [shell-and-lifecycle.md](shell-and-lifecycle.md); behavioral rules live in [docs/rules/frontend.md](../../rules/frontend.md), wire payloads in [api_contract.md](../../api_contract.md), and incident history in [sharp_edges/frontend.md](../../architecture/sharp_edges/frontend.md).
 
 ## Files and what each owns
 
@@ -46,4 +46,4 @@ Concise v4 ownership and invariant map for the `keepAlive` Chat applet (`fronten
 
 ## See also
 
-- [shell-and-lifecycle.md](shell-and-lifecycle.md), [models-and-config.md](models-and-config.md), [presets-and-perf.md](presets-and-perf.md), [frontend_core.md](../frontend_core.md), [sharp_edges.md](../../architecture/sharp_edges.md) ("Frontend").
+- [shell-and-lifecycle.md](shell-and-lifecycle.md), [models-and-config.md](models-and-config.md), [presets-and-perf.md](presets-and-perf.md), [frontend_core.md](../frontend_core.md), [sharp_edges/frontend.md](../../architecture/sharp_edges/frontend.md).

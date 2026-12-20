@@ -34,7 +34,7 @@ flowchart TB
         CoreAIRouter["CoreAIRouter (Non-Evicting ANE Pool)"]
 
         subgraph InProcessProviders ["In-Process Providers (Metal Engine)"]
-            MLX["MLXProvider (mlx-vlm engine)<br/>Text, Vision & GPU Embeddings"]
+            MLX["MLXProvider (native pure-MLX)<br/>Text, Vision & GPU Embeddings"]
             PromptCache["Prefix Cache (b1_runner CoW / APC)"]
             VisionCache["Vision Feature LRU Cache"]
         end
@@ -84,7 +84,7 @@ A foundational design decision in `heylookitsanllm` is how providers are hosted:
 
 | Provider | Host Execution Model | Dependency Boundary | Lifecycle Model |
 | :--- | :--- | :--- | :--- |
-| **`mlx`** (Text/Vision) | **In-Process** | `mlx` and `mlx-vlm` Python packages running on GPU streams | Memory-managed by MLX cache and Python GC; pinned executor threadpool |
+| **`mlx`** (Text/Vision) | **In-Process** | `mlx` and owned `src/heylook_llm/models/` running on GPU streams | Memory-managed by MLX cache and Python GC; pinned executor threadpool |
 | **`gguf`** | **Out-of-Process Subprocess** | Zero MLX dependency; pure Python stdlib (`urllib`, `subprocess`, `socket`) | 1 `llama-server` process per loaded model; spawned on load, killed on unload |
 | **`mlx-audio`** (STT/TTS) | **Out-of-Process Subprocess** | Isolated `audio_worker.py` (`mlx-audio` + `audio_runtime.py`) over loopback UDS | Non-evicting pool separate from LLM LRU & FIFO gate; parent-EOF + process-group reaped |
 | **`coreai-ane`** (ANE STT & Embeddings) | **Out-of-Process Subprocess** | Isolated Swift `heylook-coreai-worker` (`.aimodel` / `.mlmodelc` on Apple Neural Engine) over loopback HTTP | Non-evicting pool separate from LLM LRU & GPU (co-resident STT + ANE embeddings); parent-EOF + process-group reaped |

@@ -620,7 +620,7 @@ def _messages_grammar_routes():
     """Every module that drives StreamingEventTranslator's stop_reason.
 
     DERIVED, not hand-listed. A literal two-entry list is the hand-copied
-    constant CLAUDE.md calls "a defect with a delay": the premise of the class
+    constant AGENTS.md calls "a defect with a delay": the premise of the class
     below is "there are two routes on this grammar", so a third surface growing
     a Messages stream would go unwatched by the very test written to stop
     routes diverging. Driving the translator IS the membership rule.

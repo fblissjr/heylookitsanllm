@@ -229,7 +229,7 @@ PY
     # llama-server subprocess still resident. Worse, the old `rm -rf "$STATE"`
     # ran OUTSIDE the if, so that miss deleted the pidfile and every later stop
     # missed for the same reason. Self-perpetuating, and exactly the orphan
-    # class .claude/rules/tests.md documents for the e2e harness.
+    # class docs/rules/tests.md documents for the e2e harness.
     TARGETS=""
     add_target() {
       case " $TARGETS " in *" $1 "*) ;; *) TARGETS="$TARGETS $1" ;; esac

@@ -1,7 +1,7 @@
 # tests/unit/test_fast_sampling.py
 """Unit tests for fast_sampling.py: 2-stage Metal top-k, top-512 nucleus, min_p, and stateless RNG.
 
-Enforces the 4-bar kernel rule (.claude/rules/mlx.md):
+Enforces the 4-bar kernel rule (docs/rules/mlx.md):
 - Launch count assertion proving the custom 2-stage Metal top-k kernel actually ran.
 - ULP-relative parity comparison against pure-MLX float32 reference (never a loose abs-only check).
 - HEYLOOK_FAST_TOPK=off off-switch disables the Metal kernel and matches parity.

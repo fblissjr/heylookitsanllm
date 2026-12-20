@@ -170,7 +170,7 @@
     /* The rest of the chain opts out as well. The declaration above reaches the
        list's own scroller and nothing nested inside another one: an edit box past
        its height cap is a scroller of its own, and #main and the document sit
-       above the list. Safari 27 anchors all of them by default (sharp_edges.md,
+       above the list. Safari 27 anchors all of them by default (docs/architecture/sharp_edges/frontend.md,
        "Scroll anchoring"). */
     .chat__messages-inner { max-width: 44rem; margin: 0 auto; }
 

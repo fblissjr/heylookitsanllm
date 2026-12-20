@@ -4,7 +4,7 @@ Last updated: 2026-12-15
 
 Git-tracked incident history and postmortems for the `heylookitsanllm` backend.
 Current subsystem architecture lives in [../wiki/](../wiki/) (`backend_core.md`,
-`providers_architecture.md`, `frontend_core.md`, and
+`providers/`, `frontend_core.md`, and
 [../wiki/frontend/README.md](../wiki/frontend/README.md)); roadmap/status live in
 [../project/](../project/). Earlier July–Sept 2026 architecture snapshots
 (`config.md`, `conversation_store.md`, `mlx_provider.md`, `ecosystem_strategy.md`,
@@ -12,7 +12,7 @@ Current subsystem architecture lives in [../wiki/](../wiki/) (`backend_core.md`,
 
 | Doc | Covers |
 |-----|--------|
-| [sharp_edges.md](./sharp_edges.md) | The why and incident history behind the rules in AGENTS.md and `.claude/rules/`, grouped by subsystem (dated history, not status) |
+| [sharp_edges/](./sharp_edges/README.md) | The why and incident history behind the rules in AGENTS.md and `docs/rules/`, split by subsystem (dated history, not status) |
 
 ## Postmortems
 

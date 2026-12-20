@@ -68,7 +68,7 @@ GIT_URL = "https://github.com/ggml-org/llama.cpp"
 #                     llama-server flag (upstream gates `--fit-print` to this
 #                     tool's example), which is why it looks absent from the
 #                     server's --help. Read heylook's docs before trusting a
-#                     file-size estimate over it; see .claude/rules/gguf.md.
+#                     file-size estimate over it; see docs/rules/gguf.md.
 #   ggml-rpc-server   ggml-rpc worker daemon (`--rpc` distributed inference).
 TARGETS = ["llama-server", "llama-bench", "llama-fit-params", "ggml-rpc-server"]
 HOME_SUBDIR = (".heylook", "llama.cpp")
