@@ -67,6 +67,8 @@ class _SessionSamplerProxy:
             else getattr(sampler, "_heylook_sparse_spec_probs_checked", None)
         )
         self._heylook_rng = None if greedy else getattr(sampler, "_heylook_rng", None)
+        self._heylook_uses_xtc = bool(not greedy and getattr(sampler, "_heylook_uses_xtc", False))
+        self._heylook_reply_row_mask: Any = None
         self._heylook_pending_draft: Any = None
         self._heylook_captured_q: Optional[list[Any]] = None
         sample_target = getattr(sampler, "sample_target", None)
@@ -314,6 +316,7 @@ class SpeculativeSession:
         penalty_processors: Optional[list[Any]] = None,
         gen_history: Optional[list[int]] = None,
         prefiller: Optional[StatefulDrafterPrefiller] = None,
+        phase_session: Any = None,
     ) -> None:
         from .speculative_verify import _SpeculativeSamplerRNG
 
@@ -321,6 +324,7 @@ class SpeculativeSession:
         self.base_draft = draft
         self.cache = prompt_cache
         self.sampler = sampler
+        self.phase_session = phase_session
         self.dtype = token_dtype
         self.greedy = bool(greedy)
         self.penalty_processors = list(penalty_processors or [])
@@ -439,6 +443,13 @@ class SpeculativeSession:
             if logits.ndim == 3 and logits.shape[0] == 1:
                 logits = logits[0]
 
+        reply_row_mask = None
+        if self.phase_session is not None and bool(getattr(self.sampler, "_heylook_uses_xtc", False)):
+            draft_list = [int(tok) for tok in proposals[0].tolist()] if n_draft > 0 else []
+            reply_row_mask = mx.array(
+                self.phase_session.reply_mask_for_draft(draft_list), dtype=mx.bool_
+            )[:, None]
+
         return verify_speculative_round(
             logits,
             proposals,
@@ -452,6 +463,7 @@ class SpeculativeSession:
             use_block_verify=self._use_block_verify,
             budget=budget,
             base_position=base_position,
+            reply_row_mask=reply_row_mask,
         )
 
     def step(
@@ -496,16 +508,27 @@ class SpeculativeSession:
                 release_shared_kv(self.draft)
                 verify_input = mx.array([[prev_bonus]], dtype=self.dtype)
             else:
-                proposals = self.rng.draft_tokens(
-                    self.draft.draft_block,
-                    self.bonus,
-                    self.hidden,
-                    None,
-                    block_size,
-                    self.proxy_sampler,
-                    self.dtype,
-                    **draft_kw,
+                use_xtc_phase = self.phase_session is not None and bool(
+                    getattr(self.sampler, "_heylook_uses_xtc", False)
                 )
+                if use_xtc_phase:
+                    self.sampler._heylook_reply_row_mask = mx.array(
+                        [[not self.phase_session.in_thinking]], dtype=mx.bool_
+                    )
+                try:
+                    proposals = self.rng.draft_tokens(
+                        self.draft.draft_block,
+                        self.bonus,
+                        self.hidden,
+                        None,
+                        block_size,
+                        self.proxy_sampler,
+                        self.dtype,
+                        **draft_kw,
+                    )
+                finally:
+                    if use_xtc_phase:
+                        self.sampler._heylook_reply_row_mask = None
                 q_probs = self.proxy_sampler.pop_pending_draft(proposals)
                 release_shared_kv(self.draft)
                 verify_input = mx.concatenate(

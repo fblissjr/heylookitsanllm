@@ -17,6 +17,7 @@ from ..abort import AbortEvent
 from ..base import InvalidGenerationRequest
 from . import vlm_engine
 from .batch_vision import BatchVisionProcessor
+from .fast_sampling import build_xtc_protected_mask
 from .samplers import build as build_sampler
 from .vision_feature_cache import VisionFeatureCache, per_image_content_keys
 from .vision_resize import image_budget_processor_kwargs
@@ -51,6 +52,19 @@ def _resolve_vlm_prepare_inputs():
         if callable(fn) and fn is not vlm_prepare_inputs:
             return fn
     return vlm_prepare_inputs
+
+
+def _build_sampler_for_model(effective_request: dict, model, processor):
+    xtc_prob = float(effective_request.get("xtc_probability") or 0.0)
+    xtc_thr = effective_request.get("xtc_threshold")
+    protected_mask = None
+    if xtc_prob > 0.0 and (xtc_thr is None or float(xtc_thr) <= 0.5):
+        lm = getattr(model, "language_model", model)
+        cfg = getattr(lm, "config", None) or getattr(model, "config", None)
+        vocab = getattr(cfg, "vocab_size", None)
+        if isinstance(vocab, int) and vocab > 0:
+            protected_mask = build_xtc_protected_mask(processor, model, vocab)
+    return build_sampler(effective_request, protected_mask=protected_mask)
 
 
 def _system_prefixes(
@@ -391,7 +405,7 @@ class UnifiedTextStrategy:
         if input_ids.ndim == 1:
             input_ids = input_ids[None, :]
             raw = {**raw, "input_ids": input_ids}
-        sampler, processors = build_sampler(effective_request)
+        sampler, processors = _build_sampler_for_model(effective_request, model, processor)
         shared = _system_prefixes(
             self._system_prefixes,
             eff_req,
@@ -544,7 +558,7 @@ class VLMVisionStrategy:
         processor,
         abort_event: AbortEvent | None = None,
     ) -> Generator:
-        sampler, processors = build_sampler(effective_request)
+        sampler, processors = _build_sampler_for_model(effective_request, model, processor)
         mx.reset_peak_memory()
 
         if self._batch_vision_processor is None:

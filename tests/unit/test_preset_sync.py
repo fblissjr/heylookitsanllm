@@ -36,6 +36,7 @@ class _SpyPresetStore:
                 "name": raw["name"],
                 "system_prompt": raw.get("system_prompt"),
                 "params": dict(raw.get("params") or {}),
+                "description": raw.get("description"),
             })
 
     def list_presets(self) -> list[dict[str, Any]]:
@@ -50,6 +51,7 @@ class _SpyPresetStore:
             "name": rec.name,
             "system_prompt": rec.system_prompt,
             "params": dict(rec.params),
+            "description": rec.description,
         }
         self._items.append(row)
         return row
@@ -60,6 +62,7 @@ class _SpyPresetStore:
             if row["id"] == preset_id:
                 row["system_prompt"] = rec.system_prompt
                 row["params"] = dict(rec.params)
+                row["description"] = rec.description
                 return row
         raise RuntimeError(f"Unknown preset id: {preset_id}")
 
@@ -177,6 +180,7 @@ class TestPresetSyncCLI:
                     "name": "app_alpha",
                     "system_prompt": "Old alpha prompt.",
                     "params": {"temperature": 0.7, "layer_contrast": 0.75},
+                    "description": "Primary alpha prompt",
                 },
                 {
                     "id": "id-stale",
@@ -239,15 +243,47 @@ class TestPresetSyncCLI:
         updated_alpha = store.by_name()["app_alpha"]
         assert updated_alpha["system_prompt"] == "You are Alpha.\n\n## Rules\nBe brief.\n\nSpeak warmly and naturally."
         assert updated_alpha["params"] == {"temperature": 0.7, "layer_contrast": 0.75}
+        assert updated_alpha["description"] == "Primary alpha prompt"
         assert store.warmed == [("id-alpha", "Qwen4-35B")]
 
-        # 4. Subsequent --check with the same flags is unchanged -> exit 0!
+        # 3b. Updating description via full update_preset preserves remote params.
+        manifest_desc = tmp_path / "presets_desc.toml"
+        manifest_desc.write_text(
+            'prefix = "app_"\n\n'
+            '[[presets]]\n'
+            'name = "alpha"\n'
+            'path = "prompts/alpha.md"\n'
+            'description = "Updated alpha desc"\n',
+            encoding="utf-8",
+        )
+        rc_desc = cli.main(
+            [
+                "presets",
+                "sync",
+                str(manifest_desc),
+                "--insert-md",
+                str(snippet),
+                "--insert-after",
+                "^## Rules",
+                "--apply",
+                "--overwrite",
+            ],
+            store=store,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        assert rc_desc == 0
+        assert len(store.full_updates) == 1
+        assert store.by_name()["app_alpha"]["description"] == "Updated alpha desc"
+        assert store.by_name()["app_alpha"]["params"] == {"temperature": 0.7, "layer_contrast": 0.75}
+
+        # 4. Subsequent --check with the same manifest/flags is unchanged -> exit 0!
         out = io.StringIO()
         rc = cli.main(
             [
                 "presets",
                 "sync",
-                str(manifest),
+                str(manifest_desc),
                 "--only",
                 "alpha",
                 "--insert-md",
@@ -392,22 +428,30 @@ class TestPresetSyncCLI:
 
         bdir = bundled_presets_dir()
         entries = load_sync_entries([bdir])
-        assert len(entries) >= 13
+        assert len(entries) == 12
         names = {e.target_name for e in entries}
-        assert {
-            "normal",
-            "fast-direct",
-            "precise-code",
-            "creative-dola",
-            "creative-plotted-noir",
-            "creative-razor-voice",
-            "creative-storyteller-fast",
-            "loom-multiverse-weird",
-        }.issubset(names)
+        assert names == {
+            "vendor-default",
+            "precise-code-json",
+            "vision-extract-direct",
+            "fast-direct-chat",
+            "reasoned-concise",
+            "creative-polished-fast",
+            "creative-storyteller-capped",
+            "creative-anti-cliche-xtc",
+            "creative-dola-voice",
+            "ideation-brainstorm",
+            "loom-vivid-branch",
+            "loom-wild-exploratory",
+        }
         # Repo privacy guard: bundled presets must NEVER carry extracted system prompts.
         for e in entries:
             assert e.system_prompt is None, f"Bundled preset {e.target_name!r} must not carry a system_prompt"
-            assert e.params, f"Bundled preset {e.target_name!r} must declare sampler params"
+            assert e.description, f"Bundled preset {e.target_name!r} must declare a description"
+            if e.target_name == "vendor-default":
+                assert e.params == {}, "vendor-default must stay empty-params reset"
+            else:
+                assert e.params, f"Bundled preset {e.target_name!r} must declare sampler params"
 
         db_path = tmp_path / "fresh.db"
         out = io.StringIO()
@@ -420,6 +464,9 @@ class TestPresetSyncCLI:
         sql_store = cli._SQLitePresetStore(db_path)
         saved = sql_store.list_presets()
         assert {r["name"] for r in saved} == names
+        by_name = {r["name"]: r for r in saved}
+        assert by_name["creative-anti-cliche-xtc"]["description"]
+        assert by_name["vendor-default"]["kind"] == "sampler"
 
         # --pull into --bundled is refused cleanly
         err = io.StringIO()

@@ -310,6 +310,9 @@ _PAYLOAD_KEY_MAP = (
     ("top_p", "top_p"),
     ("top_k", "top_k"),
     ("min_p", "min_p"),
+    ("top_n_sigma", "top_n_sigma"),
+    ("xtc_probability", "xtc_probability"),
+    ("xtc_threshold", "xtc_threshold"),
     ("repetition_penalty", "repeat_penalty"),
     # The penalty window. No floor sets it, so it goes out only when a layer
     # does; llama.cpp's window counts the prompt's tail too (see

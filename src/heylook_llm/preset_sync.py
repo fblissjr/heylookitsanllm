@@ -123,6 +123,9 @@ class SyncAction:
     old_tags: tuple[str, ...] = ()
     new_tags: tuple[str, ...] = ()
     update_tags: bool = False
+    old_description: str | None = None
+    new_description: str | None = None
+    update_description: bool = False
     update_media: bool = False
     media_changed: bool = False
     remote_prompt_sha256: str | None = None
@@ -547,6 +550,7 @@ def _load_direct_file_entries(
                         target_name=format_target_name(rec.name, prefix),
                         system_prompt=prompt_text,
                         params=dict(rec.params),
+                        description=rec.description or "",
                         source_path=None,
                         source_label=f"{f.name}:{rec.name}",
                         source_kind="zip",
@@ -595,6 +599,7 @@ def _load_direct_file_entries(
                 system_prompt=prompt_text,
                 params=dict(rec.params),
                 group=group,
+                description=rec.description or "",
                 source_path=f.resolve(),
                 source_label=str(f),
                 source_kind="json" if is_json else ("frontmatter_md" if has_fm else "raw_md"),
@@ -792,17 +797,21 @@ def plan_preset_sync(
         raw_old_comp = (remote or {}).get("composition")
         old_comp: tuple[str, ...] | None = tuple(raw_old_comp) if raw_old_comp else None
         old_tags: tuple[str, ...] = tuple((remote or {}).get("tags") or ())
+        raw_old_desc = (remote or {}).get("description")
+        old_desc: str | None = (str(raw_old_desc).strip() or None) if raw_old_desc else None
 
         new_sys = normalize_prompt(entry.system_prompt)
         new_sha = compute_prompt_sha256(new_sys)
         entry_updates_params = bool(
             reset_params or (sync_params and (entry.has_explicit_params or bool(entry.params)))
         )
+        entry_desc = (entry.description.strip() or None) if isinstance(entry.description, str) else None
         if remote is None:
             new_params = dict(entry.params)
             new_mode = entry.prompt_mode or "replace"
             new_comp: tuple[str, ...] | None = entry.composition if entry.composition else None
             new_tags: tuple[str, ...] = tuple(entry.tags) if entry.tags else ()
+            new_desc: str | None = entry_desc
         else:
             new_params = dict(entry.params) if entry_updates_params else dict(old_params)
             new_mode = entry.prompt_mode if entry.prompt_mode is not None else old_mode
@@ -814,6 +823,7 @@ def plan_preset_sync(
                 new_tags = old_tags
             else:
                 new_tags = tuple(entry.tags)
+            new_desc = entry_desc if entry_desc is not None else old_desc
 
         if remote is None:
             prompt_diff = tuple(
@@ -854,6 +864,9 @@ def plan_preset_sync(
                     old_tags=(),
                     new_tags=new_tags,
                     update_tags=bool(new_tags),
+                    old_description=None,
+                    new_description=new_desc,
+                    update_description=new_desc is not None,
                     update_media=entry.system_media is not None,
                     media_changed=bool(entry.system_media),
                     remote_prompt_sha256=None,
@@ -879,6 +892,7 @@ def plan_preset_sync(
             prompt_mode=new_mode,
             composition=new_comp,
             tags=new_tags,
+            description=new_desc,
         )
         changed, p_diffs, prompt_changed, prompt_diff = diff_preset(remote, probe_rec)
         media_changed = (
@@ -888,6 +902,7 @@ def plan_preset_sync(
         mode_changed = old_mode != new_mode
         comp_changed = old_comp != new_comp
         tags_changed = old_tags != new_tags
+        desc_changed = old_desc != new_desc
 
         if not changed:
             if stamp_external_key is not None:
@@ -926,6 +941,9 @@ def plan_preset_sync(
                 old_tags=old_tags,
                 new_tags=new_tags,
                 update_tags=tags_changed,
+                old_description=old_desc,
+                new_description=new_desc,
+                update_description=desc_changed,
                 update_media=media_changed,
                 media_changed=media_changed,
                 remote_prompt_sha256=old_sha,
@@ -1083,6 +1101,7 @@ def apply_preset_pull(actions: Sequence[PullAction]) -> int:
                 prompt_mode=act.entry.prompt_mode or "replace",
                 composition=act.entry.composition,
                 tags=act.entry.tags or (),
+                description=act.entry.description or None,
             )
             fp.write_text(serialize_preset_json(rec), encoding="utf-8")
         elif act.entry.source_kind == "frontmatter_md":
@@ -1095,6 +1114,7 @@ def apply_preset_pull(actions: Sequence[PullAction]) -> int:
                 prompt_mode=act.entry.prompt_mode or "replace",
                 composition=act.entry.composition,
                 tags=act.entry.tags or (),
+                description=act.entry.description or None,
             )
             fp.write_text(serialize_preset_markdown(rec), encoding="utf-8")
         else:

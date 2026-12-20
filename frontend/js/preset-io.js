@@ -25,9 +25,10 @@ export function derivePresetKind(p) {
   const hasText = Boolean(p?.system_prompt);
   const hasMedia = Boolean(p?.system_media?.length);
   const hasParams = Object.keys(p?.params ?? {}).length > 0;
+  const isReset = Array.isArray(p?.tags) && p.tags.includes('reset');
   if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasText) return 'addon';
   if (!hasText && hasMedia && !hasParams) return 'media';
-  if (!hasText && !hasMedia && hasParams) return 'sampler';
+  if (!hasText && !hasMedia && (hasParams || isReset)) return 'sampler';
   if ((hasText || hasMedia) && hasParams) return 'bundle';
   return 'base';
 }
@@ -215,9 +216,12 @@ export function diffPreset(existing, incoming) {
   const compositionChanged = oldComp !== newComp;
   const tagsChanged = incoming.tags !== undefined
     && JSON.stringify(existing.tags ?? []) !== JSON.stringify(incoming.tags ?? []);
+  const normDesc = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const descriptionChanged = incoming.description !== undefined
+    && normDesc(existing.description) !== normDesc(incoming.description);
 
   return {
-    changed: paramDiffs.length > 0 || promptChanged || mediaChanged || promptModeChanged || compositionChanged || tagsChanged,
+    changed: paramDiffs.length > 0 || promptChanged || mediaChanged || promptModeChanged || compositionChanged || tagsChanged || descriptionChanged,
     paramDiffs,
     promptChanged,
     promptDiff,
@@ -225,6 +229,7 @@ export function diffPreset(existing, incoming) {
     promptModeChanged,
     compositionChanged,
     tagsChanged,
+    descriptionChanged,
   };
 }
 
@@ -249,6 +254,7 @@ export function planImport(incomingList, existingPresets) {
         promptModeChanged: false,
         compositionChanged: false,
         tagsChanged: false,
+        descriptionChanged: false,
       };
     }
     const diff = diffPreset(existing, incoming);

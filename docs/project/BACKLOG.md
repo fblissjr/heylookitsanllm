@@ -13,6 +13,7 @@ Parked designs, upstream watches, and lower-priority follow-ups (not read at ses
 - [ ] **Extreme-context full-attention KV compression & mid-session media-shard eviction (parked after `v2.0.547`).** `Affine4`/`Affine8` or deferred-Hadamard KV compression for full-attention layers and releasable media shards are deferred until `128k+` full-attention KV bandwidth or tight-RAM hosts justify the lifecycle complexity; `models/gemma4/dspark.py` stays ready if a 31B DSpark drafter ships.
 - [ ] **Multi-model `APC_MEMORY_SHARE` budgeting (`v2.0.252`).** Moot at default `max_loaded_models = 1`. Above `1`, each loaded MLX model currently claims its own `APC_MEMORY_SHARE`; divide share by `max_loaded_models` or clear idle stores before load if `> 1` becomes common.
 - [ ] **Streaming battery / paint-cost instrumentation (`paint_cost.mjs`).** Port `git show 310c7ac4:tests/e2e/paint_cost.mjs` onto `tests/e2e/lib/cdp.mjs` only if real-phone battery/heat telemetry justifies refactoring thinking-trace DOM growth or streaming-tail sanitization.
+- [ ] **Deferred sampler & template enhancements (`template-sampling-diversity.md` closeout, `v2.0.555`).** Host-token Z-algorithm `DRY` penalty, `Adaptive-P` (remembering `llama-server`'s `common/sampling.cpp` silently skips greedy fallback at `temp == 0.0` when `"adaptive_p"` is in `"samplers"`), Muse `to=commentary` routing metadata, and non-comment direct-variant chat-template metadata.
 
 ## Open Follow-Ups
 

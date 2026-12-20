@@ -538,6 +538,7 @@ class DFlashSession:
         penalty_processors: Optional[list[Any]] = None,
         gen_history: Optional[list[int]] = None,
         prefiller: DFlashPrefiller,
+        phase_session: Any = None,
     ) -> None:
         from .speculative_verify import _SpeculativeSamplerRNG
 
@@ -548,6 +549,7 @@ class DFlashSession:
         self.target_layer_ids = list(prefiller.target_layer_ids)
         self.cache = prompt_cache
         self.sampler = sampler
+        self.phase_session = phase_session
         self.dtype = token_dtype
         self.greedy = bool(greedy)
         self.penalty_processors = list(penalty_processors or [])
@@ -712,6 +714,13 @@ class DFlashSession:
         logits_2d = logits[0] if logits.ndim == 3 and logits.shape[0] == 1 else logits
         logits_2d = logits_2d[:total_t]
 
+        reply_row_mask = None
+        if self.phase_session is not None and bool(getattr(self.sampler, "_heylook_uses_xtc", False)):
+            draft_list = [int(tok) for tok in proposals[0].tolist()] if n_draft > 0 else []
+            reply_row_mask = mx.array(
+                self.phase_session.reply_mask_for_draft(draft_list), dtype=mx.bool_
+            )[:, None]
+
         return verify_speculative_round(
             logits_2d,
             proposals,
@@ -725,6 +734,7 @@ class DFlashSession:
             use_block_verify=self._use_block_verify,
             budget=budget,
             base_position=base_position,
+            reply_row_mask=reply_row_mask,
         )
 
     def step(
@@ -755,9 +765,20 @@ class DFlashSession:
                 q_probs = None
                 verify_input = mx.array([[prev_bonus]], dtype=self.dtype)
             else:
-                proposals, q_probs = self.rng.draft_tokens(
-                    self._draft_block, prev_bonus, block_size
+                use_xtc_phase = self.phase_session is not None and bool(
+                    getattr(self.sampler, "_heylook_uses_xtc", False)
                 )
+                if use_xtc_phase:
+                    self.sampler._heylook_reply_row_mask = mx.array(
+                        [[not self.phase_session.in_thinking]], dtype=mx.bool_
+                    )
+                try:
+                    proposals, q_probs = self.rng.draft_tokens(
+                        self._draft_block, prev_bonus, block_size
+                    )
+                finally:
+                    if use_xtc_phase:
+                        self.sampler._heylook_reply_row_mask = None
                 if isinstance(q_probs, SparseDraftProbs):
                     mx.async_eval(q_probs.indices, q_probs.probs)
                 verify_input = mx.concatenate(

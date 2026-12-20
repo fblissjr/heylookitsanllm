@@ -96,36 +96,158 @@ class ChatRequest(BaseModel):
     messages: List[ChatMessage]
     temperature: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
-        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "temperature", "depends_on": None}},
+        description="Scales raw logits before truncation (0.0 = deterministic greedy).",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "temperature", "depends_on": None,
+            "help": {
+                "summary": "Scales randomness before truncation (0 = deterministic greedy).",
+                "when_to_use": "0-0.2 for OCR, JSON, and code; 1.0-1.35 for fiction paired with min_p.",
+                "watch_out": "Raising past 1.1 without min_p or top_n_sigma causes tail gibberish.",
+                "sweet_spot": {"code": "0.0-0.2", "general": "0.6-1.0", "creative": "1.0-1.35"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
     )
     top_p: Optional[float] = Field(
         default=None, ge=0.0, le=1.0,
-        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "top_p", "depends_on": None}},
+        description="Nucleus sampling mass cutoff after temperature scaling (1.0 = off).",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "top_p", "depends_on": None,
+            "help": {
+                "summary": "Keeps the top tokens summing to p probability mass.",
+                "when_to_use": "0.90-0.95 for general or code; set to 1.0 when using min_p alone.",
+                "watch_out": "Low top_p flattens creative tone even at high temperature.",
+                "sweet_spot": {"code": "0.85-0.95", "general": "0.95", "creative": "0.98-1.0"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
     )
     top_k: Optional[int] = Field(
         default=None, ge=0,
-        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "top_k", "depends_on": None}},
+        description="Hard rank cap on surviving candidate tokens (0 = off).",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "top_k", "depends_on": None,
+            "help": {
+                "summary": "Hard cap on how many top candidate tokens can be sampled (0 = off).",
+                "when_to_use": "20 for tight code/extraction; 0 to let min_p breathe on creative prose.",
+                "watch_out": "Many vendor configs ship top_k: 20, which clips candidates before min_p can widen.",
+                "sweet_spot": {"code": "20-40", "general": "0 or vendor", "creative": "0"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
     )
     min_p: Optional[float] = Field(
         default=None, ge=0.0, le=1.0,
-        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "min_p", "depends_on": None}},
+        description="Adaptive cutoff relative to the top token's probability (0.0 = off).",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "min_p", "depends_on": None,
+            "help": {
+                "summary": "Adaptive cutoff relative to the top token's confidence.",
+                "when_to_use": "0.04-0.07 (with top_p: 1.0, top_k: 0) as the primary coherence guard at temp >= 1.0.",
+                "watch_out": "A small top_k (like 20) clips candidates before min_p can widen.",
+                "sweet_spot": {"code": "0.0", "general": "0.0-0.05", "creative": "0.04-0.08"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
+    )
+    top_n_sigma: Optional[float] = Field(
+        default=None, ge=-1.0, le=10.0,
+        description="Logit-space outlier cutoff dropping finite logits below max - n * std (<= 0.0 = off).",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "top_n_sigma", "depends_on": None,
+            "help": {
+                "summary": "Drops outlier tail logits more than n standard deviations below the top logit.",
+                "when_to_use": "1.8-2.2 to stabilize high temperature (1.15+) or 4-bit models without distorting confident picks.",
+                "watch_out": "Values below 1.2 make prose overly safe; <= 0 disables it.",
+                "sweet_spot": {"code": "0.0", "general": "2.0-2.5", "creative": "1.8-2.5"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
+    )
+    xtc_probability: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Exclude Top Choices anti-cliche strength (0.0 = off). Deterministic expectation-averaged SS_XTC on MLX (reply-only, lossless drafting); coin-flip XTC on GGUF.",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "xtc_probability", "depends_on": None,
+            "help": {
+                "summary": "Softly downweights the most predictable phrasing choices to cut AI cliches.",
+                "when_to_use": "0.5-0.7 (threshold 0.10) for fresh creative voice at full speculative speed.",
+                "watch_out": "Keep off (0.0) for code, math, OCR, and strict JSON.",
+                "sweet_spot": {"code": "0.0", "general": "0.0", "creative": "0.5-0.7"},
+                "badges": ["drafting_lossless", "cache_preserved", "reply_only", "mlx_det_gguf_coin"],
+            },
+        }},
+    )
+    xtc_threshold: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Minimum probability required for tokens to qualify for XTC suppression (> 0.5 is a no-op; default 0.10).",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "xtc_threshold", "depends_on": {"xtc_probability": ">0"},
+            "help": {
+                "summary": "Probability threshold above which tokens compete as predictable XTC targets.",
+                "when_to_use": "0.08-0.12 alongside xtc_probability 0.5-0.7.",
+                "watch_out": "Values above 0.5 are a mathematical no-op because at most one token can exceed 0.5.",
+                "sweet_spot": {"code": "0.10", "general": "0.10", "creative": "0.08-0.12"},
+                "badges": ["drafting_lossless", "cache_preserved", "reply_only", "mlx_det_gguf_coin"],
+            },
+        }},
     )
     repetition_penalty: Optional[float] = Field(
         default=None, ge=0.1, le=2.0,
-        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "repetition_penalty", "depends_on": None}},
+        description="Multiplicative penalty on recently seen tokens (1.0 = off).",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "repetition_penalty", "depends_on": None,
+            "help": {
+                "summary": "Multiplicative penalty on recently repeated tokens (1.0 = off).",
+                "when_to_use": "Leave at 1.0 for chat, code, and thinking; prefer presence_penalty or XTC instead.",
+                "watch_out": "Values above 1.05 corrupt Markdown, JSON, and closing thinking tags. On GGUF, it scans the prompt tail too.",
+                "sweet_spot": {"code": "1.0", "general": "1.0", "creative": "1.0"},
+                "badges": ["drafting_verify_hook", "cache_preserved", "gguf_prompt_tail"],
+            },
+        }},
     )
     repetition_context_size: Optional[int] = Field(
         default=None, ge=1,
-        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "repetition_context_size", "depends_on": None}},
+        description="Token lookback window for repetition and presence penalties.",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "repetition_context_size", "depends_on": None,
+            "help": {
+                "summary": "How many recent tokens the repetition and presence penalties inspect.",
+                "when_to_use": "64-128 for normal prose; up to 256 for long-form anti-echo.",
+                "watch_out": "Large windows penalize character names and recurring terminology. On GGUF, it scans the prompt tail too.",
+                "sweet_spot": {"code": "64", "general": "64", "creative": "64-256"},
+                "badges": ["drafting_verify_hook", "cache_preserved", "gguf_prompt_tail"],
+            },
+        }},
     )
     max_tokens: Optional[int] = Field(
         default=None, gt=0,
-        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "max_tokens", "depends_on": None}},
+        description="Maximum generated tokens for the turn, including thinking tokens.",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "max_tokens", "depends_on": None,
+            "help": {
+                "summary": "Maximum tokens generated this turn, including thinking tokens.",
+                "when_to_use": "Set well above thinking_budget_tokens so answers are not cut off mid-thought.",
+                "watch_out": "Short caps truncate thinking turns before the visible reply begins.",
+                "sweet_spot": {"code": "task-sized", "general": "16384", "creative": "2048-16384"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
     )
     stream: bool = False
     seed: Optional[int] = Field(
         default=None, ge=0, le=SEED_MAX,
-        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "seed", "depends_on": None, "request_only": True}},
+        description="Fixed sampling seed (0 to 4294967294) for deterministic replay.",
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "seed", "depends_on": None, "request_only": True,
+            "help": {
+                "summary": "Fixes the random seed for repeatable sampling and A/B comparisons.",
+                "when_to_use": "Leave blank normally; set an integer when comparing prompt or preset tweaks.",
+                "watch_out": "MoE tie-breaks can still shift slightly across changed prefill chunk sizes.",
+                "sweet_spot": {"code": "unset", "general": "unset", "creative": "unset / A-B int"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
     )
     # The batch-processing knobs (processing_mode & co.) and the server-side
     # image-resize knobs (resize_max & co.) left with the OpenAI chat route
@@ -136,7 +258,16 @@ class ChatRequest(BaseModel):
     enable_thinking: Optional[bool] = Field(
         default=None,
         description="Enable thinking mode for Qwen3 models",
-        json_schema_extra={"sampler": {"capability": "thinking", "providers": None, "wire_target": "thinking.type", "depends_on": None}},
+        json_schema_extra={"sampler": {
+            "capability": "thinking", "providers": None, "wire_target": "thinking.type", "depends_on": None,
+            "help": {
+                "summary": "Toggles internal reasoning blocks before the visible reply.",
+                "when_to_use": "Off for fast prose, extraction, and strict JSON; on for multi-step reasoning or plotting.",
+                "watch_out": "Active reasoning consumes max_tokens and adds latency before the first reply token.",
+                "sweet_spot": {"code": "true / false (OCR)", "general": "model default", "creative": "false / capped"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
     )
     # Depth of thinking: a chat-template variable like enable_thinking, not a
     # sampler knob. The value is the model's own spelling
@@ -147,18 +278,36 @@ class ChatRequest(BaseModel):
         description="Thinking depth, in the model's own template spelling "
                     "(engine.thinking.depth.values). Absent = the template's "
                     "own default.",
-        json_schema_extra={"sampler": {"capability": "reasoning_effort", "providers": None, "wire_target": "reasoning_effort", "depends_on": None}},
+        json_schema_extra={"sampler": {
+            "capability": "reasoning_effort", "providers": None, "wire_target": "reasoning_effort", "depends_on": None,
+            "help": {
+                "summary": "Picks the model template's native reasoning depth level.",
+                "when_to_use": "low for everyday planning; high/xhigh only for hard math or debugging.",
+                "watch_out": "Switching depth mid-thread re-prefills the cache on templates that place depth in the system header.",
+                "sweet_spot": {"code": "high", "general": "low / medium", "creative": "off / low"},
+                "badges": ["drafting_lossless", "cache_changes_prefix"],
+            },
+        }},
     )
     preserve_thinking: Optional[bool] = Field(
         default=None,
         description="Whether multi-turn chat templates replay prior assistant "
                     "thinking/reasoning blocks. Absent = the template's own default.",
-        json_schema_extra={"sampler": {"capability": "preserve_thinking", "providers": None, "wire_target": "preserve_thinking", "depends_on": None}},
+        json_schema_extra={"sampler": {
+            "capability": "preserve_thinking", "providers": None, "wire_target": "preserve_thinking", "depends_on": None,
+            "help": {
+                "summary": "Replays earlier turns' thinking blocks inside multi-turn prompts.",
+                "when_to_use": "on for iterative proofs or debugging; off for long creative chats to save context and reduce drift.",
+                "watch_out": "Changing it mid-thread re-renders prior assistant turns (system prefix stays cached).",
+                "sweet_spot": {"code": "false / auto", "general": "false", "creative": "false"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
     )
 
     # A hard cap on thinking tokens (plan W7). Enforced by the ENGINE, not by
     # the template: llama-server's per-request `reasoning_budget_tokens`, and
-    # on MLX mlx-vlm's ThinkingBudgetCriteria, which forces the block closed
+    # on MLX GracefulThinkingBudgetCriteria, which forces the block closed
     # once the count is passed. Absent = no cap. Ignored when thinking is off.
     # Offered only where the engine can close the model's thinking format
     # (the `thinking_budget` capability).
@@ -166,12 +315,20 @@ class ChatRequest(BaseModel):
         default=None, ge=0,
         description="Hard cap on thinking tokens: past it the block is forced "
                     "closed and the reply continues. On MLX the token that "
-                    "crosses the cap is still emitted (mlx-vlm's rule), so the "
-                    "block can hold this many plus one before the close. "
-                    "A cap, not a quality-neutral setting. Absent = model "
-                    "default (or no cap); 0 = explicit uncap overriding any "
-                    "model-level default.",
-        json_schema_extra={"sampler": {"capability": "thinking_budget", "providers": None, "wire_target": "thinking.budget_tokens", "depends_on": {"enable_thinking": True}}},
+                    "crosses the cap is still emitted (budgets >= 32 close "
+                    "gracefully in the final 15%). A cap, not a quality-neutral "
+                    "setting. Absent = model default (or no cap); 0 = explicit "
+                    "uncap overriding any model-level default.",
+        json_schema_extra={"sampler": {
+            "capability": "thinking_budget", "providers": None, "wire_target": "thinking.budget_tokens", "depends_on": {"enable_thinking": True},
+            "help": {
+                "summary": "Caps internal thinking tokens and forces a clean close into the reply (0 = no cap).",
+                "when_to_use": "256-512 for quick beat-planning without runaway scratchpads.",
+                "watch_out": "On GGUF, Muse/Harmony channel-hop templates return 400.",
+                "sweet_spot": {"code": "0 / 2048+", "general": "256-512", "creative": "256-384"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
     )
     thinking_loop_guard: Optional[ThinkingLoopGuard] = Field(
         default=None,
@@ -180,14 +337,32 @@ class ChatRequest(BaseModel):
                     "runaway repetition after 512 thinking tokens; `'strict'` trips earlier "
                     "(256 tokens) and forces the thinking block closed cleanly so the reply "
                     "continues. `'off'` explicitly disables any model-level default.",
-        json_schema_extra={"sampler": {"capability": "thinking_loop_guard", "providers": ["mlx"], "wire_target": "thinking_loop_guard", "depends_on": {"enable_thinking": True}}},
+        json_schema_extra={"sampler": {
+            "capability": "thinking_loop_guard", "providers": ["mlx"], "wire_target": "thinking_loop_guard", "depends_on": {"enable_thinking": True},
+            "help": {
+                "summary": "Detects repeating n-gram loops inside thinking and closes cleanly so the answer proceeds.",
+                "when_to_use": "standard on any thinking-enabled run; strict for loop-prone models.",
+                "watch_out": "MLX-only; strict may trim legitimate repetitive checklist thinking.",
+                "sweet_spot": {"code": "standard", "general": "standard", "creative": "standard / strict"},
+                "badges": ["drafting_lossless", "cache_preserved", "mlx_only"],
+            },
+        }},
     )
 
     # Additional sampler parameters
     presence_penalty: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
         description="Reduce repetition (0-2). Off unless a request or the model's own file sets it (the thinking overlay that applied 1.5 was removed in v2.0.32).",
-        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "presence_penalty", "depends_on": None}},
+        json_schema_extra={"sampler": {
+            "capability": None, "providers": None, "wire_target": "presence_penalty", "depends_on": None,
+            "help": {
+                "summary": "Flat one-time penalty for any token already used in the lookback window.",
+                "when_to_use": "0.3-0.5 for non-thinking prose; 0.0 for code, JSON, and thinking turns.",
+                "watch_out": "On Qwen thinking models, values > 0.1 trigger loops. On GGUF, it scans the prompt tail too.",
+                "sweet_spot": {"code": "0.0", "general": "0.0-0.2", "creative": "0.3-0.6"},
+                "badges": ["drafting_verify_hook", "cache_preserved", "gguf_prompt_tail"],
+            },
+        }},
     )
     layer_contrast: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
@@ -198,7 +373,16 @@ class ChatRequest(BaseModel):
                     "layer on visible output tokens using adaptive plausibility-floored "
                     "weighting; disables speculative drafting while active. Refused with 400 "
                     "on models that do not support it.",
-        json_schema_extra={"sampler": {"capability": "layer_contrast", "providers": ["mlx"], "wire_target": "layer_contrast", "depends_on": None}},
+        json_schema_extra={"sampler": {
+            "capability": "layer_contrast", "providers": ["mlx"], "wire_target": "layer_contrast", "depends_on": None,
+            "help": {
+                "summary": "Contrasts final vs. middle transformer layers (DoLa) to sharpen voice and reduce cliches.",
+                "when_to_use": "0.6-1.0 when you want strong voice and do not mind turning off drafting.",
+                "watch_out": "MLX-only; disables speculative decoding. Keep temp <= 1.05 above 1.1.",
+                "sweet_spot": {"code": "0.0", "general": "0.5-1.0", "creative": "0.85-1.2"},
+                "badges": ["drafting_disables", "cache_preserved", "reply_only", "mlx_only"],
+            },
+        }},
     )
 
     # OpenAI-format function tools and tool_choice policy (converted from
@@ -587,6 +771,18 @@ class MLXModelConfig(BaseModel):
             "uncached suffix, an image request only the reply. gguf differs by "
             "engine design: llama.cpp also counts the tail of the prompt."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    top_n_sigma: Optional[float] = Field(
+        default=None, ge=-1.0, le=10.0,
+        description="Per-model default Top-NSigma logit cutoff (<= 0.0 or unset = off).",
+        json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
+    xtc_probability: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Per-model default deterministic reply-only SS_XTC probability (0.0 or unset = off).",
+        json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
+    xtc_threshold: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Per-model default SS_XTC probability threshold (default 0.10; > 0.5 is a no-op).",
+        json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
     layer_contrast: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
         description=(
@@ -1667,6 +1863,18 @@ class GGUFModelConfig(BaseModel):
             "the same value is not equivalent to MLX, which counts only the "
             "reply."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    top_n_sigma: Optional[float] = Field(
+        default=None, ge=-1.0, le=10.0,
+        description="Per-model default Top-NSigma logit cutoff (<= 0.0 or unset = off).",
+        json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
+    xtc_probability: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Per-model default XTC probability forwarded to llama-server (0.0 or unset = off).",
+        json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
+    xtc_threshold: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Per-model default XTC threshold forwarded to llama-server (default 0.10; > 0.5 is a no-op).",
+        json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
     # Model-level default thinking DEPTH, mirroring the MLX config's field of
     # the same name.
     reasoning_effort: Optional[ThinkingDepth] = Field(

@@ -179,7 +179,8 @@ class TestRequestSchemaParity:
         )
 
         expected_effective = {
-            "temperature", "top_p", "top_k", "min_p", "max_tokens",
+            "temperature", "top_p", "top_k", "min_p", "top_n_sigma",
+            "xtc_probability", "xtc_threshold", "max_tokens",
             "repetition_penalty", "repetition_context_size", "presence_penalty",
             "enable_thinking", "preserve_thinking", "reasoning_effort", "thinking_budget_tokens",
             "thinking_loop_guard", "layer_contrast",
@@ -239,3 +240,19 @@ class TestRequestSchemaParity:
                         f"{k}: widget max {w_max} >= server exclusive_max {spec['exclusive_max']}"
                     )
         assert not bound_mismatches, "PARAM_META widget bounds outside ChatRequest:\n" + "\n".join(bound_mismatches)
+
+    def test_every_sampler_field_carries_valid_help_metadata(self):
+        from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS, VALID_HELP_BADGES, build_sampler_schema
+
+        schema = build_sampler_schema()
+        assert set(schema.keys()) == set(REQUEST_SAMPLER_FIELDS)
+        for key in REQUEST_SAMPLER_FIELDS:
+            help_meta = schema[key].get("help")
+            assert isinstance(help_meta, dict), f"{key} missing help dict"
+            assert isinstance(help_meta.get("summary"), str) and help_meta["summary"].strip(), key
+            assert isinstance(help_meta.get("watch_out"), str) and help_meta["watch_out"].strip(), key
+            assert isinstance(help_meta.get("sweet_spot"), dict) and help_meta["sweet_spot"], key
+            badges = help_meta.get("badges")
+            assert isinstance(badges, list), key
+            unknown = set(badges) - VALID_HELP_BADGES
+            assert not unknown, f"{key} uses unknown help badges: {sorted(unknown)}"

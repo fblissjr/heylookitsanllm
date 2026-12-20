@@ -82,6 +82,10 @@ _PARAMS_DOC = (
 
 class PresetCreate(BaseModel):
     name: str
+    description: str | None = Field(
+        default=None,
+        description="Optional short user-facing description shown on preset cards and pickers.",
+    )
     system_prompt: str | None = None
     system_media: list[dict] | None = Field(
         default=None,
@@ -115,6 +119,10 @@ class PresetCreate(BaseModel):
 
 class PresetUpdate(BaseModel):
     name: str | None = None
+    description: str | None = Field(
+        default=None,
+        description="Set or clear (`null` / empty string) the preset's description.",
+    )
     system_prompt: str | None = None
     system_media: list[dict] | None = Field(
         default=None,
@@ -147,6 +155,10 @@ class Preset(BaseModel):
     """A stored preset. Mirrors db._preset_row_to_dict."""
     id: str
     name: str
+    description: str | None = Field(
+        default=None,
+        description="Optional short user-facing description of when to use this preset.",
+    )
     system_prompt: str | None = Field(
         default=None,
         description="Null or empty means the preset carries no prompt: applying it "
@@ -213,6 +225,10 @@ class PresetSyncItem(BaseModel):
         description="Optional stable external identifier for rename-safe matching.",
     )
     name: str = Field(min_length=1, description="Preset display name.")
+    description: str | None = Field(
+        default=None,
+        description="Optional short user-facing description (preserved on update when omitted; empty/null clears).",
+    )
     system_prompt: str | None = Field(
         default=None,
         description="System prompt text, or null for settings-only preset.",
@@ -1146,6 +1162,7 @@ async def _run_preset_sync(
                     "op": "create",
                     "kwargs": {
                         "name": out_name,
+                        "description": act.new_description,
                         "system_prompt": act.new_system_prompt,
                         "system_media": list(act.entry.system_media) if act.entry.system_media is not None else None,
                         "params": act.new_params,
@@ -1173,6 +1190,8 @@ async def _run_preset_sync(
                     update_kwargs["composition"] = list(act.new_composition) if act.new_composition else None
                 if act.update_tags:
                     update_kwargs["tags"] = list(act.new_tags) if act.new_tags else []
+                if act.update_description:
+                    update_kwargs["description"] = act.new_description
                 if act.update_media and act.entry.system_media is not None:
                     update_kwargs["system_media"] = list(act.entry.system_media)
                 batch_ops.append({
@@ -1471,6 +1490,7 @@ async def import_presets(
             target_name=rec.name,
             system_prompt=rec.system_prompt,
             params=dict(rec.params),
+            description=rec.description or "",
             source_label=rec.external_key or rec.name,
             has_explicit_params=True,
             external_key=rec.external_key,
@@ -1553,6 +1573,7 @@ async def sync_presets(request: Request, body: PresetSyncRequest):
                 target_name=clean_name,
                 system_prompt=item.system_prompt,
                 params=dict(item.params) if item.params is not None else {},
+                description=(item.description or "").strip(),
                 source_label=ext_key or clean_name,
                 has_explicit_params=has_explicit_params,
                 external_key=ext_key,
@@ -1656,6 +1677,7 @@ async def create_preset(request: Request, body: PresetCreate):
         return await db.create_preset(
             conn,
             name=body.name,
+            description=body.description,
             system_prompt=body.system_prompt,
             system_media=body.system_media,
             params=body.params,

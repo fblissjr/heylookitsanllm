@@ -52,9 +52,24 @@ DEFAULT_MAX_TOKENS = 16384
 KNOBS_OFF = {
     'top_k': 0,
     'min_p': 0.0,
+    'top_n_sigma': 0.0,
+    'xtc_probability': 0.0,
+    'xtc_threshold': 0.10,
     'repetition_penalty': 1.0,
     'presence_penalty': 0.0,
 }
+
+VALID_HELP_BADGES: frozenset[str] = frozenset({
+    'drafting_lossless',
+    'drafting_verify_hook',
+    'drafting_disables',
+    'cache_preserved',
+    'cache_changes_prefix',
+    'reply_only',
+    'mlx_only',
+    'gguf_prompt_tail',
+    'mlx_det_gguf_coin',
+})
 
 GLOBAL_SAMPLER_FLOOR = {
     'temperature': FALLBACK_TEMPERATURE,
@@ -117,11 +132,20 @@ def _derive_sampler_registry() -> tuple[
         raw = extra['sampler']
         providers_raw = raw.get('providers')
         providers = tuple(providers_raw) if providers_raw else None
+        raw_help = raw.get('help')
+        help_copy = None
+        if isinstance(raw_help, dict):
+            help_copy = {
+                **raw_help,
+                'sweet_spot': dict(raw_help['sweet_spot']) if isinstance(raw_help.get('sweet_spot'), dict) else {},
+                'badges': list(raw_help.get('badges') or ()),
+            }
         spec = {
             'capability': raw.get('capability'),
             'providers': providers,
             'wire_target': raw.get('wire_target', name),
             'depends_on': dict(raw['depends_on']) if raw.get('depends_on') else None,
+            'help': help_copy,
         }
         specs[name] = spec
         if raw.get('request_only'):
@@ -197,6 +221,13 @@ def build_sampler_schema() -> dict[str, dict[str, Any]]:
             'depends_on': dict(spec['depends_on']) if spec['depends_on'] else None,
             'description': field.description or '',
         }
+        if spec.get('help') is not None:
+            raw_help = spec['help']
+            entry['help'] = {
+                **raw_help,
+                'sweet_spot': dict(raw_help['sweet_spot']),
+                'badges': list(raw_help['badges']),
+            }
         entry.update(bounds)
         out[key] = entry
     return out

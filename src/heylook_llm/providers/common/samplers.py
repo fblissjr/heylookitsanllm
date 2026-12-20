@@ -79,6 +79,8 @@ def make_logits_processors(
 from .fast_sampling import (
     RequestRNG,
     apply_min_p_logspace,
+    apply_ss_xtc_logprobs,
+    apply_top_n_sigma,
     apply_top_p_dense,
     fused_topk_logprobs,
     nucleus_support,
@@ -325,29 +327,66 @@ def block_verify_sparse(
 
 
 def _apply_presence_penalty(logits: mx.array, tokens: mx.array, penalty: float) -> mx.array:
-    """Apply presence penalty via scatter-count -- zero GPU-CPU syncs.
-
-    Instead of computing unique tokens (which requires knowing the output
-    size, forcing a sync), scatter-count token occurrences into a vocab-
-    sized array, clamp to binary presence, and subtract the penalty.
-    All shapes are determined by vocab_size (fixed per model), so this
-    is fully compilable with no recompilation across decode steps.
-    """
-    # Scatter along the VOCAB axis, whatever leads it. mlx-lm hands a logits
-    # processor ``logits[:, -1, :]`` -- shape ``(1, vocab)`` -- and the
-    # original ``zeros_like(logits).at[tokens]`` scattered along axis 0, whose
-    # size is 1: every token id past 0 was an out-of-bounds GPU write. MLX
-    # does not bounds-check a Metal scatter, so it corrupted memory until a
-    # command buffer faulted mid-generation ("victim of GPU error/recovery")
-    # and poisoned the process; gemma-4-26B on MLX reproduced it on the third
-    # or fourth token of any request carrying a presence penalty (2026-09-04),
-    # which is every thinking-on request through the thinking overlay. A
-    # 1-D presence vector broadcasts over any leading batch axis.
+    """Apply presence penalty via scatter-count -- zero GPU-CPU syncs."""
     vocab = logits.shape[-1]
     counts = mx.zeros((vocab,), dtype=logits.dtype).at[tokens].add(1.0)
-    # Clamp to presence: 1.0 if seen at least once, 0.0 otherwise
     present = mx.minimum(counts, 1.0)
     return logits - penalty * present
+
+
+def apply_presence_penalty_batch(
+    logits: mx.array,
+    per_row_tokens: list[list[int]],
+    penalties: list[float],
+    context_sizes: list[int] | None = None,
+) -> mx.array:
+    """Apply per-row presence penalty to 2D ``(B, V)`` logits with bounds-safe scatter."""
+    batch, vocab = int(logits.shape[0]), int(logits.shape[-1])
+    if batch == 0 or not any(p > 0.0 and toks for p, toks in zip(penalties, per_row_tokens)):
+        return logits
+    out_rows = []
+    for row_i in range(batch):
+        row = logits[row_i : row_i + 1]
+        pen = float(penalties[row_i])
+        toks = per_row_tokens[row_i]
+        if pen > 0.0 and toks:
+            if context_sizes is not None and context_sizes[row_i] > 0:
+                toks = toks[-int(context_sizes[row_i]) :]
+            idx = mx.array(toks, dtype=mx.int32)
+            idx = mx.where((idx >= 0) & (idx < vocab), idx, vocab)
+            counts = mx.zeros((vocab + 1,), dtype=logits.dtype).at[idx].add(1.0)[:vocab]
+            row = row - pen * mx.minimum(counts, 1.0)
+        out_rows.append(row)
+    return mx.concatenate(out_rows, axis=0)
+
+
+def apply_repetition_penalty_batch(
+    logits: mx.array,
+    per_row_tokens: list[list[int]],
+    penalties: list[float],
+    context_sizes: list[int] | None = None,
+) -> mx.array:
+    """Apply per-row multiplicative repetition penalty to 2D ``(B, V)`` logits."""
+    batch, vocab = int(logits.shape[0]), int(logits.shape[-1])
+    if batch == 0 or not any(p not in (0.0, 1.0) and toks for p, toks in zip(penalties, per_row_tokens)):
+        return logits
+    out_rows = []
+    for row_i in range(batch):
+        row = logits[row_i : row_i + 1]
+        pen = float(penalties[row_i])
+        toks = per_row_tokens[row_i]
+        if pen not in (0.0, 1.0) and toks:
+            window = int(context_sizes[row_i]) if (context_sizes is not None and context_sizes[row_i] > 0) else 20
+            toks = toks[-window:]
+            tok_idx = mx.array(toks, dtype=mx.int32)
+            tok_idx = mx.where((tok_idx >= 0) & (tok_idx < vocab), tok_idx, vocab)
+            padded = mx.pad(row, [(0, 0), (0, 1)])
+            selected = padded[:, tok_idx]
+            selected = mx.where(selected < 0, selected * pen, selected / pen)
+            padded[:, tok_idx] = selected
+            row = padded[:, :-1]
+        out_rows.append(row)
+    return mx.concatenate(out_rows, axis=0)
 
 
 def make_presence_penalty_processor(penalty: float):
@@ -377,15 +416,18 @@ def make_presence_penalty_processor(penalty: float):
     return processor
 
 
-def build(params: dict) -> tuple[callable, list[callable]]:
+def build(
+    params: dict,
+    *,
+    protected_mask: mx.array | None = None,
+) -> tuple[callable, list[callable]]:
     """
     Builds and returns a sampler function and a list of logits processors.
 
     Args:
         params: A dictionary of user-provided or default generation parameters.
-            Only the knobs a request or the cascade can set reach here; XTC
-            and logit_bias were passed through until 2026-09-25 although no
-            request field or cascade key could ever set them.
+        protected_mask: Optional 1-D ``(V,)`` boolean array marking tokens
+            protected from ``SS_XTC`` exclusion (EOS, control, newline tokens).
 
     Returns:
         A tuple containing the configured sampler function and list of logits processors.
@@ -397,6 +439,12 @@ def build(params: dict) -> tuple[callable, list[callable]]:
     top_p = float(params.get("top_p", GLOBAL_SAMPLER_FLOOR["top_p"]) or 0.0)
     min_p = float(params.get("min_p", GLOBAL_SAMPLER_FLOOR["min_p"]) or 0.0)
     top_k = int(params.get("top_k", GLOBAL_SAMPLER_FLOOR["top_k"]) or 0)
+    top_n_sigma = float(params.get("top_n_sigma", GLOBAL_SAMPLER_FLOOR["top_n_sigma"]) or 0.0)
+    xtc_prob = float(params.get("xtc_probability", GLOBAL_SAMPLER_FLOOR["xtc_probability"]) or 0.0)
+    raw_xtc_thr = params.get("xtc_threshold", GLOBAL_SAMPLER_FLOOR["xtc_threshold"])
+    xtc_threshold = float(GLOBAL_SAMPLER_FLOOR["xtc_threshold"] if raw_xtc_thr is None else raw_xtc_thr)
+    use_top_n_sigma = top_n_sigma > 0.0
+    use_xtc = xtc_prob > 0.0 and xtc_threshold <= 0.5
 
     if temp <= 0.0:
         sampler = lambda x: mx.argmax(x, axis=-1)
@@ -404,6 +452,8 @@ def build(params: dict) -> tuple[callable, list[callable]]:
         sampler._heylook_seeded = seed is not None
         sampler._heylook_rng = None
         sampler._heylook_mtp_penalties = None
+        sampler._heylook_uses_xtc = False
+        sampler._heylook_reply_row_mask = None
     else:
         eff_temp = clamp_temperature(temp)
         inv_temp = 1.0 / eff_temp
@@ -412,15 +462,26 @@ def build(params: dict) -> tuple[callable, list[callable]]:
         use_top_k = top_k > 0
         min_p_log = mx.log(mx.array(min_p, dtype=mx.float32)) if use_min_p else None
 
-        def _sparse_top_k(x: mx.array):
-            """Exact temp-first top-k/top-p/min-p on only the top ``top_k`` tokens.
+        def _pre_filter(x: mx.array) -> mx.array:
+            return apply_top_n_sigma(x, top_n_sigma) if use_top_n_sigma else x
 
-            Uses the 2-stage chunked Metal top-k + fused logsumexp kernel (with
-            in-register ``inv_temp`` scaling) when eligible, avoiding vocab-wide
-            float32 allocations and sorts. Returns descending ``(idx, vals)``.
-            """
+        def _apply_xtc(vals: mx.array, ids: mx.array | None) -> mx.array:
+            if not use_xtc:
+                return vals
+            return apply_ss_xtc_logprobs(
+                vals,
+                ids,
+                xtc_prob=xtc_prob,
+                xtc_threshold=xtc_threshold,
+                protected_mask=protected_mask,
+                reply_row_mask=getattr(sampler, "_heylook_reply_row_mask", None),
+            )
+
+        def _sparse_top_k(x: mx.array):
+            """Exact temp-first top-k/top-p/min-p/SS_XTC on only the top ``top_k`` tokens."""
+            src = _pre_filter(x)
             sorted_idx, sorted_vals = fused_topk_logprobs(
-                x, top_k, normalize=use_top_p, inv_temp=inv_temp
+                src, top_k, normalize=(use_top_p or use_xtc), inv_temp=inv_temp
             )
             if use_top_p:
                 sorted_probs = mx.exp(sorted_vals)
@@ -435,6 +496,7 @@ def build(params: dict) -> tuple[callable, list[callable]]:
                 sorted_vals = mx.where(
                     sorted_vals < max_lp + min_p_log, -mx.inf, sorted_vals
                 )
+            sorted_vals = _apply_xtc(sorted_vals, sorted_idx)
             return sorted_idx, sorted_vals
 
         def _scale_and_truncate(x: mx.array) -> mx.array:
@@ -442,17 +504,18 @@ def build(params: dict) -> tuple[callable, list[callable]]:
                 sorted_idx, sorted_vals = _sparse_top_k(x)
                 out = mx.full(x.shape, -mx.inf, dtype=mx.float32)
                 return mx.put_along_axis(out, sorted_idx, sorted_vals, axis=-1)
-            scaled = x.astype(mx.float32)
+            scaled = _pre_filter(x).astype(mx.float32)
             if inv_temp != 1.0:
-                scaled = scaled * inv_temp
-            if use_top_p:
-                # Temperature-scaled logprobs before nucleus truncation: high
-                # temp opens the nucleus on peaked logits, and raw logits from
-                # drafters cannot overflow exp() inside apply_top_p_dense.
+                scaled = mx.where(scaled > -mx.inf, scaled * inv_temp, scaled)
+            if use_top_p or use_xtc:
+                # Temperature-scaled logprobs before nucleus / SS_XTC truncation.
                 scaled = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+            if use_top_p:
                 scaled = apply_top_p_dense(scaled, top_p)
             if use_min_p:
                 scaled = apply_min_p_logspace(scaled, min_p)
+            if use_xtc:
+                scaled = _apply_xtc(scaled, None)
             return scaled
 
         def _sparse_spec_probs(logits_or_lp: mx.array, *, already_logprobs: bool = False):
@@ -465,12 +528,7 @@ def build(params: dict) -> tuple[callable, list[callable]]:
         def _sparse_spec_probs_checked(
             logits_or_lp: mx.array, *, already_logprobs: bool = False
         ):
-            """Return ``(ids, probs, masked_lp, exact)`` for sparse speculative verify.
-
-            ``exact`` is ``None`` when unconditionally exact (``top_k > 0``) or a
-            boolean scalar ``mx.array`` for top-512 nucleus support (``top_k == 0,
-            0 < top_p < 1``) so callers check exactness in the same sync as verify.
-            """
+            """Return ``(ids, probs, masked_lp, exact)`` for sparse speculative verify."""
             del already_logprobs
             vocab = int(logits_or_lp.shape[-1])
             if use_top_k and top_k < vocab:
@@ -478,10 +536,14 @@ def build(params: dict) -> tuple[callable, list[callable]]:
                 return sorted_idx, mx.softmax(sorted_vals, axis=-1), sorted_vals, None
             if nucleus_support_eligible(vocab, top_k=top_k, top_p=top_p):
                 return nucleus_support(
-                    logits_or_lp,
+                    _pre_filter(logits_or_lp),
                     top_p=top_p,
                     inv_temp=inv_temp,
                     min_p_log=min_p_log,
+                    xtc_prob=xtc_prob if use_xtc else 0.0,
+                    xtc_threshold=xtc_threshold,
+                    protected_mask=protected_mask,
+                    reply_row_mask=getattr(sampler, "_heylook_reply_row_mask", None),
                 )
             return None
 
@@ -530,6 +592,8 @@ def build(params: dict) -> tuple[callable, list[callable]]:
         sampler._heylook_pending_draft = None
         sampler._heylook_captured_q = None
         sampler._heylook_mtp_penalties = None
+        sampler._heylook_uses_xtc = use_xtc
+        sampler._heylook_reply_row_mask = None
         sampler._heylook_spec_probs = _spec_probs
         if use_top_k:
             sampler._heylook_sparse_spec_probs = _sparse_spec_probs

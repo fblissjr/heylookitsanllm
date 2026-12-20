@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from typing import Optional
+from typing import Any, Optional
 
 import mlx.core as mx
 
@@ -48,7 +48,7 @@ _TOPK_STAGE1_SOURCE = """
     uint base = row * uint(V) + blk * 128u;
     uint rem = uint(V) - blk * 128u;
     uint lim = rem < 128u ? rem : 128u;
-    float inv_t = (SCALE_LOGITS != 0) ? inv_temp[0] : 1.0f;
+    float inv_t = (SCALE_LOGITS != 0) ? inv_temp[row] : 1.0f;
 
     float r0 = (lane < lim) ? float(logits[base + lane]) : -INFINITY;
     float r1 = (lane + 32u < lim) ? float(logits[base + lane + 32u]) : -INFINITY;
@@ -90,7 +90,7 @@ _TOPK_STAGE2_SOURCE = """
     uint row = threadgroup_position_in_grid.y;
     uint n_blk = (uint(V) + 127u) >> 7;
     uint row_blk_base = row * n_blk;
-    float inv_t = (SCALE_LOGITS != 0) ? inv_temp[0] : 1.0f;
+    float inv_t = (SCALE_LOGITS != 0) ? inv_temp[row] : 1.0f;
 
     threadgroup float tg_val[2][8];
     threadgroup int tg_idx[2][8];
@@ -350,21 +350,37 @@ def _chunked_top_k(values: mx.array, k: int, chunk: int) -> mx.array:
     return (picked * chunk + pick % chunk).reshape(*lead, k)
 
 
+def _normalize_inv_temp(inv_temp: float | mx.array, rows: int) -> tuple[mx.array, int]:
+    """Return ``((rows,) float32 inv_temp, scale_flag)`` for Metal top-k."""
+    if isinstance(inv_temp, mx.array):
+        arr = inv_temp.astype(mx.float32).reshape(-1)
+        if int(arr.size) == 1:
+            arr = mx.broadcast_to(arr, (rows,))
+        elif int(arr.size) != rows:
+            raise ValueError(f"inv_temp length {int(arr.size)} does not match rows {rows}")
+        return mx.contiguous(arr), 1
+    scalar = float(inv_temp)
+    scale_flag = 1 if scalar != 1.0 else 0
+    return mx.full((rows,), scalar, dtype=mx.float32), scale_flag
+
+
 def fused_topk_logprobs(
     values: mx.array,
     k: int,
     *,
     normalize: bool = True,
-    inv_temp: float = 1.0,
+    inv_temp: float | mx.array = 1.0,
 ) -> tuple[mx.array, mx.array]:
     """Return descending top-``k`` ``(ids, vals)`` in float32 (temperature-first).
 
-    When ``inv_temp != 1.0``, multiplies logits by ``inv_temp`` on load without
-    allocating a vocab-wide float32 buffer. When ``normalize`` is True, ``vals``
-    are exact full-vocab float32 log-probabilities (``val - logsumexp(scaled)``).
+    Accepts scalar ``inv_temp`` or per-row ``mx.array`` of length ``rows``.
+    When ``inv_temp != 1.0``, multiplies logits by ``inv_temp[row]`` on load
+    without allocating a vocab-wide float32 buffer. When ``normalize`` is True,
+    ``vals`` are exact full-vocab float32 log-probabilities (``val - logsumexp(scaled)``).
     """
     global _METAL_TOPK_LAUNCHES
-    scale_flag = 1 if inv_temp != 1.0 else 0
+    is_arr_temp = isinstance(inv_temp, mx.array)
+    scale_flag = 1 if (is_arr_temp or float(inv_temp) != 1.0) else 0
 
     if _can_use_metal_topk(values, k):
         lead = values.shape[:-1]
@@ -373,7 +389,7 @@ def fused_topk_logprobs(
         flat = values.reshape(rows, vocab)
         n_blk = (vocab + _TOP_K_CHUNK - 1) // _TOP_K_CHUNK
         n_tg_x = (n_blk + 7) // 8
-        inv_temp_arr = mx.array([float(inv_temp)], dtype=mx.float32)
+        inv_temp_arr, scale_flag = _normalize_inv_temp(inv_temp, rows)
         k1, k2 = _get_topk_kernels()
         norm_flag = 1 if normalize else 0
         bmax, blse = k1(
@@ -405,7 +421,11 @@ def fused_topk_logprobs(
         return out_ids.reshape(*lead, k), out_vals.reshape(*lead, k)
 
     scaled = values.astype(mx.float32)
-    if inv_temp != 1.0:
+    if is_arr_temp:
+        lead = values.shape[:-1]
+        t_arr = inv_temp.astype(mx.float32).reshape(*lead, 1)
+        scaled = mx.where(scaled > -mx.inf, scaled * t_arr, scaled)
+    elif float(inv_temp) != 1.0:
         scaled = mx.where(scaled > -mx.inf, scaled * float(inv_temp), scaled)
     source = (
         scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
@@ -493,15 +513,188 @@ def nucleus_support_eligible(
     return int(vocab) > 2 * int(candidates) and int(top_k) == 0 and 0.0 < float(top_p) < 1.0
 
 
+def apply_top_n_sigma(
+    logits: mx.array,
+    n_sigma: float | mx.array,
+) -> mx.array:
+    """Shift- and scale-invariant logit-space Top-NSigma filter (arXiv:2411.07641).
+
+    Masks finite entries strictly below ``max(finite) - n_sigma * std(finite)``
+    to ``-inf`` using a shifted two-pass float32 variance to avoid cancellation.
+    Disabled per row when ``n_sigma <= 0.0`` or when fewer than 2 finite logits
+    exist.
+    """
+    is_arr = isinstance(n_sigma, mx.array)
+    if not is_arr and float(n_sigma) <= 0.0:
+        return logits
+    z = logits.astype(mx.float32)
+    finite = mx.isfinite(z)
+    cnt = mx.sum(finite.astype(mx.float32), axis=-1, keepdims=True)
+    row_max = mx.max(mx.where(finite, z, -mx.inf), axis=-1, keepdims=True)
+    safe_max = mx.where(cnt > 0.0, row_max, 0.0)
+    shifted = mx.where(finite, z - safe_max, 0.0)
+    safe_cnt = mx.maximum(cnt, 1.0)
+    mean = mx.sum(shifted, axis=-1, keepdims=True) / safe_cnt
+    diff = mx.where(finite, shifted - mean, 0.0)
+    var = mx.sum(diff * diff, axis=-1, keepdims=True) / safe_cnt
+    std = mx.sqrt(mx.maximum(var, 0.0))
+    n_val = n_sigma.astype(mx.float32) if is_arr else mx.array(float(n_sigma), dtype=mx.float32)
+    if is_arr and n_val.ndim == 1 and z.ndim == 2 and int(n_val.shape[0]) == int(z.shape[0]):
+        n_val = n_val[:, None]
+    cutoff = safe_max - n_val * std
+    active = (cnt > 1.0) & (n_val > 0.0)
+    keep = (~active) | (z >= cutoff)
+    return mx.where(keep, z, -mx.inf)
+
+
+def _normalize_logprobs_safe(log_probs: mx.array) -> mx.array:
+    """Normalize log-probabilities along axis -1 without NaN on all-``-inf`` rows."""
+    lse = mx.logsumexp(log_probs, axis=-1, keepdims=True)
+    has_finite = mx.isfinite(lse)
+    safe_lse = mx.where(has_finite, lse, 0.0)
+    return mx.where(mx.isfinite(log_probs) & has_finite, log_probs - safe_lse, -mx.inf)
+
+
+def apply_ss_xtc_logprobs(
+    log_probs: mx.array,
+    token_ids: mx.array | None,
+    *,
+    xtc_prob: float | mx.array,
+    xtc_threshold: float | mx.array = 0.10,
+    protected_mask: mx.array | None = None,
+    reply_row_mask: mx.array | None = None,
+) -> mx.array:
+    """Deterministic expectation-averaged XTC (ExLlamaV3 ``SS_XTC``) in log-space.
+
+    Normalizes the surviving truncated support before evaluating ``probs >= t``,
+    protects control/newline tokens before selecting the least-likely qualifying
+    token to retain, applies the division-free scale factor
+    ``(1 - p)(1 - m) / max(1 - m(1 - p), 1e-30)``, and renormalizes so output
+    log-probabilities remain exact for lossless Leviathan/block verification.
+    """
+    is_arr_p = isinstance(xtc_prob, mx.array)
+    is_arr_t = isinstance(xtc_threshold, mx.array)
+    if not is_arr_p and float(xtc_prob) <= 0.0:
+        return log_probs
+    if not is_arr_t and float(xtc_threshold) > 0.5:
+        return log_probs
+
+    base_lp = _normalize_logprobs_safe(log_probs.astype(mx.float32))
+    probs = mx.exp(base_lp)
+    prot: mx.array | None = None
+    if protected_mask is not None:
+        if token_ids is not None:
+            prot = mx.take(protected_mask, token_ids, axis=0).astype(mx.bool_)
+        elif int(protected_mask.shape[0]) == int(base_lp.shape[-1]):
+            prot = mx.reshape(protected_mask, (1,) * (base_lp.ndim - 1) + (-1,)).astype(mx.bool_)
+
+    p_val = xtc_prob.astype(mx.float32) if is_arr_p else mx.array(float(xtc_prob), dtype=mx.float32)
+    t_val = (
+        xtc_threshold.astype(mx.float32)
+        if is_arr_t
+        else mx.array(float(xtc_threshold), dtype=mx.float32)
+    )
+    if is_arr_p and p_val.ndim == 1 and base_lp.ndim == 2 and int(p_val.shape[0]) == int(base_lp.shape[0]):
+        p_val = p_val[:, None]
+    if is_arr_t and t_val.ndim == 1 and base_lp.ndim == 2 and int(t_val.shape[0]) == int(base_lp.shape[0]):
+        t_val = t_val[:, None]
+    active = (p_val > 0.0) & (t_val <= 0.5)
+    if reply_row_mask is not None:
+        rmask = reply_row_mask.astype(mx.bool_)
+        if rmask.ndim == 1 and base_lp.ndim == 2:
+            rmask = rmask[:, None]
+        active = active & rmask
+
+    qualifies = active & (probs >= t_val)
+    if prot is not None:
+        qualifies = qualifies & (~prot)
+    min_qual = mx.min(mx.where(qualifies, probs, mx.inf), axis=-1, keepdims=True)
+    is_min_tie = qualifies & (probs == min_qual)
+    tie_count = mx.sum(is_min_tie.astype(mx.int32), axis=-1, keepdims=True)
+    keep_one = is_min_tie & (mx.cumsum(is_min_tie.astype(mx.int32), axis=-1) == tie_count)
+    excluded = qualifies & (~keep_one)
+
+    m = mx.sum(mx.where(excluded, probs, 0.0), axis=-1, keepdims=True)
+    one_minus_p = 1.0 - p_val
+    scale = (one_minus_p * (1.0 - m)) / mx.maximum(1.0 - m * one_minus_p, 1e-30)
+    log_scale = mx.where(scale > 0.0, mx.log(mx.maximum(scale, 1e-38)), -mx.inf)
+    adjusted = mx.where(excluded, base_lp + log_scale, base_lp)
+    return _normalize_logprobs_safe(adjusted)
+
+
+_XTC_PROTECTED_MASK_CACHE: dict[tuple[int, int, int], mx.array] = {}
+_NEWLINE_MARKERS = ("\n", "\r", "Ċ", "<0x0A>", "<0x0D>")
+
+
+def build_xtc_protected_mask(
+    processor: Any,
+    model: Any,
+    vocab_size: int,
+) -> mx.array:
+    """Build and cache a 1-D ``(vocab_size,)`` bool mask of control & newline tokens."""
+    from . import layer_cd as _layer_cd
+
+    tokenizer = getattr(processor, "tokenizer", processor)
+    lm = getattr(model, "language_model", model)
+    key = (id(tokenizer), id(lm), int(vocab_size))
+    cached = _XTC_PROTECTED_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    protected = {
+        int(tid)
+        for tid in _layer_cd.collect_control_token_ids(processor, lm)
+        if 0 <= int(tid) < vocab_size
+    }
+    if tokenizer is not None:
+        get_vocab = getattr(tokenizer, "get_vocab", None)
+        if callable(get_vocab):
+            try:
+                vocab = get_vocab()
+            except Exception:
+                vocab = {}
+            if isinstance(vocab, dict):
+                for piece, tid in vocab.items():
+                    if not isinstance(tid, int) or isinstance(tid, bool):
+                        continue
+                    if 0 <= tid < vocab_size and isinstance(piece, str):
+                        if any(marker in piece for marker in _NEWLINE_MARKERS):
+                            protected.add(tid)
+        encode = getattr(tokenizer, "encode", None)
+        if callable(encode):
+            for text in ("\n", "\r\n", "\n\n"):
+                try:
+                    ids = encode(text, add_special_tokens=False)
+                except Exception:
+                    ids = []
+                for tid in ids or ():
+                    if isinstance(tid, int) and not isinstance(tid, bool) and 0 <= tid < vocab_size:
+                        protected.add(tid)
+
+    flags = [False] * int(vocab_size)
+    for tid in protected:
+        flags[tid] = True
+    mask = mx.array(flags, dtype=mx.bool_)
+    mx.eval(mask)
+    if len(_XTC_PROTECTED_MASK_CACHE) >= 16:
+        _XTC_PROTECTED_MASK_CACHE.pop(next(iter(_XTC_PROTECTED_MASK_CACHE)))
+    _XTC_PROTECTED_MASK_CACHE[key] = mask
+    return mask
+
+
 def nucleus_support(
     logits_or_lp: mx.array,
     *,
     top_p: float,
-    inv_temp: float = 1.0,
+    inv_temp: float | mx.array = 1.0,
     min_p_log: Optional[mx.array] = None,
+    xtc_prob: float | mx.array = 0.0,
+    xtc_threshold: float | mx.array = 0.10,
+    protected_mask: Optional[mx.array] = None,
+    reply_row_mask: Optional[mx.array] = None,
     candidates: int = NUCLEUS_CANDIDATES,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-    """Compute temp-first top-``p`` (+ optional ``min_p``) on the top ``candidates`` tokens.
+    """Compute temp-first top-``p`` (+ optional ``min_p`` / ``SS_XTC``) on top ``candidates``.
 
     Returns ``(ids, probs, masked_lp, exact)`` where ``exact`` is a boolean scalar
     ``mx.array`` that is True iff every row's nucleus lies strictly inside its top
@@ -509,7 +702,11 @@ def nucleus_support(
     flat-tail row, callers fall back to dense truncation for exactness.
     """
     scaled = logits_or_lp.astype(mx.float32)
-    if inv_temp != 1.0:
+    if isinstance(inv_temp, mx.array):
+        lead = logits_or_lp.shape[:-1]
+        t_arr = inv_temp.astype(mx.float32).reshape(*lead, 1)
+        scaled = mx.where(scaled > -mx.inf, scaled * t_arr, scaled)
+    elif float(inv_temp) != 1.0:
         scaled = mx.where(scaled > -mx.inf, scaled * float(inv_temp), scaled)
     log_z = mx.logsumexp(scaled, axis=-1, keepdims=True)
     ids = top_k_indices_wide(scaled, candidates)
@@ -529,6 +726,15 @@ def nucleus_support(
     if min_p_log is not None:
         max_lp = kept[..., :1]
         kept = mx.where(kept < max_lp + min_p_log, -mx.inf, kept)
+    if isinstance(xtc_prob, mx.array) or float(xtc_prob) > 0.0:
+        kept = apply_ss_xtc_logprobs(
+            kept,
+            ids,
+            xtc_prob=xtc_prob,
+            xtc_threshold=xtc_threshold,
+            protected_mask=protected_mask,
+            reply_row_mask=reply_row_mask,
+        )
     renorm_probs = mx.softmax(kept, axis=-1)
     return ids.astype(mx.int32), renorm_probs, kept, exact
 
@@ -560,3 +766,12 @@ class RequestRNG:
         step = self._step
         self._step = step + 1
         return native_sampling_key(self.seed, step, domain=self._domain)
+
+    def next_keys(self, n: int) -> list[mx.array]:
+        """Return ``n`` independent PRNG keys, preserving ``next_key()`` exactly when ``n == 1``."""
+        count = int(n)
+        if count <= 0:
+            return []
+        if count == 1:
+            return [self.next_key()]
+        return list(mx.random.split(self.next_key(), count))

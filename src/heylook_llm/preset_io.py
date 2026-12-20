@@ -88,6 +88,7 @@ class PresetRecord:
     prompt_mode: str = "replace"
     composition: tuple[str, ...] | None = None
     tags: tuple[str, ...] = ()
+    description: str | None = None
 
     def to_export_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -95,6 +96,8 @@ class PresetRecord:
             "system_prompt": self.system_prompt,
             "params": dict(self.params),
         }
+        if self.description:
+            out["description"] = self.description
         if self.system_media:
             out["system_media"] = list(self.system_media)
         if self.external_key:
@@ -128,6 +131,7 @@ class ImportItem:
     prompt_mode_changed: bool = False
     composition_changed: bool = False
     tags_changed: bool = False
+    description_changed: bool = False
 
 
 @dataclass(frozen=True)
@@ -266,6 +270,15 @@ def normalize_tags(value: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def normalize_description(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise PresetFormatError("Preset 'description' must be a string or null")
+    cleaned = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return cleaned or None
+
+
 def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> PresetRecord:
     if not isinstance(raw, dict):
         raise PresetFormatError("Preset entry must be a JSON object")
@@ -279,6 +292,7 @@ def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> Pr
     prompt_mode = normalize_prompt_mode(raw.get("prompt_mode"))
     composition = normalize_composition(raw.get("composition")) if "composition" in raw else None
     tags = normalize_tags(raw.get("tags")) if "tags" in raw else ()
+    description = normalize_description(raw.get("description")) if "description" in raw else None
     return PresetRecord(
         name=name.strip(),
         system_prompt=prompt,
@@ -288,6 +302,7 @@ def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> Pr
         prompt_mode=prompt_mode,
         composition=composition,
         tags=tags,
+        description=description,
     )
 
 
@@ -434,6 +449,8 @@ def serialize_preset_markdown(preset: PresetRecord | dict[str, Any]) -> str:
     lines = ["---", f"name: {_format_yaml_scalar(rec.name)}"]
     if rec.external_key:
         lines.append(f"external_key: {_format_yaml_scalar(rec.external_key)}")
+    if rec.description:
+        lines.append(f"description: {_format_yaml_scalar(rec.description)}")
     if rec.prompt_mode and rec.prompt_mode != "replace":
         lines.append(f"prompt_mode: {_format_yaml_scalar(rec.prompt_mode)}")
     if rec.composition:
@@ -470,6 +487,7 @@ def parse_preset_markdown(
     lines = cleaned.split("\n")
 
     name: str | None = None
+    description: str | None = None
     external_key: str | None = None
     prompt_mode: str | None = None
     composition: list[str] | None = None
@@ -490,11 +508,18 @@ def parse_preset_markdown(
         in_params = False
         in_composition = False
         in_tags = False
+        in_desc_block: str | None = None
+        desc_parts: list[str] = []
         for line in fm_lines:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             indent = len(line) - len(line.lstrip(" "))
             if indent == 0:
+                if in_desc_block is not None:
+                    sep = "\n" if in_desc_block.startswith("|") else " "
+                    description = sep.join(desc_parts).strip() or None
+                    in_desc_block = None
+                    desc_parts = []
                 in_params = False
                 in_composition = False
                 in_tags = False
@@ -505,6 +530,12 @@ def parse_preset_markdown(
                 rest_s = rest.strip()
                 if key == "name":
                     name = _parse_yaml_scalar(rest_s, as_string=True)
+                elif key == "description":
+                    if rest_s in (">", ">-", "|", "|-"):
+                        in_desc_block = rest_s
+                        desc_parts = []
+                    else:
+                        description = _parse_yaml_scalar(rest_s, as_string=True) or None
                 elif key == "external_key":
                     external_key = _parse_yaml_scalar(rest_s, as_string=True) or None
                 elif key == "prompt_mode":
@@ -567,6 +598,8 @@ def parse_preset_markdown(
                 if composition is None:
                     composition = []
                 composition.append(item_val)
+            elif in_desc_block is not None:
+                desc_parts.append(line.strip())
             elif in_tags:
                 stripped = line.strip()
                 if not stripped.startswith("- "):
@@ -577,6 +610,10 @@ def parse_preset_markdown(
                 tags.append(item_val)
             else:
                 raise PresetFormatError(f"Unexpected indented frontmatter line: {line!r}")
+
+        if in_desc_block is not None:
+            sep = "\n" if in_desc_block.startswith("|") else " "
+            description = sep.join(desc_parts).strip() or None
 
         rest_lines = lines[end_idx + 1:]
         # Strip the single separator blank line written after '---' and the POSIX EOF newline.
@@ -606,6 +643,8 @@ def parse_preset_markdown(
         raw_rec["composition"] = composition
     if tags is not None:
         raw_rec["tags"] = tags
+    if description is not None:
+        raw_rec["description"] = description
     return normalize_preset(raw_rec, validate_params=validate_params)
 
 
@@ -1124,7 +1163,10 @@ def diff_preset(existing: dict[str, Any], incoming: PresetRecord) -> tuple[bool,
     existing_tags = tuple(existing.get("tags") or ())
     incoming_tags = tuple(incoming.tags or ())
     tags_changed = existing_tags != incoming_tags
-    changed = bool(param_diffs or prompt_changed or media_changed or mode_changed or comp_changed or tags_changed)
+    existing_desc = normalize_description(existing.get("description"))
+    incoming_desc = normalize_description(incoming.description)
+    desc_changed = existing_desc != incoming_desc
+    changed = bool(param_diffs or prompt_changed or media_changed or mode_changed or comp_changed or tags_changed or desc_changed)
     return changed, tuple(param_diffs), prompt_changed, tuple(prompt_diff)
 
 
@@ -1144,6 +1186,7 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
             mode_changed = (cur.get("prompt_mode") or "replace") != (rec.prompt_mode or "replace")
             comp_changed = tuple(cur.get("composition") or ()) != tuple(rec.composition or ())
             tags_changed = tuple(cur.get("tags") or ()) != tuple(rec.tags or ())
+            desc_changed = normalize_description(cur.get("description")) != normalize_description(rec.description)
             items.append(
                 ImportItem(
                     incoming=rec,
@@ -1156,6 +1199,7 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
                     prompt_mode_changed=mode_changed,
                     composition_changed=comp_changed,
                     tags_changed=tags_changed,
+                    description_changed=desc_changed,
                 )
             )
     return ImportPlan(items=tuple(items))
@@ -1181,6 +1225,11 @@ def format_item_diff(item: ImportItem) -> str:
         old_tags = list((item.existing or {}).get("tags") or [])
         new_tags = list(item.incoming.tags or [])
         lines.append(f"Tags: {old_tags} -> {new_tags}")
+
+    if item.description_changed:
+        old_desc = normalize_description((item.existing or {}).get("description"))
+        new_desc = normalize_description(item.incoming.description)
+        lines.append(f"Description: {old_desc!r} -> {new_desc!r}")
 
     if item.param_diffs:
         lines.append("Params:")

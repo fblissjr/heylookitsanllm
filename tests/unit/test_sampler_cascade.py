@@ -424,18 +424,26 @@ class TestPerModelDefaultsAndBudgetUncap:
             rec.name: rec
             for rec in load_presets_from_paths([bundled_presets_dir()], validate_params=True)
         }
+        assert len(loaded) == 12
         expected_top_p_1 = (
-            "creative-brainstorm",
-            "creative-storyteller-fast",
-            "creative-plotted-noir",
-            "creative-polished",
-            "creative-sketch",
-            "creative-dola",
-            "creative-razor-voice",
+            "fast-direct-chat",
+            "creative-polished-fast",
+            "creative-storyteller-capped",
+            "creative-anti-cliche-xtc",
+            "creative-dola-voice",
+            "ideation-brainstorm",
+            "loom-vivid-branch",
+            "loom-wild-exploratory",
         )
         for name in expected_top_p_1:
             assert loaded[name].params["top_p"] == 1.0, name
-        assert loaded["creative-brainstorm"].params["thinking_budget_tokens"] == 384
-        assert loaded["creative-storyteller-fast"].params["thinking_budget_tokens"] == 384
-        assert loaded["creative-plotted-noir"].params["thinking_budget_tokens"] == 256
-        assert loaded["creative-sketch"].params["thinking_budget_tokens"] == 512
+            assert loaded[name].description, name
+        assert loaded["vendor-default"].params == {}
+        assert "reset" in loaded["vendor-default"].tags
+        assert loaded["reasoned-concise"].params["thinking_budget_tokens"] == 384
+        assert loaded["creative-storyteller-capped"].params["thinking_budget_tokens"] == 384
+        assert loaded["creative-storyteller-capped"].params["xtc_probability"] == 0.5
+        assert loaded["creative-anti-cliche-xtc"].params["xtc_probability"] == 0.65
+        assert loaded["creative-anti-cliche-xtc"].params["top_n_sigma"] == 2.0
+        assert loaded["ideation-brainstorm"].params["thinking_budget_tokens"] == 384
+        assert loaded["ideation-brainstorm"].params["top_n_sigma"] == 2.2

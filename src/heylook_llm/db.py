@@ -38,15 +38,17 @@ from heylook_llm import json_codec
 
 logger = logging.getLogger(__name__)
 
-# v8: PRAGMA user_version schema lifecycle (no ALTER TABLE migrations).
+# v9: adds nullable presets.description (v8 presets survive version bump via
+# row-preserving recreate; older legacy tables recreate cleanly).
 # Media lives by reference in media_blobs; per-message model_id + presets
-# metadata (external_key, seeded_sha256, prompt_mode, composition, tags) and
-# applied_preset_ids are part of the canonical CREATE TABLE definitions.
-_SCHEMA_VERSION = 8
+# metadata (description, external_key, seeded_sha256, prompt_mode, composition,
+# tags) and applied_preset_ids are part of the canonical CREATE TABLE definitions.
+_SCHEMA_VERSION = 9
 
 _PRESET_COLUMNS: frozenset[str] = frozenset({
     "id",
     "name",
+    "description",
     "system_prompt",
     "params",
     "external_key",
@@ -57,6 +59,7 @@ _PRESET_COLUMNS: frozenset[str] = frozenset({
     "created_at",
     "updated_at",
 })
+_PRESET_V8_COLUMNS: frozenset[str] = _PRESET_COLUMNS - {"description"}
 
 # PUBLIC, unlike its underscore siblings, and that is the point: the
 # conversation update route needs the same set to pre-filter with, and it
@@ -126,6 +129,7 @@ CREATE TABLE IF NOT EXISTS media_blobs (
 CREATE TABLE IF NOT EXISTS presets (
     id            TEXT PRIMARY KEY,
     name          TEXT NOT NULL,
+    description   TEXT,
     system_prompt TEXT,
     params        TEXT NOT NULL DEFAULT '{}',
     external_key  TEXT,
@@ -783,15 +787,36 @@ class Store:
                     self._conn.execute(f"DROP TABLE IF EXISTS {table}")
                 if "system_media" in existing_tables:
                     self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'conversation'")
+                saved_v8_presets: list[tuple] = []
                 if "presets" in existing_tables:
                     preset_cols = {
                         r[1] for r in self._conn.execute("PRAGMA table_info(presets)").fetchall()
                     }
-                    if not _PRESET_COLUMNS.issubset(preset_cols):
+                    if _PRESET_COLUMNS.issubset(preset_cols):
+                        pass
+                    elif _PRESET_V8_COLUMNS.issubset(preset_cols):
+                        v8_order = (
+                            "id", "name", "system_prompt", "params",
+                            "external_key", "seeded_sha256", "prompt_mode",
+                            "composition", "tags", "created_at", "updated_at",
+                        )
+                        saved_v8_presets = self._conn.execute(
+                            f"SELECT {', '.join(v8_order)} FROM presets"
+                        ).fetchall()
+                        self._conn.execute("DROP TABLE IF EXISTS presets")
+                    else:
                         self._conn.execute("DROP TABLE IF EXISTS presets")
                         if "system_media" in existing_tables:
                             self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'preset'")
                 self._create_schema()
+                if saved_v8_presets:
+                    self._conn.executemany(
+                        "INSERT INTO presets "
+                        "(id, name, description, system_prompt, params, external_key, "
+                        "seeded_sha256, prompt_mode, composition, tags, created_at, updated_at) "
+                        "VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        saved_v8_presets,
+                    )
                 self._set_user_version(_SCHEMA_VERSION)
             else:
                 self._create_schema()
@@ -1849,13 +1874,23 @@ def derive_preset_namespace(external_key: str | None) -> str | None:
     return prefix or None
 
 
+def normalize_preset_description(description: str | None) -> str | None:
+    """Trim description; whitespace-only counts as None."""
+    if description is None:
+        return None
+    if not isinstance(description, str):
+        raise ValueError("Preset 'description' must be a string or null")
+    cleaned = description.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return cleaned or None
+
+
 def derive_preset_kind(preset: dict[str, Any]) -> str:
     """Derive a preset's semantic display label strictly from its stored fields.
 
     - ``recipe``: carries a non-empty ``composition`` stack of preset references.
     - ``addon``: ``prompt_mode`` is ``prepend`` or ``append`` and carries prompt text.
     - ``media``: carries ``system_media`` without prompt text or sampler ``params``.
-    - ``sampler``: no prompt/media, carries sampler ``params``.
+    - ``sampler``: no prompt/media, carries sampler ``params`` (or ``"reset"`` tag).
     - ``bundle``: ``replace`` prompt/media AND non-empty ``params``.
     - ``base``: ``replace`` prompt/media without ``params`` (or empty shell).
     """
@@ -1866,12 +1901,14 @@ def derive_preset_kind(preset: dict[str, Any]) -> str:
     has_content = has_prompt or has_media
     params = preset.get("params") or {}
     has_params = any(v is not None for v in params.values()) if isinstance(params, dict) else False
+    tags = preset.get("tags") or ()
+    is_reset = "reset" in tags if isinstance(tags, (list, tuple, set, frozenset)) else False
     mode = (preset.get("prompt_mode") or "replace").lower()
     if has_prompt and mode in ("prepend", "append"):
         return "addon"
     if has_media and not has_prompt and not has_params:
         return "media"
-    if not has_content and has_params:
+    if not has_content and (has_params or is_reset):
         return "sampler"
     if has_content and has_params:
         return "bundle"
@@ -1904,13 +1941,13 @@ def _attach_preset_derived(preset: dict[str, Any]) -> dict[str, Any]:
 
 
 _PRESET_NAMES = [
-    "id", "name", "system_prompt", "params",
+    "id", "name", "description", "system_prompt", "params",
     "external_key", "seeded_sha256", "prompt_mode", "composition", "tags",
     "created_at", "updated_at",
 ]
 _PRESET_COLS = ", ".join(_PRESET_NAMES)
 _UPDATABLE_PRESET_FIELDS: frozenset[str] = frozenset({
-    "name", "system_prompt", "system_media", "params",
+    "name", "description", "system_prompt", "system_media", "params",
     "external_key", "seeded_sha256", "prompt_mode", "composition", "tags",
 })
 
@@ -1923,6 +1960,8 @@ def _validate_preset_fields(fields: dict) -> dict:
         if not isinstance(out["name"], str) or not out["name"].strip():
             raise ValueError("Preset 'name' must be a non-empty string")
         out["name"] = out["name"].strip()
+    if "description" in out:
+        out["description"] = normalize_preset_description(out["description"])
     if "params" in out:
         if not isinstance(out["params"], dict):
             raise ValueError("Preset 'params' must be an object")
@@ -2056,6 +2095,7 @@ async def get_preset_by_ref(db: Store, ref: str) -> dict | None:
 def _prepare_create_preset(
     *,
     name: str,
+    description: str | None = None,
     system_prompt: str | None = None,
     system_media: list[dict] | None = None,
     params: dict | None = None,
@@ -2067,6 +2107,7 @@ def _prepare_create_preset(
 ) -> dict[str, Any]:
     fields = _validate_preset_fields({
         "name": name,
+        "description": description,
         "params": params or {},
         "external_key": external_key,
         "seeded_sha256": seeded_sha256,
@@ -2102,11 +2143,12 @@ def _create_preset_conn(conn, prep: dict[str, Any], now: str) -> dict:
         raise PresetExternalKeyTaken(f"Preset external_key already exists: {fields['external_key']}")
     conn.execute(
         "INSERT INTO presets "
-        "(id, name, system_prompt, params, external_key, seeded_sha256, prompt_mode, composition, tags, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "(id, name, description, system_prompt, params, external_key, seeded_sha256, prompt_mode, composition, tags, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             preset_id,
             fields["name"],
+            fields["description"],
             system_prompt,
             json_codec.dumps(fields["params"]),
             fields["external_key"],
@@ -2122,6 +2164,7 @@ def _create_preset_conn(conn, prep: dict[str, Any], now: str) -> dict:
     return _attach_preset_derived({
         "id": preset_id,
         "name": fields["name"],
+        "description": fields["description"],
         "system_prompt": system_prompt,
         "system_media": stored_media,
         "params": fields["params"],
@@ -2206,6 +2249,7 @@ async def create_preset(
     db: Store,
     *,
     name: str,
+    description: str | None = None,
     system_prompt: str | None = None,
     system_media: list[dict] | None = None,
     params: dict | None = None,
@@ -2218,6 +2262,7 @@ async def create_preset(
     """Create a preset. Raises PresetNameTaken or PresetExternalKeyTaken on conflict."""
     prep = _prepare_create_preset(
         name=name,
+        description=description,
         system_prompt=system_prompt,
         system_media=system_media,
         params=params,

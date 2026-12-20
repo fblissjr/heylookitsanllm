@@ -270,6 +270,7 @@ def verify_speculative_round(
     use_block_verify: bool,
     budget: int,
     base_position: int,
+    reply_row_mask: Optional[mx.array] = None,
 ) -> tuple[int, list[int]]:
     """Run one single-row speculative verification walk over target ``logits_2d``.
 
@@ -359,46 +360,60 @@ def verify_speculative_round(
             )
             return acc_i, b_tok
 
+        def _set_reply_mask(mask: Optional[mx.array]) -> None:
+            if sampler is not None and hasattr(sampler, "_heylook_reply_row_mask"):
+                sampler._heylook_reply_row_mask = mask
+            if proxy_sampler is not None and hasattr(proxy_sampler, "_heylook_reply_row_mask"):
+                proxy_sampler._heylook_reply_row_mask = mask
+
         with mx.stream(generation_stream):
             penalized = _penalize(logits_2d)
             run_leviathan = False
             exact_flag = None
-            if isinstance(q_probs, SparseDraftProbs) and q_probs.vocab_size == int(penalized.shape[-1]):
-                sparse_p = (
-                    sparse_checked(penalized, already_logprobs=False)
-                    if callable(sparse_checked)
-                    else (
-                        (*sp, None)
-                        if (
-                            callable(sparse_spec_probs)
-                            and (sp := sparse_spec_probs(penalized, already_logprobs=False)) is not None
+            _set_reply_mask(reply_row_mask)
+            try:
+                if isinstance(q_probs, SparseDraftProbs) and q_probs.vocab_size == int(penalized.shape[-1]):
+                    sparse_p = (
+                        sparse_checked(penalized, already_logprobs=False)
+                        if callable(sparse_checked)
+                        else (
+                            (*sp, None)
+                            if (
+                                callable(sparse_spec_probs)
+                                and (sp := sparse_spec_probs(penalized, already_logprobs=False)) is not None
+                            )
+                            else None
                         )
-                        else None
                     )
-                )
-                if sparse_p is not None:
-                    p_idx, p_val, _, exact_flag = sparse_p
-                    verify_fn = (
-                        block_verify_sparse
-                        if use_block_verify
-                        else leviathan_verify_sparse
-                    )
-                    acc_idx, bonus_tok = verify_fn(
-                        proposals[0], p_idx, p_val, q_probs, rng=rng
-                    )
-                    run_leviathan = True
-            if not run_leviathan:
-                dense_res = _run_dense_verify(penalized)
-                if dense_res is not None:
-                    acc_idx, bonus_tok = dense_res
-                    run_leviathan = True
+                    if sparse_p is not None:
+                        p_idx, p_val, _, exact_flag = sparse_p
+                        verify_fn = (
+                            block_verify_sparse
+                            if use_block_verify
+                            else leviathan_verify_sparse
+                        )
+                        acc_idx, bonus_tok = verify_fn(
+                            proposals[0], p_idx, p_val, q_probs, rng=rng
+                        )
+                        run_leviathan = True
+                if not run_leviathan:
+                    dense_res = _run_dense_verify(penalized)
+                    if dense_res is not None:
+                        acc_idx, bonus_tok = dense_res
+                        run_leviathan = True
+            finally:
+                _set_reply_mask(None)
 
         if run_leviathan:
             if exact_flag is not None:
                 mx.eval(acc_idx, bonus_tok, exact_flag)
                 if not bool(exact_flag.item()):
                     with mx.stream(generation_stream):
-                        dense_res = _run_dense_verify(penalized)
+                        _set_reply_mask(reply_row_mask)
+                        try:
+                            dense_res = _run_dense_verify(penalized)
+                        finally:
+                            _set_reply_mask(None)
                     if dense_res is not None:
                         acc_idx, bonus_tok = dense_res
                         mx.eval(acc_idx, bonus_tok)
@@ -418,9 +433,14 @@ def verify_speculative_round(
         accepted = 0
         new_tokens: list[int] = []
         for pos in range(total_t):
-            with mx.stream(generation_stream):
-                target_tok = sampler(logprobs[pos : pos + 1])
-            mx.eval(target_tok)
+            row_mask = reply_row_mask[pos : pos + 1] if reply_row_mask is not None else None
+            _set_reply_mask(row_mask)
+            try:
+                with mx.stream(generation_stream):
+                    target_tok = sampler(logprobs[pos : pos + 1])
+                mx.eval(target_tok)
+            finally:
+                _set_reply_mask(None)
             token = int(target_tok.reshape(-1).item())
             if pos < n_draft and token == draft_list[pos]:
                 accepted += 1
@@ -457,9 +477,16 @@ def verify_speculative_round(
     accepted = 0
     new_tokens = []
     for pos in range(total_t):
-        with mx.stream(generation_stream):
-            target_tok = sampler(logprobs[pos : pos + 1])
-        mx.eval(target_tok)
+        row_mask = reply_row_mask[pos : pos + 1] if reply_row_mask is not None else None
+        if sampler is not None and hasattr(sampler, "_heylook_reply_row_mask"):
+            sampler._heylook_reply_row_mask = row_mask
+        try:
+            with mx.stream(generation_stream):
+                target_tok = sampler(logprobs[pos : pos + 1])
+            mx.eval(target_tok)
+        finally:
+            if sampler is not None and hasattr(sampler, "_heylook_reply_row_mask"):
+                sampler._heylook_reply_row_mask = None
         token = int(target_tok.reshape(-1).item())
         if pos < n_draft and token == draft_list[pos]:
             accepted += 1

@@ -171,19 +171,19 @@ def test_frontend_param_meta_matches_server_sampler_schema():
     for key, spec in server_schema.items():
         raw = js_entries[key]
         if "min" in spec:
-            m_min = re.search(r"\bmin:\s*([0-9.]+)", raw)
+            m_min = re.search(r"(?<![A-Za-z0-9_])min:\s*(-?[0-9.]+)", raw)
             assert m_min is not None, f"PARAM_META.{key} missing min matching server {spec['min']}"
             assert float(m_min.group(1)) == float(spec["min"]), (
                 f"PARAM_META.{key}.min={m_min.group(1)} != server {spec['min']}"
             )
         elif spec.get("type") == "integer" and "exclusive_min" in spec:
-            m_min = re.search(r"\bmin:\s*([0-9.]+)", raw)
+            m_min = re.search(r"(?<![A-Za-z0-9_])min:\s*(-?[0-9.]+)", raw)
             expected_min = float(spec["exclusive_min"]) + 1.0
             assert m_min is not None and float(m_min.group(1)) == expected_min, (
                 f"PARAM_META.{key}.min must match integer exclusive_min+1 ({expected_min})"
             )
         if "max" in spec:
-            m_max = re.search(r"\bmax:\s*([0-9.]+)", raw)
+            m_max = re.search(r"(?<![A-Za-z0-9_])max:\s*(-?[0-9.]+)", raw)
             assert m_max is not None, f"PARAM_META.{key} missing max matching server {spec['max']}"
             assert float(m_max.group(1)) == float(spec["max"]), (
                 f"PARAM_META.{key}.max={m_max.group(1)} != server {spec['max']}"

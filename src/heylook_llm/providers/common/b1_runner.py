@@ -676,7 +676,10 @@ def generate_b1(
         if (phase_criteria is not None and not getattr(phase_criteria, "disabled", False))
         else None
     )
-    if layer_contrast is not None and float(layer_contrast) > 0.0:
+    if (
+        (layer_contrast is not None and float(layer_contrast) > 0.0)
+        or bool(getattr(sampler, "_heylook_uses_xtc", False))
+    ):
         if usable_phase_criteria is not None:
             phase_session = _thinking_phase.make_phase_session(usable_phase_criteria)
         elif template_info is not None:
@@ -1336,15 +1339,26 @@ def generate_b1(
                     prefill_out.logits if hasattr(prefill_out, "logits") else prefill_out
                 )
                 logits = raw_logits[:, -1, :]
-                first_y = _sample_next_token(
-                    logits,
-                    sampler,
-                    greedy=eff_greedy,
-                    active_processors=[] if drafting else active,
-                    context_tokens=prompt_list,
-                    position=0,
+                use_xtc_phase = phase_session is not None and bool(
+                    getattr(sampler, "_heylook_uses_xtc", False)
                 )
-                mx.eval(first_y, [c.state for c in prompt_cache], *_prefiller_eval_extras())
+                if use_xtc_phase:
+                    sampler._heylook_reply_row_mask = mx.array(
+                        [[not phase_session.in_thinking]], dtype=mx.bool_
+                    )
+                try:
+                    first_y = _sample_next_token(
+                        logits,
+                        sampler,
+                        greedy=eff_greedy,
+                        active_processors=[] if drafting else active,
+                        context_tokens=prompt_list,
+                        position=0,
+                    )
+                    mx.eval(first_y, [c.state for c in prompt_cache], *_prefiller_eval_extras())
+                finally:
+                    if use_xtc_phase:
+                        sampler._heylook_reply_row_mask = None
                 first_tok = int(first_y.item())
                 if phase_session is not None:
                     phase_session.finish_prefill(first_tok)
@@ -1542,15 +1556,26 @@ def generate_b1(
                         step_logits = (out.logits if hasattr(out, "logits") else out)[
                             :, -1, :
                         ]
-                        y = _sample_next_token(
-                            step_logits,
-                            sampler,
-                            greedy=eff_greedy,
-                            active_processors=active,
-                            context_tokens=cache_tokens,
-                            position=generated,
+                        use_xtc_phase = phase_session is not None and bool(
+                            getattr(sampler, "_heylook_uses_xtc", False)
                         )
-                        mx.eval(y)
+                        if use_xtc_phase:
+                            sampler._heylook_reply_row_mask = mx.array(
+                                [[not phase_session.in_thinking]], dtype=mx.bool_
+                            )
+                        try:
+                            y = _sample_next_token(
+                                step_logits,
+                                sampler,
+                                greedy=eff_greedy,
+                                active_processors=active,
+                                context_tokens=cache_tokens,
+                                position=generated,
+                            )
+                            mx.eval(y)
+                        finally:
+                            if use_xtc_phase:
+                                sampler._heylook_reply_row_mask = None
                         tok = int(y.item())
 
                     if tok in stop:
@@ -1601,6 +1626,7 @@ def generate_b1(
                         penalty_processors=raw_procs if active else None,
                         gen_history=mtp_gen_tokens,
                         prefiller=dflash_prefiller,
+                        phase_session=phase_session,
                     )
                 else:
                     spec_session = SpeculativeSession(
@@ -1619,6 +1645,7 @@ def generate_b1(
                         penalty_processors=raw_procs if active else None,
                         gen_history=mtp_gen_tokens,
                         prefiller=draft_prefiller,
+                        phase_session=phase_session,
                     )
                 active_crit = thinking_budget
 

@@ -21,6 +21,12 @@ export const FORK_LENSES = Object.freeze([
     params: Object.freeze({ temperature: 1.35, min_p: 0.08, presence_penalty: 0.4 }),
   }),
   Object.freeze({
+    id: 'xtc',
+    label: 'Anti-cliché XTC',
+    description: 'Deterministic reply-only SS_XTC + Top-n sigma with full drafting speed',
+    params: Object.freeze({ temperature: 1.05, top_p: 1.0, top_k: 0, min_p: 0.04, top_n_sigma: 2.0, xtc_probability: 0.65, xtc_threshold: 0.1 }),
+  }),
+  Object.freeze({
     id: 'dola',
     label: 'DoLa',
     description: 'Layer contrastive decoding for sharper, less-cliché phrasing',
@@ -268,6 +274,7 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
   const INT_KEYS = new Set(['max_tokens', 'top_k', 'repetition_context_size', 'seed']);
   for (const key of [
     'temperature', 'max_tokens', 'top_p', 'top_k', 'min_p',
+    'top_n_sigma', 'xtc_probability', 'xtc_threshold',
     'repetition_penalty', 'repetition_context_size', 'presence_penalty', 'seed',
   ]) {
     const raw = src[key];

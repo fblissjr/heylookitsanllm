@@ -31,7 +31,7 @@ Unlock high-throughput single-user multi-branch decoding (`B = 2..8`, e.g., Loom
 - **Do not collide with:**
   - `b1_runner.py` hot loop (must remain strictly untouched for `B=1` latency).
   - `substrate-and-vision-hardening.md` (closed `v2.0.552`; landed `qmv_mma_min_rows(bits, mode)` + flattened `M = B * T` pad-to-MMA in `linear_kernels.py` / `verify_linear.py` once for both tracks).
-  - Active [template-sampling-diversity.md](./template-sampling-diversity.md) track (writes `Top-NSigma`, `SS_XTC`, and `ThinkingPhaseSession` row-vectorized over `(B, V)` so Wave 1 `branch_runner.py` reuses them directly; coordinate on `samplers.py` / `scripts/chat_templates.py` before editing).
+  - Closed `template-sampling-diversity.md` (`v2.0.555`) track (wrote `Top-NSigma`, `SS_XTC`, and `ThinkingPhaseSession` row-vectorized over `(B, V)` so Wave 1 `branch_runner.py` reuses them directly).
 
 ## Open Decisions
 

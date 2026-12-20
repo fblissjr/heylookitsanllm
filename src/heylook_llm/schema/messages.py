@@ -131,6 +131,18 @@ class MessageCreateRequest(BaseModel):
     top_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     top_k: Optional[int] = Field(default=None, ge=0)
     min_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    top_n_sigma: Optional[float] = Field(
+        default=None, ge=-1.0, le=10.0,
+        description="Logit-space outlier cutoff dropping finite logits below max - n * std (<= 0.0 = off).",
+    )
+    xtc_probability: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Exclude Top Choices anti-cliche strength (0.0 = off). Deterministic expectation-averaged SS_XTC on MLX (reply-only, lossless drafting); coin-flip XTC on GGUF.",
+    )
+    xtc_threshold: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Minimum probability required for tokens to qualify for XTC suppression (> 0.5 is a no-op; default 0.10).",
+    )
     repetition_penalty: Optional[float] = Field(default=None, ge=0.1, le=2.0)
     repetition_context_size: Optional[int] = Field(default=None, ge=1)
     presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)

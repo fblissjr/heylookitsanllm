@@ -124,6 +124,8 @@ class _HttpPresetStore:
             body["composition"] = list(rec.composition)
         if rec.tags:
             body["tags"] = list(rec.tags)
+        if rec.description is not None:
+            body["description"] = rec.description
         return self._request("POST", "/v1/presets", body)
 
     def update_preset(self, preset_id: str, rec: PresetRecord) -> dict[str, Any]:
@@ -133,6 +135,7 @@ class _HttpPresetStore:
             "prompt_mode": rec.prompt_mode or "replace",
             "composition": list(rec.composition) if rec.composition else None,
             "tags": list(rec.tags),
+            "description": rec.description,
         }
         if rec.system_media is not None:
             body["system_media"] = list(rec.system_media)
@@ -194,6 +197,7 @@ class _SQLitePresetStore:
             lambda db, conn: db.create_preset(
                 conn,
                 name=rec.name,
+                description=rec.description,
                 system_prompt=rec.system_prompt,
                 params=rec.params,
                 system_media=media,
@@ -209,6 +213,7 @@ class _SQLitePresetStore:
             "prompt_mode": rec.prompt_mode or "replace",
             "composition": list(rec.composition) if rec.composition else None,
             "tags": list(rec.tags),
+            "description": rec.description,
         }
         if rec.system_media is not None:
             extra["system_media"] = list(rec.system_media)
@@ -822,6 +827,7 @@ def _cmd_presets_sync(
                             prompt_mode=act.new_prompt_mode,
                             composition=act.new_composition,
                             tags=act.new_tags,
+                            description=act.new_description,
                         )
                     )
                     if isinstance(created, dict) and created.get("id"):
@@ -835,6 +841,7 @@ def _cmd_presets_sync(
                         or act.update_prompt_mode
                         or act.update_composition
                         or act.update_tags
+                        or act.update_description
                         or act.update_media
                         or act.stamp_external_key
                     )
@@ -852,6 +859,7 @@ def _cmd_presets_sync(
                                 prompt_mode=act.new_prompt_mode,
                                 composition=act.new_composition,
                                 tags=act.new_tags,
+                                description=act.new_description,
                             ),
                         )
                     warmed_ids.append((act.remote_id, act.entry.target_name))

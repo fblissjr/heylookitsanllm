@@ -227,3 +227,61 @@ class TestPresetMetadataAndAdditiveColumns:
             assert (await db.get_preset(store, "fresh/key"))["id"] == created["id"]
         finally:
             await store.close()
+
+    @pytest.mark.asyncio
+    async def test_v8_presets_survive_v9_recreate_with_description_and_reset_kind(self, tmp_path):
+        import sqlite3
+
+        db_path = tmp_path / "v8.db"
+        raw = sqlite3.connect(str(db_path))
+        raw.executescript(
+            """
+            PRAGMA user_version = 8;
+            CREATE TABLE presets (
+                id            TEXT PRIMARY KEY,
+                name          TEXT NOT NULL,
+                system_prompt TEXT,
+                params        TEXT NOT NULL DEFAULT '{}',
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL,
+                external_key  TEXT,
+                seeded_sha256 TEXT,
+                prompt_mode   TEXT NOT NULL DEFAULT 'replace',
+                system_media  TEXT NOT NULL DEFAULT '[]',
+                composition   TEXT,
+                tags          TEXT NOT NULL DEFAULT '[]'
+            );
+            INSERT INTO presets (id, name, system_prompt, params, created_at, updated_at, external_key, tags)
+            VALUES ('v8-1', 'KeptV8', 'Saved prompt.', '{"temperature": 0.9}', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', 'user:kept', '["creative"]');
+            """
+        )
+        raw.commit()
+        raw.close()
+
+        store = await db.get_connection(path=db_path)
+        try:
+            ver = await store.run(lambda c: c.execute("PRAGMA user_version").fetchone()[0], readonly=True)
+            assert ver == db._SCHEMA_VERSION == 9
+            rows = await db.list_presets(store)
+            assert len(rows) == 1
+            assert rows[0]["name"] == "KeptV8"
+            assert rows[0]["system_prompt"] == "Saved prompt."
+            assert rows[0]["params"] == {"temperature": 0.9}
+            assert rows[0]["description"] is None
+
+            updated = await db.update_preset(store, "v8-1", description="  Updated desc.  ")
+            assert updated["description"] == "Updated desc."
+            cleared = await db.update_preset(store, "v8-1", description="")
+            assert cleared["description"] is None
+
+            reset_preset = await db.create_preset(
+                store,
+                name="ResetAll",
+                description="Back to model defaults",
+                tags=["default", "reset"],
+                params={},
+            )
+            assert reset_preset["kind"] == "sampler"
+            assert reset_preset["description"] == "Back to model defaults"
+        finally:
+            await store.close()

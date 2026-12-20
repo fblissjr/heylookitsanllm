@@ -1515,6 +1515,7 @@ def _run_probe_suite(
     preserve_thinking: Optional[bool],
     vision: bool = False,
     thinking_prefix: Optional[str] = None,
+    extra_params: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     clear_cache()
     direct = ask(
@@ -1560,18 +1561,19 @@ def _run_probe_suite(
     creative: list[dict[str, Any]] = []
     for idx in range(samples):
         clear_cache()
-        creative.append(
-            ask(
-                messages=[{"role": "user", "content": _PROBE_CREATIVE_PROMPT}],
-                enable_thinking=think_samples,
-                temperature=temperature,
-                min_p=min_p,
-                max_tokens=160,
-                seed=(seed + idx) if seed is not None else None,
-                preserve_thinking=preserve_thinking,
-                thinking_prefix=thinking_prefix if think_samples else None,
-            )
-        )
+        creative_kwargs: dict[str, Any] = {
+            "messages": [{"role": "user", "content": _PROBE_CREATIVE_PROMPT}],
+            "enable_thinking": think_samples,
+            "temperature": temperature,
+            "min_p": min_p,
+            "max_tokens": 160,
+            "seed": (seed + idx) if seed is not None else None,
+            "preserve_thinking": preserve_thinking,
+            "thinking_prefix": thinking_prefix if think_samples else None,
+        }
+        if extra_params:
+            creative_kwargs["extra_params"] = dict(extra_params)
+        creative.append(ask(**creative_kwargs))
 
     vision_direct: Optional[dict[str, Any]] = None
     vision_repeat: Optional[dict[str, Any]] = None
@@ -1694,6 +1696,7 @@ def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
         seed: Optional[int],
         preserve_thinking: Optional[bool],
         thinking_prefix: Optional[str] = None,
+        extra_params: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         inproc_msgs: list[dict[str, Any]] = [{"role": "system", "content": _PROBE_SYSTEM}]
         for m in messages:
@@ -1723,6 +1726,8 @@ def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
             payload["preserve_thinking"] = preserve_thinking
         if thinking_prefix and enable_thinking:
             payload["thinking_prefix"] = thinking_prefix
+        if extra_params:
+            payload.update(extra_params)
         req = ChatRequest.model_validate(payload)
 
         def _go():
@@ -1772,6 +1777,7 @@ def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
                     preserve_thinking=args.preserve_thinking,
                     vision=bool(args.vision),
                     thinking_prefix=args.thinking_prefix,
+                    extra_params=args.params,
                 )
             )
     finally:
@@ -1857,6 +1863,7 @@ def _probe_http(args: argparse.Namespace) -> list[dict[str, Any]]:
         seed: Optional[int],
         preserve_thinking: Optional[bool],
         thinking_prefix: Optional[str] = None,
+        extra_params: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         wire_msgs: list[dict[str, Any]] = []
         for m in messages:
@@ -1900,6 +1907,8 @@ def _probe_http(args: argparse.Namespace) -> list[dict[str, Any]]:
             payload["seed"] = seed
         if preserve_thinking is not None:
             payload["preserve_thinking"] = preserve_thinking
+        if extra_params:
+            payload.update(extra_params)
         resp = _http("POST", "/v1/messages", payload)
         blocks = resp.get("content") or []
         reply = "".join(b.get("text") or "" for b in blocks if b.get("type") == "text")
@@ -1940,6 +1949,7 @@ def _probe_http(args: argparse.Namespace) -> list[dict[str, Any]]:
                     preserve_thinking=args.preserve_thinking,
                     vision=bool(args.vision),
                     thinking_prefix=args.thinking_prefix,
+                    extra_params=args.params,
                 )
             )
     finally:
@@ -2018,6 +2028,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="Optional thinking.prefix text injected on thinking-enabled probe turns",
     )
+    p_probe.add_argument(
+        "--params",
+        default=None,
+        help="Optional JSON object of extra sampler params merged into creative sample requests",
+    )
     p_probe.add_argument("--out", help="Write full JSON transcripts and metrics to this path")
     args = parser.parse_args(argv)
     if args.cmd == "build":
@@ -2031,6 +2046,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.cmd == "probe":
         if args.preserve_thinking is not None:
             args.preserve_thinking = args.preserve_thinking == "true"
+        if args.params is not None:
+            parsed_params = json.loads(args.params)
+            if not isinstance(parsed_params, dict):
+                raise SystemExit("--params must be a JSON object")
+            args.params = parsed_params
         return cmd_probe(args)
     return 1
 
