@@ -866,6 +866,7 @@ async function duplicate(ctx, preset) {
     const source = fresh.find((p) => p.id === preset.id) ?? preset;
     const created = await api.createPreset({
       name: copyName(source.name, new Set(fresh.map((p) => p.name))),
+      ...(source.description ? { description: source.description } : {}),
       system_prompt: source.system_prompt ?? null,
       prompt_mode: source.prompt_mode ?? 'replace',
       ...(source.system_media?.length ? { system_media: source.system_media } : {}),

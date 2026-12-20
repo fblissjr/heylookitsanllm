@@ -44,6 +44,10 @@ export const PRESET_ASSIST_TOOLS = [
       type: 'object',
       properties: {
         name: { type: 'string', description: 'Preset name' },
+        description: {
+          type: ['string', 'null'],
+          description: 'Optional short user-facing description; omit to keep existing description.',
+        },
         system_prompt: {
           type: ['string', 'null'],
           description: 'Full updated system prompt text (null for settings-only).',
@@ -183,6 +187,7 @@ function executePresetTool(name, input, byName, staged) {
   if (name === 'list_presets') {
     const items = [...byName.values()].map((p) => ({
       name: p.name,
+      description: p.description ?? null,
       has_system_prompt: Boolean(p.system_prompt),
       prompt_chars: (p.system_prompt ?? '').length,
       params: p.params ?? {},
@@ -203,6 +208,7 @@ function executePresetTool(name, input, byName, staged) {
     return {
       text: JSON.stringify({
         name: found.name,
+        description: found.description ?? null,
         system_prompt: found.system_prompt ?? null,
         params: found.params ?? {},
       }),
@@ -252,10 +258,17 @@ function executePresetTool(name, input, byName, staged) {
     }
 
     const baseMeta = prevStaged ?? existing ?? null;
+    let description;
+    if (Object.hasOwn(args, 'description')) {
+      description = normalizePrompt(args.description);
+    } else if (baseMeta && baseMeta.description !== undefined) {
+      description = baseMeta.description;
+    }
     const entry = {
       name: presetName,
       system_prompt: systemPrompt,
       params,
+      ...(description !== undefined ? { description } : {}),
     };
     if (baseMeta) {
       if (baseMeta.prompt_mode !== undefined) entry.prompt_mode = baseMeta.prompt_mode;

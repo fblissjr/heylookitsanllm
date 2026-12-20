@@ -124,7 +124,7 @@ export function createPresetBar(ctx, {
   }
 
   const fingerprint = () => JSON.stringify(presets.map((p) => [
-    p.id, p.name, p.updated_at, p.kind, p.namespace, p.composition, p.tags,
+    p.id, p.name, p.description ?? null, p.updated_at, p.kind, p.namespace, p.composition, p.tags,
   ]));
 
   const byId = () => new Map(presets.map((p) => [p.id, p]));
@@ -466,6 +466,44 @@ export function createPresetBar(ctx, {
     }
   }
 
+  const isResetPreset = (p) => (
+    Array.isArray(p?.tags)
+    && p.tags.includes('reset')
+    && Object.keys(p?.params ?? {}).length === 0
+  );
+
+  function applyResetSampler(preset) {
+    const map = byId();
+    const nonSamplerIds = readStackIds().filter((id) => presetKind(map.get(id)) !== 'sampler');
+    bag.apply({});
+    writeStackIds([...nonSamplerIds, preset.id]);
+    reportStatus(`Reset knobs via "${preset.name}" (prompt unchanged).`);
+    drawer.requestRebuild({ force: true });
+    syncIndicator();
+    if (pickerDialog?.open) renderRolePickerList();
+  }
+
+  function applyQuickPreset(preset) {
+    if (!preset) return;
+    if (isResetPreset(preset)) {
+      applyResetSampler(preset);
+      return;
+    }
+    if (presetKind(preset) === 'sampler') {
+      const map = byId();
+      const nonSamplerIds = readStackIds().filter((id) => presetKind(map.get(id)) !== 'sampler');
+      return applyStack([...nonSamplerIds, preset.id], {
+        applyPrompt: false,
+        applyMedia: false,
+        applyParams: true,
+        forceApplyParams: true,
+        replaceMedia: false,
+        statusNote: `Applied knobs "${preset.name}" (prompt unchanged).`,
+      });
+    }
+    return activatePreset(preset);
+  }
+
   // Channel-driven preset action based on server-derived `kind`.
   function activatePreset(preset) {
     const kind = presetKind(preset);
@@ -547,6 +585,10 @@ export function createPresetBar(ctx, {
           replaceMedia: false,
           statusNote: `Removed knobs "${preset.name}".`,
         });
+      }
+      if (isResetPreset(preset)) {
+        applyResetSampler(preset);
+        return;
       }
       return applyStack([...curIds, preset.id], {
         applyPrompt: false,
@@ -1180,7 +1222,17 @@ export function createPresetBar(ctx, {
     ]);
   }
 
-  return { buildSection, onDrawerOpen, updateProvenance, refresh, syncIndicator, presetForNewDoc, promptState };
+  return {
+    buildSection,
+    onDrawerOpen,
+    updateProvenance,
+    refresh,
+    syncIndicator,
+    presetForNewDoc,
+    promptState,
+    getPresets: () => presets,
+    applyQuickPreset,
+  };
 }
 
 export function paintPresetChip(chip, info) {

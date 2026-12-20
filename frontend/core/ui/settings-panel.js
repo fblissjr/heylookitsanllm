@@ -269,7 +269,7 @@ export function createSettingsPanel({
       noteEl.hidden = !text;
       if (noteEl.textContent !== (text ?? '')) noteEl.textContent = text ?? '';
       if (key === 'thinking_budget_tokens') noteEl.title = budgetReason(thinking) ?? '';
-      if (meta.sub || meta.dependsOn?.enable_thinking === true) row.hidden = thinkingOff();
+      row.hidden = dependencyHidden(meta);
       return overridden;
     };
     control.addEventListener('change', () => { syncAll(); if (key === 'enable_thinking') syncDefaults(); });
@@ -289,6 +289,27 @@ export function createSettingsPanel({
 
   function thinkingOff() {
     return isThinkingOff(model, bag.raw(), { modelDefaults, samplerDefaults });
+  }
+
+  function dependencyHidden(meta) {
+    if (meta.dependsOn && typeof meta.dependsOn === 'object') {
+      for (const [depKey, cond] of Object.entries(meta.dependsOn)) {
+        if (depKey === 'enable_thinking' && cond === true) {
+          if (thinkingOff()) return true;
+          continue;
+        }
+        const raw = bag.get(depKey);
+        const eff = raw !== null && raw !== undefined ? raw : lookup(depKey);
+        if (cond === '>0') {
+          if (!(typeof eff === 'number' && Number.isFinite(eff) && eff > 0)) return true;
+        } else if (typeof cond === 'boolean') {
+          if (Boolean(eff) !== cond) return true;
+        }
+      }
+      return false;
+    }
+    if (meta.sub && meta.section === 'thinking') return thinkingOff();
+    return false;
   }
 
   const advancedSummary = createEl('summary', {}, ['Advanced']);

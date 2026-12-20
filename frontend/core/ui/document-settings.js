@@ -151,6 +151,8 @@ export function createDocumentSettings(ctx, adapter = {}) {
     unregisterDrawer = ctx.shell.registerDrawer({
       bag,
       samplers: 'enabled',
+      presets: () => presetBar.getPresets?.() ?? [],
+      onApplyPreset: (p) => presetBar.applyQuickPreset?.(p),
       ...props,
       ...drawerConfig,
       onOpen: callerOnOpen

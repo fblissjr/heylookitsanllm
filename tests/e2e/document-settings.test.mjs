@@ -209,3 +209,35 @@ test('drawerModelProps derives all 6 drawer getters from one model row with admi
   assert.deepEqual(props.requestFields(), ['temperature', 'enable_thinking', 'layer_contrast']);
   assert.ok(props.thinking()?.switch);
 });
+
+test('createDocumentSettings wires Quick Guide presets and onApplyPreset into registerDrawer', async () => {
+  const ctx = makeCtx();
+  const samplePresets = [
+    { id: 'p-reset', name: 'vendor-default', tags: ['default', 'reset'], params: {} },
+    { id: 'p-xtc', name: 'creative-anti-cliche-xtc', tags: ['creative'], params: { temperature: 1.05, xtc_probability: 0.65 } },
+  ];
+  ctx.server.getPresets = async () => samplePresets;
+  let stack = ['p-xtc'];
+  const ds = createDocumentSettings(ctx, {
+    noun: 'conversation',
+    docId: () => 'c1',
+    getModelRow: () => ({ id: 'm1', capabilities: ['chat'] }),
+    getPrompt: () => 'keep me',
+    setPrompt: () => { throw new Error('reset preset must not touch prompt'); },
+    getStack: () => stack,
+    setStack: (ids) => { stack = ids; },
+    drawerConfig: {},
+  });
+  assert.equal(ctx.drawerRegs.length, 1);
+  const reg = ctx.drawerRegs[0];
+  assert.equal(typeof reg.presets, 'function');
+  assert.equal(typeof reg.onApplyPreset, 'function');
+
+  await ds.presetBar.refresh({ force: true });
+  assert.deepEqual(reg.presets().map((p) => p.name), ['vendor-default', 'creative-anti-cliche-xtc']);
+
+  ds.bag.set('temperature', 1.2);
+  reg.onApplyPreset(samplePresets[0]);
+  assert.deepEqual(ds.bag.snapshot(), {});
+  assert.deepEqual(stack, ['p-reset']);
+});

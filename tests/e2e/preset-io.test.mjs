@@ -281,3 +281,52 @@ test('Wave 3.2: presets applet pure helpers parse tags, filter cards, and format
   assert.equal(matchesFilter(p, { query: '', kind: 'base', namespace: '__all__' }), false);
   assert.equal(matchesFilter(p, { query: '', kind: 'sampler', namespace: 'bundled' }), true);
 });
+
+test('runPresetAssist preserves existing description when omitted and stages updates when provided', async () => {
+  const existing = {
+    id: '1',
+    name: 'Lens',
+    description: 'Original summary',
+    system_prompt: 'Be terse.',
+    params: { temperature: 0.4 },
+  };
+  const repliesKeep = [
+    {
+      content: [{
+        type: 'tool_use',
+        id: 'tu_keep',
+        name: 'propose_preset_update',
+        input: { name: 'Lens', system_prompt: 'Be briefer.' },
+      }],
+    },
+    { content: [{ type: 'text', text: 'Done.' }] },
+  ];
+  const keepRes = await runPresetAssist({
+    createMessage: async () => repliesKeep.shift(),
+    model: 'tool-llm',
+    instruction: 'Shorten.',
+    presets: [existing],
+    targetNames: ['Lens'],
+  });
+  assert.equal(keepRes.proposals[0].description, 'Original summary');
+
+  const repliesUpdate = [
+    {
+      content: [{
+        type: 'tool_use',
+        id: 'tu_upd',
+        name: 'propose_preset_update',
+        input: { name: 'Lens', description: 'Crisp rewrite' },
+      }],
+    },
+    { content: [{ type: 'text', text: 'Done.' }] },
+  ];
+  const updRes = await runPresetAssist({
+    createMessage: async () => repliesUpdate.shift(),
+    model: 'tool-llm',
+    instruction: 'Update description.',
+    presets: [existing],
+    targetNames: ['Lens'],
+  });
+  assert.equal(updRes.proposals[0].description, 'Crisp rewrite');
+});

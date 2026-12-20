@@ -163,6 +163,18 @@ function buildDiffBlock(item) {
     );
   }
 
+  if (item.descriptionChanged) {
+    const oldDesc = item.existing?.description || '(none)';
+    const newDesc = item.incoming.description || '(none)';
+    children.push(
+      createEl('div', { class: 'preset-diff__label small muted' }, ['Description']),
+      createEl('div', { class: 'preset-diff__code' }, [
+        createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [`- ${oldDesc}`]),
+        createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [`+ ${newDesc}`]),
+      ]),
+    );
+  }
+
   if (item.tagsChanged) {
     const oldTags = (item.existing?.tags ?? []).map((t) => `#${t}`).join(' ') || '(none)';
     const newTags = (item.incoming.tags ?? []).map((t) => `#${t}`).join(' ') || '(none)';
@@ -258,6 +270,9 @@ export function openImportDialog(ctx, plan, { source = 'import', assistantText =
         createEl('p', { class: 'preset-import__note' }, [
           `New preset "${item.incoming.name}".`,
         ]),
+        item.incoming.description
+          ? createEl('p', { class: 'preset-card__desc muted small' }, [item.incoming.description])
+          : null,
         createEl('div', { class: 'preset-card__knobs muted small' }, [knobSummary(item.incoming.params)]),
         item.incoming.system_prompt
           ? createEl('div', { class: 'preset-card__prompt' }, [item.incoming.system_prompt])
@@ -513,6 +528,9 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
       if (!item.existing) {
         const createdRow = await api.createPreset({
           name: item.incoming.name,
+          ...(item.incoming.description
+            ? { description: item.incoming.description }
+            : {}),
           system_prompt: item.incoming.system_prompt,
           params: item.incoming.params,
           ...(item.incoming.prompt_mode
@@ -550,6 +568,9 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
           }
         }
         const savedRow = await api.updatePreset(item.existing.id, {
+          ...(item.incoming.description !== undefined
+            ? { description: item.incoming.description }
+            : {}),
           system_prompt: item.incoming.system_prompt,
           params: item.incoming.params,
           ...(item.incoming.external_key && !item.existing.external_key

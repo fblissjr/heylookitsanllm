@@ -543,3 +543,36 @@ test('Wave 2B: hydratePresetSchema preserves help/description, formatHelpBadges 
     Object.assign(PARAM_META.top_p, prevTopP);
   }
 });
+
+test('createSettingsPanel evaluates dependsOn conditions for xtc_threshold and thinking_budget_tokens', () => {
+  const bag = createSettingsBag();
+  bag.setMany({ enable_thinking: false, xtc_probability: 0 });
+  const findRow = (panel, id) => {
+    const queue = [panel];
+    while (queue.length) {
+      const node = queue.shift();
+      if (!node || typeof node !== 'object') continue;
+      if (node.className?.includes('settings-row') && !node.className.includes('settings-row__')) {
+        const match = node.querySelectorAll('input, select').find((el) => el.id === id);
+        if (match) return node;
+      }
+      if (Array.isArray(node.children)) queue.push(...node.children);
+    }
+    return null;
+  };
+  const caps = ['thinking', 'thinking_budget'];
+  const panelOff = createSettingsPanel({ bag, caps, idPrefix: 'dep-off' });
+  const xtcRowOff = findRow(panelOff, 'dep-off-xtc_threshold');
+  const budgetRowOff = findRow(panelOff, 'dep-off-thinking_budget_tokens');
+  assert.ok(xtcRowOff && budgetRowOff);
+  assert.equal(xtcRowOff.hidden, true, 'xtc_threshold should hide when xtc_probability is 0');
+  assert.equal(budgetRowOff.hidden, true, 'thinking_budget_tokens should hide when thinking is off');
+
+  // Revealing xtc_probability > 0 shows xtc_threshold even while enable_thinking is false.
+  const xtcProbInput = panelOff.querySelectorAll('input').find((el) => el.id === 'dep-off-xtc_probability');
+  assert.ok(xtcProbInput);
+  xtcProbInput.value = '0.6';
+  xtcProbInput.dispatch('input');
+  assert.equal(xtcRowOff.hidden, false, 'xtc_threshold should reveal when xtc_probability > 0');
+  assert.equal(budgetRowOff.hidden, true, 'thinking_budget_tokens stays hidden when thinking is off');
+});
