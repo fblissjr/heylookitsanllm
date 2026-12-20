@@ -411,7 +411,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
   const thinkingEl = createEl('div', { class: 'cfg-tmpl__thinking muted small' });
   const sourcesEl = createEl('ul', { class: 'cfg-tmpl__sources' });
   const body = createEl('div', { class: 'cfg-tmpl__inner' },
-    [originEl, thinkingEl, sourcesEl, label, area, actions, statusEl, previewBox]);
+    [originEl, thinkingEl, sourcesEl, previewBox, label, area, actions, statusEl]);
 
   const el = createEl('details', { class: 'cfg-section cfg-tmpl' }, [
     createEl('summary', { class: 'cfg-section__title' }, ['Chat template']),
@@ -427,6 +427,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
   let previewTimer = null;
   let previewCtl = null;
   let previewSeq = 0;
+  const previewButtons = new Map();
 
   const fmtDelta = (n, unit) => {
     if (n == null) return null;
@@ -438,6 +439,9 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
     previewOffBtn.setAttribute('aria-pressed', previewMode === 'off' ? 'true' : 'false');
     previewOnBtn.setAttribute('aria-pressed', previewMode === 'on' ? 'true' : 'false');
     previewDiffBtn.setAttribute('aria-pressed', previewMode === 'diff' ? 'true' : 'false');
+    for (const [srcName, btn] of previewButtons) {
+      btn.setAttribute('aria-pressed', previewTarget?.label === srcName ? 'true' : 'false');
+    }
     previewBackBtn.hidden = !previewTarget;
     previewTitleEl.textContent = previewTarget
       ? `Previewing: ${previewTarget.label}`
@@ -646,6 +650,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
   // is deliberately not saveable -- an identical override is how a stale one
   // outlives a newer vendor file.
   function renderSources(sources, overridePresent) {
+    previewButtons.clear();
     sourcesEl.replaceChildren(...sources.map((src) => {
       const facts = [src.provenance + (src.download_commit ? ` @${src.download_commit.slice(0, 8)}` : ''),
         src.sha256.slice(0, 12)];
@@ -655,19 +660,38 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
       if (src.thinking) facts.push(`thinking: ${thinkingParts(src.thinking).join('; ')}`);
       const inEditor = src.in_force && !overridePresent;
       const previewBtn = !inEditor
-        ? createEl('button', { class: 'btn btn--sm btn--ghost', type: 'button' }, ['Preview'])
+        ? createEl('button', {
+          class: 'btn btn--sm btn--ghost',
+          type: 'button',
+          'aria-pressed': previewTarget?.label === src.source ? 'true' : 'false',
+        }, ['Preview'])
         : null;
-      previewBtn?.addEventListener('click', () => {
-        previewTarget = { label: src.source, template: src.template };
-        refreshPreview();
-      });
-      const canApply = src.source !== 'heylook override' && !src.in_force && !area.disabled;
+      if (previewBtn) {
+        previewButtons.set(src.source, previewBtn);
+        previewBtn.addEventListener('click', () => {
+          previewTarget = { label: src.source, template: src.template };
+          for (const [srcName, btn] of previewButtons) {
+            btn.setAttribute('aria-pressed', srcName === src.source ? 'true' : 'false');
+          }
+          refreshPreview();
+          const reduced = typeof window !== 'undefined'
+            && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+          previewBox.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
+        });
+      }
+      const isVariant = src.provenance === 'heylook variant' || src.provenance === 'bundled variant';
+      const canApply = isVariant && !src.in_force && !area.disabled;
       const applyBtn = canApply
         ? createEl('button', { class: 'btn btn--sm', type: 'button' }, ['Apply'])
         : null;
-      applyBtn?.addEventListener('click', () =>
-        commit(() => api.adminSetChatTemplate(model.id, { template: src.template }),
-          `Applying ${src.source}…`));
+      if (applyBtn) {
+        armedConfirm(
+          applyBtn,
+          () => commit(() => api.adminSetChatTemplate(model.id, { template: src.template }),
+            `Applying ${src.source}…`),
+          'Confirm apply?',
+        );
+      }
       const copy = inEditor
         ? createEl('span', { class: 'muted small' }, ['shown in the editor below; edit it to make an override'])
         : createEl('button', { class: 'btn btn--sm btn--ghost', type: 'button',

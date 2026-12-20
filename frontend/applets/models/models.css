@@ -179,7 +179,7 @@
     .cfg-tmpl__source {
       display: flex;
       flex-wrap: wrap;
-      align-items: baseline;
+      align-items: center;
       gap: 0.4rem;
       overflow-wrap: anywhere;
       padding: var(--space-2) 0.6rem;
@@ -238,7 +238,9 @@
       flex-wrap: wrap;
       gap: 0.25rem;
     }
-    .cfg-tmpl__preview-tabs .btn[aria-pressed="true"] {
+    .cfg-tmpl__preview-tabs .btn[aria-pressed="true"],
+    .cfg-tmpl__source .btn[aria-pressed="true"] {
+      background: var(--brand-tint);
       border-color: var(--accent);
       color: var(--ink);
     }

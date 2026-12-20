@@ -347,3 +347,98 @@ test('createServerStore skips re-emitting models/admin when forced refreshes ret
   assert.equal(modelEvents, 2);
   assert.equal(adminEvents, 2);
 });
+
+test('PARAM_META contract: Settings panel, Presets knobControl, and Loom sanitizeParamsForModel stay in sync', async () => {
+  const { knobControl } = await import('../../frontend/applets/presets/index.js');
+  const { sanitizeParamsForModel } = await import('../../frontend/applets/loom/substrates.js');
+  const allowedTypes = new Set(['number', 'thinking', 'depth', 'tristate', 'select', 'checkbox']);
+  const allCaps = ['chat', ...new Set(Object.values(PARAM_META).map((m) => m.requiresCap).filter(Boolean))];
+  const fullModel = {
+    id: 'full-model',
+    capabilities: allCaps,
+    engine: {
+      thinking: {
+        depth: { values: ['low', 'high'], off: [], aliases: {}, unknown: 'reject' },
+        budget: { enforced: true },
+        preserve_thinking: { variable: 'preserve_thinking', default: true },
+      },
+    },
+  };
+
+  const panel = createSettingsPanel({
+    bag: createSettingsBag(),
+    idPrefix: 'contract',
+    caps: allCaps,
+    thinking: fullModel.engine.thinking,
+  });
+
+  for (const [key, meta] of Object.entries(PARAM_META)) {
+    assert.ok(allowedTypes.has(meta.type), `PARAM_META.${key} has unknown type "${meta.type}"`);
+    if (!meta.foldedInto) {
+      assert.ok(panel.querySelector(`#contract-${key}`), `createSettingsPanel missing control for ${key}`);
+    }
+    const initial = (meta.type === 'thinking' || meta.type === 'checkbox' || meta.type === 'tristate')
+      ? true
+      : meta.type === 'select'
+        ? meta.options[0]
+        : meta.type === 'depth'
+          ? 'high'
+          : String(meta.min ?? 1);
+    const ctrl = knobControl(key, meta, initial, `preset-${key}`);
+    if (meta.type === 'thinking' || meta.type === 'checkbox' || meta.type === 'tristate') {
+      assert.equal(ctrl.el.tagName, 'SELECT', `Presets knobControl must render <select> for ${key} (${meta.type})`);
+      assert.equal(ctrl.read(), true, `Presets knobControl must read boolean true for ${key}`);
+      ctrl.el.value = 'false';
+      assert.equal(ctrl.read(), false);
+      ctrl.el.value = '';
+      assert.equal(ctrl.read(), null);
+    } else if (meta.type === 'select') {
+      assert.equal(ctrl.el.tagName, 'SELECT', `Presets knobControl must render <select> for ${key}`);
+      assert.equal(ctrl.read(), meta.options[0]);
+    } else if (meta.type === 'number') {
+      assert.equal(ctrl.el.type, 'number', `Presets knobControl must render number input for ${key}`);
+      assert.equal(ctrl.read(), meta.min ?? 1);
+    } else {
+      assert.equal(ctrl.el.type, 'text', `Presets knobControl must render text input for ${key}`);
+      assert.equal(ctrl.read(), 'high');
+    }
+  }
+
+  // Loom must forward every PARAM_META key when supported (enable_thinking/budget fold into wire `thinking`).
+  const sample = {
+    enable_thinking: true,
+    reasoning_effort: 'high',
+    preserve_thinking: false,
+    thinking_budget_tokens: 256,
+    thinking_loop_guard: 'standard',
+    temperature: 0.7,
+    max_tokens: 512,
+    top_p: 0.9,
+    top_k: 40,
+    min_p: 0.05,
+    repetition_penalty: 1.1,
+    repetition_context_size: 64,
+    presence_penalty: 0.2,
+    loop_contrast: 0.5,
+    layer_contrast: 0.6,
+    seed: 42,
+  };
+  for (const key of Object.keys(PARAM_META)) {
+    assert.ok(key in sample, `contract sample missing PARAM_META key "${key}"`);
+  }
+  const { params, warnings } = sanitizeParamsForModel(sample, fullModel);
+  assert.deepEqual(warnings, []);
+  for (const key of Object.keys(PARAM_META)) {
+    if (key === 'enable_thinking' || key === 'thinking_budget_tokens') {
+      assert.deepEqual(params.thinking, { type: 'enabled', budget_tokens: 256 });
+    } else {
+      assert.equal(params[key], sample[key], `Loom sanitizeParamsForModel dropped ${key}`);
+    }
+  }
+  const dropped = sanitizeParamsForModel(
+    { preserve_thinking: true },
+    { id: 'plain', capabilities: ['chat'], engine: {} },
+  );
+  assert.equal('preserve_thinking' in dropped.params, false);
+  assert.ok(dropped.warnings.some((w) => w.includes('preserve_thinking')));
+});

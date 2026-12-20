@@ -527,3 +527,19 @@ test('v2.0.540: tail-follower pin ignores post-mutation drift and compact .btn--
   assert.match(primitivesCss, /:is\(\.message__actions[\s\S]*?\.code-block__head\)\s+\.btn--sm\s*\{[^}]*min-height:\s*26px;/);
   assert.doesNotMatch(primitivesCss, /:where\(\.message__actions[\s\S]*?:where\(\.btn--sm\)/);
 });
+
+test('form overflow safety, active template preview contrast, and safe variant-only Apply', () => {
+  const primitivesCss = readFileSync(new URL('../../frontend/css/primitives.css', import.meta.url), 'utf8');
+  const controlBlock = primitivesCss.match(/\.input,\s*select,\s*textarea\s*\{[^}]*\}/);
+  assert.ok(controlBlock && /max-width:\s*100%/.test(controlBlock[0]), 'form controls must cap max-width: 100%');
+  assert.ok(controlBlock && /min-width:\s*0/.test(controlBlock[0]), 'form controls must set min-width: 0');
+
+  const modelsCss = readFileSync(new URL('../../frontend/applets/models/models.css', import.meta.url), 'utf8');
+  assert.match(modelsCss, /\.cfg-tmpl__preview-tabs\s+\.btn\[aria-pressed="true"\],\s*\.cfg-tmpl__source\s+\.btn\[aria-pressed="true"\]\s*\{[^}]*background:\s*var\(--brand-tint\);/);
+
+  const modelConfigJs = readFileSync(new URL('../../frontend/js/model-config.js', import.meta.url), 'utf8');
+  assert.match(modelConfigJs, /\[originEl,\s*thinkingEl,\s*sourcesEl,\s*previewBox,\s*label,\s*area,\s*actions,\s*statusEl\]/);
+  assert.match(modelConfigJs, /const isVariant = src\.provenance === 'heylook variant' \|\| src\.provenance === 'bundled variant';/);
+  assert.match(modelConfigJs, /const canApply = isVariant && !src\.in_force && !area\.disabled;/);
+  assert.match(modelConfigJs, /armedConfirm\(\s*applyBtn,/);
+});

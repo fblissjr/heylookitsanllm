@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.545] - 2026-12-20
+
+Holistic `PARAM_META` consumer parity, mobile form-control overflow safety, and Chat template panel UX/safety fixes (`frontend/{applets/{loom/substrates.js,models/models.css,presets/index.js},css/primitives.css,js/model-config.js}`, `tests/e2e/{frontend-fixes,settings-bag}.test.mjs`, `src/heylook_llm/__init__.py`, `CHANGELOG.md`).
+- **`PARAM_META` parity (`frontend/applets/presets/index.js`, `frontend/applets/loom/substrates.js`):** Handled `meta.type === 'tristate'` in Presets `knobControl()` (rendering a boolean `<select>` instead of falling through to `<input type="text">`) and exported `knobControl` for direct contract testing; forwarded capability-gated `preserve_thinking` independently of `enable_thinking` in Loom's `sanitizeParamsForModel()`.
+- **Mobile form-control overflow & tab contrast (`frontend/css/primitives.css`, `frontend/applets/models/models.css`):** Added `max-width: 100%; min-width: 0;` to `.input, select, textarea` so Dynamic Type controls (`17px`+ on iOS) never widen past flex containers; centered `.cfg-tmpl__source` rows and added `background: var(--brand-tint)` to active `.cfg-tmpl__preview-tabs` and `.cfg-tmpl__source` preview buttons.
+- **Chat template panel UX & safe writes (`frontend/js/model-config.js`):** Moved `previewBox` directly below `sourcesEl` (above the 16-row `Template body` textarea), synced immediate `aria-pressed` feedback on source `Preview` buttons, scrolled `previewBox` smoothly into view (`prefers-reduced-motion`-safe), restricted `Apply` to variant rows (`heylook variant` / `bundled variant`) so shipped vendor/embedded ladder rungs never write stale duplicate overrides, and wrapped `Apply` in `armedConfirm` (`Confirm apply?`).
+- **Tests:** Added a full `PARAM_META` contract test across `createSettingsPanel`, `presets` `knobControl`, and Loom `sanitizeParamsForModel` in `tests/e2e/settings-bag.test.mjs`, plus CSS/template-panel assertions in `tests/e2e/frontend-fixes.test.mjs`.
+
 ## [2.0.544] - 2026-12-20
 
 Native pure-MLX quantization expansion: general lossless `compressed-tensors` repacking (`--mode ct`), calibrated `oQe` (imatrix + BF16-aware Metal LSQ refit + MACaQ Flip-Refinement), data-free `mxfp4_ceil_x` / NVFP4 Four-Over-Six observers, and architecture-verified offline Hadamard rotations (`scripts/_quant_ops.py`, `scripts/convert_mlx.py`, `tests/unit/test_convert_mlx.py`, `docs/mlx_conversion_guide.md`, `scripts/README.md`, `docs/project/active/gemma4-31b-optimization.md`, `docs/project/CURRENT.md`).

@@ -1192,8 +1192,8 @@ function buildReadout(ctx, preset) {
 // edit (prompt + knobs), the one overwrite
 // ---------------------------------------------------------------------------
 
-function knobControl(key, meta, value, id) {
-  if (meta.type === 'thinking' || meta.type === 'checkbox') {
+export function knobControl(key, meta, value, id) {
+  if (meta.type === 'thinking' || meta.type === 'checkbox' || meta.type === 'tristate') {
     const sel = createEl('select', { id, class: 'input' }, [
       createEl('option', { value: '' }, ['not set']),
       createEl('option', { value: 'true' }, ['on']),

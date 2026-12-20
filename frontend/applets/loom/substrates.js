@@ -372,6 +372,14 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
     }
   }
 
+  if (typeof src.preserve_thinking === 'boolean') {
+    if (hasCaps && !caps.has('preserve_thinking')) {
+      warnings.push(`Dropped preserve_thinking (not supported by ${modelRow.id}).`);
+    } else {
+      out.preserve_thinking = src.preserve_thinking;
+    }
+  }
+
   return { params: out, warnings };
 }
 
