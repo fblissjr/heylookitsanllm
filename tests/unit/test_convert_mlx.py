@@ -507,11 +507,17 @@ def test_convert_gemma4_compressed_tensors_auto_mode(tmp_path: Path):
     summary = _CONV.convert_checkpoint(
         src, dst, mode="auto", overwrite=True, verify=True, verbose=False
     )
-    assert summary["mode"] == "ct_int4"
+    assert summary["mode"] == "ct"
     assert summary["counts"]["repacked"] > 0
     assert summary["verify"]["max_bias_ratio_err"] == 0.0
     out_cfg = json.loads((dst / "config.json").read_text(encoding="utf-8"))
     assert out_cfg["quantization"] == {"group_size": 32, "bits": 4, "mode": "affine"}
+
+    # Legacy alias mode="ct_int4" resolves cleanly to "ct".
+    alias_sum = _CONV.convert_checkpoint(
+        src, tmp_path / "ct_alias_dst", mode="ct_int4", overwrite=True, verify=True, verbose=False
+    )
+    assert alias_sum["mode"] == "ct"
 
 
 @pytest.mark.unit
@@ -580,4 +586,748 @@ def test_shard_buckets_and_logit_parity_math():
     assert shifted["kl_max"] < 1e-12
     assert shifted["top1_agree"] == 1.0
     assert shifted["logit_mae"] == pytest.approx(12.5)
+
+
+def _pack_ct_int_generic(
+    codes_u: np.ndarray,
+    num_bits: int,
+    *,
+    packed_dim: int = 1,
+) -> np.ndarray:
+    """Pack unsigned integer codes ``[0, 2**num_bits - 1]`` in CT int32 layout."""
+    pack_factor = 32 // num_bits
+    arr = codes_u.astype(np.uint32)
+    if packed_dim == 0:
+        arr = arr.T
+    rows, cols = arr.shape
+    pad = (-cols) % pack_factor
+    if pad:
+        arr = np.pad(arr, ((0, 0), (0, pad)), mode="constant")
+    grouped = arr.reshape(rows, -1, pack_factor)
+    shifts = (np.arange(pack_factor, dtype=np.uint32) * num_bits).reshape(1, 1, pack_factor)
+    packed_u32 = np.sum(grouped << shifts, axis=-1, dtype=np.uint32)
+    packed_i32 = packed_u32.view(np.int32)
+    return packed_i32.T if packed_dim == 0 else packed_i32
+
+
+@pytest.mark.unit
+def test_ct_zero_point_guard_and_asymmetric_packed_zp():
+    packed_i32, w_scale, w_shape, ref = _pack_ct_int4_tensor((32, 128), seed=11)
+    prefix = "model.language_model.layers.0.mlp.down_proj"
+    base_raw = {
+        f"{prefix}.weight_packed": packed_i32,
+        f"{prefix}.weight_scale": w_scale,
+        f"{prefix}.weight_shape": w_shape,
+        f"{prefix}.weight_zero_point": mx.zeros_like(w_scale),
+    }
+    # Ambiguous unpacked weight_zero_point == 0 without symmetric=True must fail closed!
+    with pytest.raises(ValueError, match="Ambiguous unpacked weight_zero_point"):
+        _CONV.convert_compressed_tensors(base_raw, raw_cfg=None)
+
+    # With symmetric=True declared in quantization_config, zero_point == 0 maps cleanly to -8*scale.
+    sym_cfg = {
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "config_groups": {
+                "g0": {
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "int",
+                        "symmetric": True,
+                        "strategy": "group",
+                        "group_size": 32,
+                    }
+                }
+            },
+        }
+    }
+    converted, specs = _CONV.convert_compressed_tensors(base_raw, raw_cfg=sym_cfg)
+    assert specs[prefix] == {"group_size": 32, "bits": 4, "mode": "affine"}
+    got = np.asarray(
+        mx.dequantize(
+            converted[f"{prefix}.weight"],
+            converted[f"{prefix}.scales"].astype(mx.float32),
+            converted[f"{prefix}.biases"].astype(mx.float32),
+            group_size=32,
+            bits=4,
+        )
+    )
+    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
+    # Asymmetric packed int32 weight_zero_point (packed_dim=0) at 4-bit g64.
+    rng = np.random.default_rng(19)
+    n_rows, k_cols, gs = 32, 128, 64
+    codes_u = rng.integers(0, 16, size=(n_rows, k_cols), dtype=np.int32)
+    zp_u = rng.integers(0, 16, size=(n_rows, k_cols // gs), dtype=np.int32)
+    scales_f = rng.uniform(0.005, 0.05, size=(n_rows, k_cols // gs)).astype(np.float32)
+    scales_mx = mx.array(scales_f).astype(mx.bfloat16)
+    scales_bf16 = np.asarray(scales_mx.astype(mx.float32))
+    asym_cfg = {
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "config_groups": {
+                "g0": {
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "int",
+                        "symmetric": False,
+                        "strategy": "group",
+                        "group_size": gs,
+                    }
+                }
+            },
+        }
+    }
+    asym_raw = {
+        f"{prefix}.weight_packed": mx.array(_pack_ct_int_generic(codes_u, 4, packed_dim=1)),
+        f"{prefix}.weight_scale": scales_mx,
+        f"{prefix}.weight_zero_point": mx.array(_pack_ct_int_generic(zp_u, 4, packed_dim=0)),
+        f"{prefix}.weight_shape": mx.array([n_rows, k_cols], dtype=mx.int64),
+    }
+    asym_out, asym_specs = _CONV.convert_compressed_tensors(asym_raw, raw_cfg=asym_cfg)
+    assert asym_specs[prefix] == {"group_size": gs, "bits": 4, "mode": "affine"}
+    ref_asym = (
+        (codes_u.reshape(n_rows, k_cols // gs, gs) - zp_u[:, :, None]) * scales_bf16[:, :, None]
+    ).reshape(n_rows, k_cols)
+    got_asym = np.asarray(
+        mx.dequantize(
+            asym_out[f"{prefix}.weight"],
+            asym_out[f"{prefix}.scales"].astype(mx.float32),
+            asym_out[f"{prefix}.biases"].astype(mx.float32),
+            group_size=gs,
+            bits=4,
+        )
+    )
+    # Biases stored in bfloat16 introduce at most 1 ULP of bias (~1e-2 relative).
+    np.testing.assert_allclose(got_asym, ref_asym, rtol=1e-2, atol=2e-3)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("num_bits", "group_size"),
+    [(2, 32), (3, 32), (5, 64), (6, 64), (8, 128)],
+)
+def test_ct_arbitrary_bit_widths_exact_repack(num_bits: int, group_size: int):
+    rng = np.random.default_rng(100 + num_bits)
+    n_rows, k_cols = 16, 128
+    offset = 1 << (num_bits - 1)
+    codes_s = rng.integers(-offset, offset, size=(n_rows, k_cols), dtype=np.int32)
+    codes_u = codes_s + offset
+    scales_mx = mx.array(
+        rng.uniform(0.004, 0.04, size=(n_rows, k_cols // group_size)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    scales_bf16 = np.asarray(scales_mx.astype(mx.float32))
+    ref = (
+        codes_s.reshape(n_rows, k_cols // group_size, group_size) * scales_bf16[:, :, None]
+    ).reshape(n_rows, k_cols)
+    prefix = "layer.proj"
+    cfg = {
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "config_groups": {
+                "g0": {
+                    "weights": {
+                        "num_bits": num_bits,
+                        "type": "int",
+                        "symmetric": True,
+                        "strategy": "group",
+                        "group_size": group_size,
+                    }
+                }
+            },
+        }
+    }
+    raw = {
+        f"{prefix}.weight_packed": mx.array(_pack_ct_int_generic(codes_u, num_bits, packed_dim=1)),
+        f"{prefix}.weight_scale": scales_mx,
+        f"{prefix}.weight_shape": mx.array([n_rows, k_cols], dtype=mx.int64),
+    }
+    out, specs = _CONV.convert_compressed_tensors(raw, raw_cfg=cfg)
+    assert specs[prefix] == {"group_size": group_size, "bits": num_bits, "mode": "affine"}
+    got = np.asarray(
+        mx.dequantize(
+            out[f"{prefix}.weight"],
+            out[f"{prefix}.scales"].astype(mx.float32),
+            out[f"{prefix}.biases"].astype(mx.float32),
+            group_size=group_size,
+            bits=num_bits,
+        )
+    )
+    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.unit
+def test_ct_mxfp4_mxfp8_and_nvfp4_repack_and_guards():
+    mx.random.seed(21)
+    w = mx.random.normal((16, 128)).astype(mx.bfloat16)
+
+    # 1. MXFP4 lossless repack + raw byte 255 NaN guard.
+    w_mxfp4, s_mxfp4 = mx.quantize(w, group_size=32, bits=4, mode="mxfp4")
+    ref_mxfp4 = np.asarray(
+        mx.dequantize(w_mxfp4, s_mxfp4, group_size=32, bits=4, mode="mxfp4").astype(mx.float32)
+    )
+    mxfp4_cfg = {
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "mxfp4-pack-quantized",
+            "config_groups": {
+                "g0": {"weights": {"num_bits": 4, "type": "float", "group_size": 32}}
+            },
+        }
+    }
+    out, specs = _CONV.convert_compressed_tensors(
+        {
+            "p.weight_packed": w_mxfp4.view(mx.uint8),
+            "p.weight_scale": s_mxfp4,
+            "p.input_scale": mx.array([1.0], dtype=mx.float32),
+        },
+        raw_cfg=mxfp4_cfg,
+    )
+    assert specs["p"] == {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+    assert "p.input_scale" not in out
+    got_mxfp4 = np.asarray(
+        mx.dequantize(out["p.weight"], out["p.scales"], group_size=32, bits=4, mode="mxfp4").astype(
+            mx.float32
+        )
+    )
+    np.testing.assert_allclose(got_mxfp4, ref_mxfp4, rtol=0, atol=0)
+
+    bad_s = mx.array(np.full(s_mxfp4.shape, 255, dtype=np.uint8))
+    with pytest.raises(ValueError, match="byte 255"):
+        _CONV.convert_compressed_tensors(
+            {"p.weight_packed": w_mxfp4.view(mx.uint8), "p.weight_scale": bad_s},
+            raw_cfg=mxfp4_cfg,
+        )
+
+    # 2. MXFP8 lossless repack.
+    w_mxfp8, s_mxfp8 = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")
+    ref_mxfp8 = np.asarray(
+        mx.dequantize(w_mxfp8, s_mxfp8, group_size=32, bits=8, mode="mxfp8").astype(mx.float32)
+    )
+    mxfp8_cfg = {
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "mxfp8-quantized",
+            "config_groups": {
+                "g0": {"weights": {"num_bits": 8, "type": "float", "group_size": 32}}
+            },
+        }
+    }
+    out8, specs8 = _CONV.convert_compressed_tensors(
+        {"p.weight_packed": w_mxfp8.view(mx.uint8), "p.weight_scale": s_mxfp8},
+        raw_cfg=mxfp8_cfg,
+    )
+    assert specs8["p"] == {"group_size": 32, "bits": 8, "mode": "mxfp8"}
+    got_mxfp8 = np.asarray(
+        mx.dequantize(out8["p.weight"], out8["p.scales"], group_size=32, bits=8, mode="mxfp8").astype(
+            mx.float32
+        )
+    )
+    np.testing.assert_allclose(got_mxfp8, ref_mxfp8, rtol=0, atol=0)
+
+    # 3. NVFP4 unit passthrough, non-unit fail-closed + fallback, and SwitchLinear global_scale.
+    w_nv, s_nv = mx.quantize(w, group_size=16, bits=4, mode="nvfp4")
+    deq_nv = np.asarray(mx.dequantize(w_nv, s_nv, group_size=16, bits=4, mode="nvfp4").astype(mx.float32))
+    nv_cfg = {
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "nvfp4-pack-quantized",
+            "config_groups": {
+                "g0": {"weights": {"num_bits": 4, "type": "float", "group_size": 16}}
+            },
+        }
+    }
+    out_nv_unit, specs_nv_unit = _CONV.convert_compressed_tensors(
+        {
+            "p.weight_packed": w_nv.view(mx.uint8),
+            "p.weight_scale": s_nv,
+            "p.weight_global_scale": mx.array([1.0], dtype=mx.float32),
+        },
+        raw_cfg=nv_cfg,
+    )
+    assert specs_nv_unit["p"] == {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+    assert "p.global_scale" not in out_nv_unit
+
+    # Non-unit CT weight_global_scale (divisor = 4.0 -> inv_scale = 0.25) fails closed by default.
+    non_unit_raw = {
+        "p.weight_packed": w_nv.view(mx.uint8),
+        "p.weight_scale": s_nv,
+        "p.weight_global_scale": mx.array([4.0], dtype=mx.float32),
+    }
+    with pytest.raises(ValueError, match="non-unit global scale"):
+        _CONV.convert_compressed_tensors(non_unit_raw, raw_cfg=nv_cfg)
+
+    # Explicit fallback dequantizes cleanly with divisor semantics (deq / 4.0).
+    out_fb, specs_fb = _CONV.convert_compressed_tensors(
+        non_unit_raw, raw_cfg=nv_cfg, allow_nvfp4_dequant_fallback=True
+    )
+    assert "p" not in specs_fb
+    np.testing.assert_allclose(
+        np.asarray(out_fb["p.weight"].astype(mx.float32)), deq_nv * 0.25, rtol=1e-2, atol=1e-3
+    )
+
+    # SwitchLinear preserves non-unit ModelOpt weight_scale_2 (multiplier = 0.5 -> global_scale = 1344.0).
+    out_sw, specs_sw = _CONV.convert_compressed_tensors(
+        {
+            "e.weight_packed": w_nv.view(mx.uint8),
+            "e.weight_scale": s_nv,
+            "e.weight_scale_2": mx.array([0.5], dtype=mx.float32),
+        },
+        raw_cfg=nv_cfg,
+        switch_linear_prefixes={"e"},
+    )
+    assert specs_sw["e"] == {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+    assert float(out_sw["e.global_scale"].item()) == pytest.approx(0.5 * 2688.0)
+
+
+@pytest.mark.unit
+def test_repack_w4afp8_and_q8_0_blocks_exact():
+    rng = np.random.default_rng(33)
+    # 1. w4afp8 INT4-in-int8 (2 nibbles/byte, signed [-8, 7], g128).
+    n_rows, k_cols = 16, 256
+    signed_codes = rng.integers(-8, 8, size=(n_rows, k_cols), dtype=np.int8)
+    lo = signed_codes[:, 0::2].astype(np.uint8) & 0x0F
+    hi = (signed_codes[:, 1::2].astype(np.uint8) & 0x0F) << 4
+    w_i8 = mx.array((lo | hi).view(np.int8))
+    scales_mx = mx.array(rng.uniform(0.01, 0.1, size=(n_rows, k_cols // 128)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    scales_f = np.asarray(scales_mx.astype(mx.float32))
+    w_u32, sc, bi = _CONV._QOPS.repack_w4afp8_expert_int4(w_i8, scales_mx)
+    got = np.asarray(mx.dequantize(w_u32, sc.astype(mx.float32), bi.astype(mx.float32), group_size=128, bits=4))
+    ref = (signed_codes.astype(np.float32).reshape(n_rows, k_cols // 128, 128) * scales_f[:, :, None]).reshape(
+        n_rows, k_cols
+    )
+    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
+    # 2. Q8_0 blocks (n_rows, n_blocks, 34) uint8 -> MLX affine 8-bit g32.
+    n_blocks = 4
+    d_f16 = rng.uniform(0.01, 0.2, size=(n_rows, n_blocks)).astype(np.float16)
+    qs_i8 = rng.integers(-128, 128, size=(n_rows, n_blocks, 32), dtype=np.int8)
+    blocks = np.concatenate(
+        [d_f16.view(np.uint8).reshape(n_rows, n_blocks, 2), qs_i8.view(np.uint8)],
+        axis=-1,
+    )
+    w_q8, sc8, bi8 = _CONV._QOPS.repack_q8_0_blocks(mx.array(blocks))
+    got8 = np.asarray(mx.dequantize(w_q8, sc8.astype(mx.float32), bi8.astype(mx.float32), group_size=32, bits=8))
+    sc8_f = np.asarray(sc8.astype(mx.float32))
+    ref8 = (qs_i8.astype(np.float32) * sc8_f[:, :, None]).reshape(n_rows, n_blocks * 32)
+    np.testing.assert_allclose(got8, ref8, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.unit
+def test_microscale_mxfp4_ceil_x_and_nvfp4_four_over_six(tmp_path: Path):
+    rng = np.random.default_rng(77)
+    w_np = rng.normal(0.0, 0.2, size=(64, 256)).astype(np.float32)
+    # Inject a few heavy outliers + one all-zero group.
+    w_np[:, 0] *= 8.0
+    w_np[0, :32] = 0.0
+    w = mx.array(w_np).astype(mx.bfloat16)
+    w_ref = np.asarray(w.astype(mx.float32))
+
+    # MXFP4 ceil_x (c=7.25) vs stock mx.quantize(..., mode="mxfp4").
+    wq_cx, sc_cx = _CONV.quantize_mxfp4_ceil_x(w)
+    deq_cx = np.asarray(mx.dequantize(wq_cx, sc_cx, group_size=32, bits=4, mode="mxfp4").astype(mx.float32))
+    assert np.all(np.isfinite(deq_cx))
+    np.testing.assert_allclose(deq_cx[0, :32], 0.0, atol=0.0)
+    wq_stock, sc_stock = mx.quantize(w, group_size=32, bits=4, mode="mxfp4")
+    deq_stock = np.asarray(mx.dequantize(wq_stock, sc_stock, group_size=32, bits=4, mode="mxfp4").astype(mx.float32))
+    mse_cx = float(np.mean((deq_cx - w_ref) ** 2))
+    mse_stock = float(np.mean((deq_stock - w_ref) ** 2))
+    assert mse_cx < mse_stock
+
+    # NVFP4 Four-Over-Six vs stock mx.quantize(..., mode="nvfp4").
+    wq_46, sc_46 = _CONV.quantize_nvfp4_four_over_six(w)
+    deq_46 = np.asarray(mx.dequantize(wq_46, sc_46, group_size=16, bits=4, mode="nvfp4").astype(mx.float32))
+    assert np.all(np.isfinite(deq_46))
+    np.testing.assert_allclose(deq_46[0, :16], 0.0, atol=0.0)
+    wq_nv, sc_nv = mx.quantize(w, group_size=16, bits=4, mode="nvfp4")
+    deq_nv = np.asarray(mx.dequantize(wq_nv, sc_nv, group_size=16, bits=4, mode="nvfp4").astype(mx.float32))
+    mse_46 = float(np.mean((deq_46 - w_ref) ** 2))
+    mse_nv = float(np.mean((deq_nv - w_ref) ** 2))
+    assert mse_46 <= mse_nv
+
+    # End-to-end convert_checkpoint with quant_mode="mxfp4" and mxfp4_scale="ceil_x".
+    src = tmp_path / "mxfp4_src"
+    dst = tmp_path / "mxfp4_dst"
+    _write_synthetic_gemma4_vlm(src, _tiny_gemma4_vlm_config(), qat_decoder=False, qat_embed=False)
+    summary = _CONV.convert_checkpoint(
+        src,
+        dst,
+        mode="quantize",
+        quant_mode="mxfp4",
+        bits=4,
+        group_size=32,
+        mxfp4_scale="ceil_x",
+        overwrite=True,
+        verify=True,
+        verbose=False,
+    )
+    assert summary["counts"]["quantized"] > 0
+    out_cfg = json.loads((dst / "config.json").read_text(encoding="utf-8"))
+    assert out_cfg["quantization"]["mode"] == "mxfp4"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("bits", "group_size"), [(4, 32), (4, 64), (5, 64), (6, 128)])
+def test_oqe_weighted_lsq_and_macac_flip_refinement(bits: int, group_size: int):
+    rng = np.random.default_rng(200 + bits * 10 + group_size)
+    n_rows, in_dim = 32, 256
+    w_np = rng.normal(0.0, 0.15, size=(n_rows, in_dim)).astype(np.float32)
+    # Heavy outliers on low-importance channels + all-zero group.
+    w_np[:, 3] *= 10.0
+    w_np[0, :group_size] = 0.0
+    w = mx.array(w_np).astype(mx.bfloat16)
+    w_ref = np.asarray(w.astype(mx.float32))
+
+    # Non-uniform channel importance (heavier on even channels).
+    imp_np = np.where(np.arange(in_dim) % 2 == 0, 5.0, 0.25).astype(np.float32)
+    imp_np[3] = 0.05
+    imp = mx.array(imp_np)
+
+    # Stock RTN baseline.
+    wq_rtn, sc_rtn, bi_rtn = mx.quantize(w, group_size=group_size, bits=bits, mode="affine")
+    deq_rtn = np.asarray(
+        mx.dequantize(wq_rtn, sc_rtn, bi_rtn, group_size=group_size, bits=bits).astype(mx.float32)
+    )
+    werr_rtn = float(np.sum(imp_np[None, :] * (deq_rtn - w_ref) ** 2))
+
+    # oQe imatrix-weighted LSQ refit.
+    wq_oqe, sc_oqe, bi_oqe = _CONV.weighted_affine_quantize_oqe(
+        w, group_size=group_size, bits=bits, importance=imp, scale_dtype=mx.bfloat16
+    )
+    assert sc_oqe.dtype == mx.bfloat16 and bi_oqe.dtype == mx.bfloat16
+    deq_oqe = np.asarray(
+        mx.dequantize(wq_oqe, sc_oqe, bi_oqe, group_size=group_size, bits=bits).astype(mx.float32)
+    )
+    assert np.all(np.isfinite(deq_oqe))
+    werr_oqe = float(np.sum(imp_np[None, :] * (deq_oqe - w_ref) ** 2))
+    assert werr_oqe < werr_rtn
+
+    # MACaQ Flip-Refinement with correlated activations X -> G = X^T X / N.
+    z = rng.normal(0.0, 1.0, size=(128, 32)).astype(np.float32)
+    proj = rng.normal(0.0, 0.5, size=(32, in_dim)).astype(np.float32)
+    x = z @ proj + rng.normal(0.0, 0.1, size=(128, in_dim)).astype(np.float32)
+    gram = mx.array((x.T @ x) / x.shape[0])
+    refined = _CONV.macac_flip_refine_affine(
+        w, wq_oqe, sc_oqe, bi_oqe, gram, bits=bits, group_size=group_size
+    )
+    assert refined is not None
+    wq_ref, before_obj, after_obj = refined
+    assert after_obj <= before_obj
+    deq_ref = np.asarray(
+        mx.dequantize(wq_ref, sc_oqe, bi_oqe, group_size=group_size, bits=bits).astype(mx.float32)
+    )
+    out_err_before = float(np.sum(((deq_oqe - w_ref) @ x.T) ** 2))
+    out_err_after = float(np.sum(((deq_ref - w_ref) @ x.T) ** 2))
+    assert out_err_after < out_err_before
+
+
+@pytest.mark.unit
+def test_convert_gemma4_oqe_end_to_end_and_imatrix_cache(tmp_path: Path):
+    src = tmp_path / "gemma4_oqe_src"
+    dst = tmp_path / "gemma4_oqe_dst"
+    im_path = tmp_path / "gemma4.imatrix.safetensors"
+    _write_synthetic_gemma4_vlm(src, _tiny_gemma4_vlm_config(), qat_decoder=False, qat_embed=False)
+
+    summary = _CONV.convert_checkpoint(
+        src,
+        dst,
+        mode="oqe",
+        bits=4,
+        group_size=64,
+        oqe_calib=True,
+        oqe_refine=True,
+        imatrix_path=im_path,
+        calib_samples=2,
+        calib_seq_len=16,
+        overwrite=True,
+        verify=True,
+        verbose=False,
+    )
+    assert summary["mode"] == "oqe"
+    assert summary["counts"]["quantized_oqe"] > 0
+    assert summary["oqe"]["hooked_modules"] > 0
+    assert summary["oqe"]["imatrix_modules"] > 0
+    assert summary["oqe"]["refined_mods"] > 0
+    assert im_path.is_file()
+
+    # Second run reuses cached imatrix without rerunning forward passes.
+    dst2 = tmp_path / "gemma4_oqe_cached"
+    s2 = _CONV.convert_checkpoint(
+        src,
+        dst2,
+        mode="oqe",
+        bits=4,
+        group_size=64,
+        oqe_calib=True,
+        oqe_refine=False,
+        imatrix_path=im_path,
+        overwrite=True,
+        verify=True,
+        verbose=False,
+    )
+    assert s2["oqe"]["source"] == "cached_imatrix"
+    assert s2["counts"]["quantized_oqe"] == summary["counts"]["quantized_oqe"]
+
+
+def _tiny_qwen3_5_vlm_config(*, tie_word_embeddings: bool = True) -> dict:
+    return {
+        "model_type": "qwen3_5",
+        "image_token_id": 248,
+        "video_token_id": 249,
+        "vision_start_token_id": 246,
+        "vision_end_token_id": 247,
+        "tie_word_embeddings": tie_word_embeddings,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 64,
+            "linear_num_value_heads": 4,
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4,
+            "full_attention_interval": 2,
+            "vocab_size": 256,
+            "max_position_embeddings": 1024,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": tie_word_embeddings,
+            "attention_bias": False,
+            "rope_parameters": {
+                "type": "default",
+                "mrope_section": [4, 2, 2],
+                "rope_theta": 100000,
+                "partial_rotary_factor": 0.25,
+            },
+        },
+        "vision_config": {
+            "model_type": "qwen3_5",
+            "depth": 1,
+            "hidden_size": 64,
+            "out_hidden_size": 128,
+            "intermediate_size": 128,
+            "num_heads": 2,
+            "in_channels": 3,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "num_position_embeddings": 16,
+            "deepstack_visual_indexes": [],
+        },
+    }
+
+
+@pytest.mark.unit
+def test_offline_hadamard_gemma4_r2_and_qwen3_5_r1_forward_invariance(tmp_path: Path):
+    from heylook_llm.models.qwen3_5 import Qwen3_5ModelConfig, Qwen3_5ModelWrapper
+
+    # 1. Gemma 4 R2-only forward invariance (sliding v_proj/o_proj rotated, k_eq_v full skipped).
+    mx.random.seed(41)
+    g_cfg = _tiny_gemma4_vlm_config()
+    g_model_a = Gemma4ModelWrapper(Gemma4ModelConfig.from_dict(g_cfg))
+    g_weights = dict(nn.utils.tree_flatten(g_model_a.parameters()))
+    # Make norm weights non-trivial so invariance really checks RMSNormNoScale commutation.
+    for k in list(g_weights):
+        if k.endswith(".weight") and g_weights[k].ndim == 1:
+            g_weights[k] = (1.0 + 0.1 * mx.random.normal(g_weights[k].shape)).astype(mx.float32)
+        elif mx.issubdtype(g_weights[k].dtype, mx.floating):
+            g_weights[k] = g_weights[k].astype(mx.float32)
+    g_model_a.load_weights(list(g_weights.items()), strict=True)
+    mx.eval(g_model_a.parameters())
+
+    toks = mx.array([[1, 5, 17, 42, 99, 7]], dtype=mx.int32)
+    logits_a = g_model_a(toks).logits
+    mx.eval(logits_a)
+
+    g_rot, g_info = _CONV.apply_offline_hadamard_rotation(
+        g_weights, g_cfg, canon_model_type="gemma4", block_size=64
+    )
+    assert g_info["rotations"] == ["R2"]
+    assert g_info["rotated_pairs"] == 1  # layer 0 is sliding; layer 1 is k_eq_v full
+    g_model_b = Gemma4ModelWrapper(Gemma4ModelConfig.from_dict(g_cfg))
+    g_model_b.load_weights(list(g_rot.items()), strict=True)
+    mx.eval(g_model_b.parameters())
+    logits_b = g_model_b(toks).logits
+    mx.eval(logits_b)
+    np.testing.assert_allclose(np.asarray(logits_b), np.asarray(logits_a), rtol=1e-3, atol=1e-3)
+
+    # End-to-end Gemma 4 convert_checkpoint with --hadamard-rotate.
+    g_src = tmp_path / "g_had_src"
+    g_dst = tmp_path / "g_had_dst"
+    _write_synthetic_gemma4_vlm(g_src, g_cfg, qat_decoder=False, qat_embed=False)
+    g_sum = _CONV.convert_checkpoint(
+        g_src,
+        g_dst,
+        mode="quantize",
+        bits=4,
+        group_size=64,
+        hadamard_rotate=True,
+        hadamard_block_size=64,
+        overwrite=True,
+        verify=True,
+        verbose=False,
+    )
+    assert g_sum["hadamard"]["rotations"] == ["R2"]
+
+    # 2. Qwen 3.5 R1-only forward invariance (GDN + FA + tied->untied lm_head + vision merger!).
+    mx.random.seed(52)
+    q_cfg = _tiny_qwen3_5_vlm_config(tie_word_embeddings=True)
+    q_model_a = Qwen3_5ModelWrapper(Qwen3_5ModelConfig.from_dict(q_cfg))
+    q_weights = dict(nn.utils.tree_flatten(q_model_a.parameters()))
+    for k in list(q_weights):
+        if k.endswith(".weight") and q_weights[k].ndim == 1:
+            q_weights[k] = (1.0 + 0.15 * mx.random.normal(q_weights[k].shape)).astype(mx.float32)
+        elif mx.issubdtype(q_weights[k].dtype, mx.floating):
+            q_weights[k] = q_weights[k].astype(mx.float32)
+    q_model_a.load_weights(list(q_weights.items()), strict=True)
+    mx.eval(q_model_a.parameters())
+
+    q_logits_a = q_model_a(toks).logits
+    mx.eval(q_logits_a)
+
+    # Exact float32 R1 invariance check (including untied lm_head + vision merger).
+    q_rot_f32, q_rot_info = _CONV.apply_offline_hadamard_rotation(
+        q_weights, q_cfg, canon_model_type="qwen3_5", block_size=64
+    )
+    assert q_rot_info["rotations"] == ["R1"]
+    assert q_rot_info["config_updates"] == {"tie_word_embeddings": False}
+    q_cfg_untied = json.loads(json.dumps(q_cfg))
+    q_cfg_untied["tie_word_embeddings"] = False
+    q_cfg_untied["text_config"]["tie_word_embeddings"] = False
+    q_model_f32 = Qwen3_5ModelWrapper(Qwen3_5ModelConfig.from_dict(q_cfg_untied))
+    q_model_f32.load_weights(list(q_rot_f32.items()), strict=True)
+    mx.eval(q_model_f32.parameters())
+    q_logits_f32 = q_model_f32(toks).logits
+    mx.eval(q_logits_f32)
+    np.testing.assert_allclose(np.asarray(q_logits_f32), np.asarray(q_logits_a), rtol=1e-3, atol=1e-3)
+
+    # Vision merger output matches R1 rotation: rotated_vision == orig_vision @ H_r1.
+    h_r1 = _CONV._QOPS.sylvester_hadamard(64)
+    vis_in = mx.random.normal((4, 3 * 2 * 16 * 16)).astype(mx.float32)
+    grid = mx.array([[1, 2, 2]], dtype=mx.int32)
+    vis_a, _ = q_model_a.vision_tower(vis_in, grid)
+    vis_b, _ = q_model_f32.vision_tower(vis_in, grid)
+    vis_a_rot = _CONV._QOPS._rotate_cols_block_hadamard(vis_a, h_r1)
+    mx.eval(vis_b, vis_a_rot)
+    np.testing.assert_allclose(np.asarray(vis_b), np.asarray(vis_a_rot), rtol=1e-3, atol=1e-3)
+
+    # End-to-end convert_checkpoint round-trip (bfloat16) verifies config untying & sanitize norm preservation.
+    q_src = tmp_path / "qwen35_had_src"
+    q_dst = tmp_path / "qwen35_had_dst"
+    q_src.mkdir(parents=True, exist_ok=True)
+    q_bf16 = {
+        k: (v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v)
+        for k, v in q_weights.items()
+    }
+    mx.eval(list(q_bf16.values()))
+    mx.save_safetensors(str(q_src / "model.safetensors"), q_bf16)
+    (q_src / "config.json").write_text(json.dumps(q_cfg, indent=2) + "\n", encoding="utf-8")
+
+    q_sum = _CONV.convert_checkpoint(
+        q_src,
+        q_dst,
+        mode="copy",
+        dtype="bfloat16",
+        hadamard_rotate=True,
+        hadamard_block_size=64,
+        overwrite=True,
+        verify=True,
+        verbose=False,
+    )
+    assert q_sum["hadamard"]["rotations"] == ["R1"]
+    q_out_cfg = json.loads((q_dst / "config.json").read_text(encoding="utf-8"))
+    assert q_out_cfg["tie_word_embeddings"] is False
+    assert q_out_cfg["text_config"]["tie_word_embeddings"] is False
+
+    q_model_b = Qwen3_5ModelWrapper(Qwen3_5ModelConfig.from_dict(q_out_cfg))
+    q_loaded, _ = _CONV.load_checkpoint_weights(q_dst)
+    q_loaded = q_model_b.sanitize(q_loaded)
+    # Folded norms must stay exactly 1.0 (never double-shifted by sanitize).
+    np.testing.assert_allclose(
+        np.asarray(q_loaded["language_model.model.layers.0.input_layernorm.weight"].astype(mx.float32)),
+        1.0,
+        atol=1e-6,
+    )
+    q_model_b.load_weights(list(q_loaded.items()), strict=True)
+    mx.eval(q_model_b.parameters())
+    q_logits_b = np.asarray(q_model_b(toks).logits.astype(mx.float32))
+    q_logits_ref = np.asarray(q_logits_a)
+    cos = float(
+        np.dot(q_logits_b.ravel(), q_logits_ref.ravel())
+        / (np.linalg.norm(q_logits_b.ravel()) * np.linalg.norm(q_logits_ref.ravel()) + 1e-12)
+    )
+    assert cos > 0.999
+
+    # 3. Unsupported architecture fails closed.
+    with pytest.raises(ValueError, match="unsupported architecture"):
+        _CONV.apply_offline_hadamard_rotation({}, {}, canon_model_type="mistral5")
+
+
+@pytest.mark.unit
+def test_oqe_moe_switch_linear_per_expert_imatrix_and_zero_token_fallback():
+    from heylook_llm.models._primitives.moe import SwitchGLU
+
+    class _TinyMoE(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.switch_mlp = SwitchGLU(64, 32, 4, bias=False, exact_tokenwise=False)
+
+        def __call__(self, x: mx.array) -> mx.array:
+            # Route only to experts 0 and 2 so experts 1 and 3 are strictly zero-token!
+            t = int(x.shape[1])
+            idx = mx.broadcast_to(mx.array([[[0, 2]]], dtype=mx.uint32), (1, t, 2))
+            return self.switch_mlp(x, idx)
+
+    mx.random.seed(88)
+    moe = _TinyMoE()
+    mx.eval(moe.parameters())
+    # Test both small batch (unsorted) and large batch (T=40, top_k=2 -> 80 >= 64, _gather_sort!).
+    x_small = mx.random.normal((1, 4, 64)).astype(mx.float32) * 2.0
+    x_large = mx.random.normal((1, 40, 64)).astype(mx.float32) * 2.0
+    targets = {
+        "switch_mlp.gate_proj",
+        "switch_mlp.up_proj",
+        "switch_mlp.down_proj",
+    }
+    imatrix, _grams, stats = _CONV.collect_oqe_calibration_stats(
+        moe, [x_small, x_large], target_modules=targets, collect_gram=False
+    )
+    assert stats["hooked_modules"] == 3
+    assert stats["zero_token_experts"] == {
+        "switch_mlp.gate_proj": 2,
+        "switch_mlp.up_proj": 2,
+        "switch_mlp.down_proj": 2,
+    }
+    for key, exp_dim in (
+        ("switch_mlp.gate_proj", 64),
+        ("switch_mlp.down_proj", 32),
+    ):
+        imp = imatrix[key]
+        assert tuple(imp.shape) == (4, exp_dim)
+        # Zero-token experts (1 and 3) get exact uniform 1.0 fallback.
+        np.testing.assert_allclose(np.asarray(imp[1]), 1.0, atol=0.0)
+        np.testing.assert_allclose(np.asarray(imp[3]), 1.0, atol=0.0)
+    assert float(mx.mean(imatrix["switch_mlp.gate_proj"][0]).item()) > 1.5
+
+    # 3D [E, N, K] quantization with per-expert [E, K] imatrix works end-to-end.
+    w3 = moe.switch_mlp.gate_proj.weight.astype(mx.bfloat16)
+    wq, sc, bi = _CONV.weighted_affine_quantize_oqe(
+        w3,
+        group_size=32,
+        bits=4,
+        importance=imatrix["switch_mlp.gate_proj"],
+        scale_dtype=mx.bfloat16,
+    )
+    assert tuple(wq.shape) == (4, 32, 8)
+    assert sc.dtype == mx.bfloat16 and bi.dtype == mx.bfloat16
+    deq = np.asarray(mx.dequantize(wq, sc, bi, group_size=32, bits=4).astype(mx.float32))
+    assert np.all(np.isfinite(deq))
 

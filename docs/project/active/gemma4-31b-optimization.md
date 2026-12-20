@@ -28,7 +28,7 @@ Make Gemma 4 31B faster and cleaner on non-NAX Apple Silicon (GPU gen 14) **with
 
 1. **Wave 2 (`scripts/convert_mlx.py` + `scripts/logit_parity_probe.py` + `docs/mlx_conversion_guide.md`):** **Decided & landed (`v2.0.539`).** Built registry-driven `scripts/convert_mlx.py` delegating `mistral5`/`int4` to `pack_mistral5.py`/`pack_muse_glimmer_int4.py`, plus `scripts/logit_parity_probe.py` for teacher-forced logit KL parity.
 2. **QAT 31B base & assistant packed & verified (`v2.0.539`):** Packed `gemma-4-31B-it-qat-4bit-g32` (`411/411` on-grid Q4_0 modules + isolated BF16 `model-vision.safetensors`) and nested `gemma-4-31B-it-qat-4bit-g32/mtp` (`23/23` on-grid Q4_0 modules; nested `mtp/` avoids prefix collision with sibling `gemma-4-31B-it-mtp`). All verification records live in `internal/log/log_2026-12-20.md` and `data/perf/`.
-3. **Tier-2 non-QAT quantization order:** Confirm starting with `oQe`-style calibration (imatrix + least-squares scale refit + Flip-Refinement + output-sensitivity bit allocation, no training loop) ahead of `mlx-lm` DWQ.
+3. **Tier-2 non-QAT quantization (`v2.0.544`):** **Landed.** Native pure-MLX `oQe` (`E[x^2]` imatrix incl. MoE `SwitchLinear` + BF16-aware Metal LSQ refit + optional `--oqe-refine` MACaQ Flip-Refinement), general lossless `compressed-tensors` repacking (`--mode ct`: WNA16 2/3/4/5/6/8-bit sym/asym, MXFP4, MXFP8, NVFP4), data-free `mxfp4_ceil_x` (`c=7.25`) and NVFP4 Four-Over-Six observers, and architecture-verified offline Hadamard rotations (`--hadamard-rotate`: Gemma 4 R2, Qwen 3.5 R1) landed in `scripts/_quant_ops.py` + `scripts/convert_mlx.py` (`v2.0.544`). Reserve `mlx-lm` DWQ only if `oQe` trails on a specific non-QAT target.
 
 ## Forensic Findings (2026-12-20 Audit)
 
@@ -130,7 +130,7 @@ Gemma 4 31B runs **100% on heylook's native pure-MLX implementation**, not `mlx-
 - **Gate:** one isolated uncontended `scripts/perf_ab.py` per change + `scripts/chain_probe.py` exactness + `tests/unit/test_native_gemma4.py`; revert anything that does not beat baseline cleanly.
 
 ### Wave 4 — Optional / Future Horizons
-- [ ] Evaluate Tier-2 non-QAT calibration quantization (`oQe`-style imatrix + LS refit + Flip-Refinement + output-sensitivity allocation first; `mlx-lm` `dwq` only if `oQe` still trails) for non-QAT checkpoints needing near-lossless 4-bit/5-bit.
+- [x] Land Tier-2 native pure-MLX `oQe` calibrated affine quantization (imatrix incl. MoE `SwitchLinear` + BF16-aware Metal LSQ refit + MACaQ Flip-Refinement), general lossless `compressed-tensors` repacking (`--mode ct`: WNA16 2/3/4/5/6/8-bit sym/asym, MXFP4, MXFP8, NVFP4), data-free `mxfp4_ceil_x` / NVFP4 Four-Over-Six microscale observers, and verified offline Hadamard rotations (Gemma 4 R2, Qwen 3.5 R1) in `scripts/_quant_ops.py` + `scripts/convert_mlx.py` (`v2.0.544`); reserve `mlx-lm` `dwq` only if `oQe` trails on a specific checkpoint.
 - [ ] Evaluate `Affine4`/`Affine8` compression for the 10 `full_attention` layers only if 32k–128k bandwidth dominates real workloads.
 - [ ] Keep `src/heylook_llm/models/gemma4/dspark.py` ready if a 31B DSpark drafter ships.
 

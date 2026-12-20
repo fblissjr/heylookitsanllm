@@ -10,22 +10,31 @@ Unifies conversion across Heylook's owned native model families and drafters
 Supported modes (``--mode``):
 - ``auto`` (default): detects Mistral 5 raw snapshots (delegates to
   ``pack_mistral5.py``), Muse-Glimmer QAD INT4 snapshots (delegates to
-  ``pack_muse_glimmer_int4.py``), compressed-tensors symmetric int4 g32
-  checkpoints (``ct_int4``), QAT ``q4_0`` unquantized checkpoints (``qat``),
-  or standard fusion-safe affine quantization (``quantize``).
+  ``pack_muse_glimmer_int4.py``), ``compressed-tensors`` checkpoints
+  (WNA16 2/3/4/5/6/8-bit sym/asym, MXFP4, MXFP8, NVFP4 -> ``ct``), QAT
+  ``q4_0`` unquantized checkpoints (``qat``), or standard fusion-safe affine
+  quantization (``quantize``).
 - ``qat``: exact ``Q4_0`` grid recovery (``k in 8..1`` step search + FP32
   least-squares scale refit -> MLX affine 4-bit ``g32`` with ``biases = -8 *
   scales`` in ``bfloat16``). Fails closed if any expected QAT decoder
   projection (``self_attn.*_proj``, ``mlp.*_proj``, ``experts.*``,
   ``pre_projection``, ``post_projection``) sits off-grid, while leaving
   multimodal encoders, norms, and scalars in ``bfloat16``.
-- ``ct_int4``: lossless compressed-tensors ``int4`` symmetric ``g32`` repack
-  (e.g. ``google/gemma-4-31B-it-qat-w4a16-ct``) to MLX affine 4-bit ``g32``
-  with ``biases = -8 * scales`` in ``bfloat16`` and zero grid search.
-- ``quantize``: fusion-safe affine quantization supporting ``uniform``,
-  ``moe_8_4``, ``moe_8_5``, ``moe_8_6``, ``moe_8_4_down6``, and
-  ``4b_g64_body_8b_head`` recipes. Blocks accidental RTN on ``quant_type ==
+- ``ct`` (alias ``ct_int4``): lossless ``compressed-tensors`` repack into
+  native MLX layouts — WNA16 (``bits in {2, 3, 4, 5, 6, 8}``, ``group_size in
+  {32, 64, 128}``, symmetric & packed-zero-point asymmetric), MXFP4 (``g32``),
+  MXFP8 (``g32``), and NVFP4 (``g16`` with divisor/multiplier global-scale
+  handling).
+- ``quantize``: fusion-safe quantization supporting ``uniform``, ``moe_8_4``,
+  ``moe_8_5``, ``moe_8_6``, ``moe_8_4_down6``, and ``4b_g64_body_8b_head``
+  recipes, plus data-free microscale observers (``mxfp4_ceil_x`` ``c=7.25`` and
+  NVFP4 Four-Over-Six) and optional architecture-verified offline Hadamard
+  rotation (``--hadamard-rotate``). Blocks accidental RTN on ``quant_type ==
   "q4_0"`` QAT checkpoints unless ``--allow-rtn-on-qat`` is set.
+- ``oqe``: native pure-MLX calibrated affine quantization (``E[x^2]`` imatrix
+  capture + BF16-aware weighted LSQ scale refit + optional MACaQ
+  Flip-Refinement ``--oqe-refine``, emitting standard MLX ``affine`` weights
+  with ``bfloat16`` scales/biases).
 - ``mistral5`` / ``int4``: explicit delegation to ``pack_mistral5.py`` /
   ``pack_muse_glimmer_int4.py``.
 """
@@ -33,7 +42,7 @@ Supported modes (``--mode``):
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import copy
 import importlib.util
 import json
@@ -56,6 +65,7 @@ except Exception:
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from heylook_llm.modality_detect import is_mistral5_params
 from heylook_llm.models._primitives.loader import (
@@ -73,6 +83,38 @@ from heylook_llm.models.registry import (
     load_model_and_processor,
     match_native_drafter_spec,
 )
+
+
+def _load_sibling_script(name: str):
+    script_path = Path(__file__).resolve().parent / name
+    spec = importlib.util.spec_from_file_location(name.removesuffix(".py"), script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load sibling script {script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_QOPS = _load_sibling_script("_quant_ops.py")
+REPACK_CHUNK_ELEMENTS = _QOPS.REPACK_CHUNK_ELEMENTS
+OQE_BUILTIN_CALIBRATION_TEXTS = _QOPS.OQE_BUILTIN_CALIBRATION_TEXTS
+pack_affine_codes_u32 = _QOPS.pack_affine_codes_u32
+unpack_ct_int32 = _QOPS.unpack_ct_int32
+parse_compressed_tensors_config = _QOPS.parse_compressed_tensors_config
+is_compressed_tensors_config = _QOPS.is_compressed_tensors_config
+convert_compressed_tensors = _QOPS.convert_compressed_tensors
+repack_w4afp8_expert_int4 = _QOPS.repack_w4afp8_expert_int4
+repack_q8_0_blocks = _QOPS.repack_q8_0_blocks
+quantize_mxfp4_ceil_x = _QOPS.quantize_mxfp4_ceil_x
+quantize_nvfp4_four_over_six = _QOPS.quantize_nvfp4_four_over_six
+weighted_affine_quantize_oqe = _QOPS.weighted_affine_quantize_oqe
+macac_flip_refine_affine = _QOPS.macac_flip_refine_affine
+unify_fusion_group_specs = _QOPS.unify_fusion_group_specs
+save_oqe_imatrix = _QOPS.save_oqe_imatrix
+load_oqe_imatrix = _QOPS.load_oqe_imatrix
+collect_oqe_calibration_stats = _QOPS.collect_oqe_calibration_stats
+apply_offline_hadamard_rotation = _QOPS.apply_offline_hadamard_rotation
 
 # Limit each FP32 QAT grid search chunk to ~16 MiB independent of layer shape.
 _QAT_GROUPS_PER_CHUNK = 1 << 17
@@ -353,63 +395,13 @@ def convert_compressed_tensors_int4(
     weights: dict[str, mx.array],
     *,
     scale_dtype: mx.Dtype = mx.bfloat16,
+    raw_cfg: Optional[dict[str, Any]] = None,
 ) -> tuple[dict[str, mx.array], set[str]]:
-    """Repack compressed-tensors symmetric int4 g32 weights into MLX affine 4-bit g32."""
-    out = dict(weights)
-    repacked_prefixes: set[str] = set()
-    packed_keys = [k for k in out if k.endswith(".weight_packed")]
-    for packed_key in packed_keys:
-        prefix = packed_key[: -len(".weight_packed")]
-        scale_key = f"{prefix}.weight_scale"
-        shape_key = f"{prefix}.weight_shape"
-        zp_key = f"{prefix}.weight_zero_point"
-        if scale_key not in out:
-            raise ValueError(
-                f"Compressed-tensors tensor {packed_key!r} is missing sibling {scale_key!r}."
-            )
-        w_packed = out.pop(packed_key)
-        w_scale = out.pop(scale_key)
-        w_shape = out.pop(shape_key, None)
-        w_zp = out.pop(zp_key, None)
-
-        if w_zp is not None:
-            zp_f32 = w_zp.astype(mx.float32)
-            is_sym = bool(mx.all((zp_f32 == 8.0) | (zp_f32 == 0.0)).item())
-            if not is_sym:
-                raise ValueError(
-                    f"Unsupported non-symmetric weight_zero_point on {prefix!r}."
-                )
-
-        if w_packed.ndim != 2 or w_packed.dtype not in (mx.int32, mx.uint32):
-            raise ValueError(
-                f"Expected 2D int32/uint32 weight_packed for {prefix!r}, "
-                f"got {w_packed.dtype} {tuple(w_packed.shape)}."
-            )
-        n_rows, packed_cols = int(w_packed.shape[0]), int(w_packed.shape[1])
-        in_cols = packed_cols * 8
-        if w_shape is not None:
-            mx.eval(w_shape)
-            declared = tuple(int(x) for x in w_shape.tolist())
-            if declared != (n_rows, in_cols):
-                raise ValueError(
-                    f"Compressed-tensors weight_shape {declared} on {prefix!r} "
-                    f"does not match packed shape ({n_rows}, {in_cols})."
-                )
-        expected_groups = in_cols // _QAT_GROUP_SIZE
-        if tuple(w_scale.shape) != (n_rows, expected_groups):
-            raise ValueError(
-                f"Expected weight_scale shape ({n_rows}, {expected_groups}) for {prefix!r}, "
-                f"got {tuple(w_scale.shape)}."
-            )
-
-        w_u32 = w_packed.view(mx.uint32) if w_packed.dtype == mx.int32 else w_packed
-        scales = w_scale.astype(scale_dtype)
-        biases = (scales * mx.array(-8.0, dtype=scale_dtype)).astype(scale_dtype)
-        out[f"{prefix}.weight"] = w_u32
-        out[f"{prefix}.scales"] = scales
-        out[f"{prefix}.biases"] = biases
-        repacked_prefixes.add(prefix)
-    return out, repacked_prefixes
+    """Backward-compatible wrapper around ``convert_compressed_tensors``."""
+    out, repacked_specs = convert_compressed_tensors(
+        weights, raw_cfg=raw_cfg, scale_dtype=scale_dtype
+    )
+    return out, set(repacked_specs)
 
 
 def verify_q4_0_biases(
@@ -675,17 +667,6 @@ def _lm_sort_key(key: str) -> tuple[int, int, str]:
     return (2, 0, key)
 
 
-def _load_sibling_script(name: str):
-    script_path = Path(__file__).resolve().parent / name
-    spec = importlib.util.spec_from_file_location(name.removesuffix(".py"), script_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not load sibling script {script_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def _detect_auto_mode(src_dir: Path, raw_cfg: dict[str, Any]) -> str:
     params_path = src_dir / "params.json"
     if params_path.is_file():
@@ -694,11 +675,136 @@ def _detect_auto_mode(src_dir: Path, raw_cfg: dict[str, Any]) -> str:
             return "mistral5"
     if (src_dir / "qat_quantization_spec.json").is_file():
         return "int4"
-    if is_compressed_tensors_int4_config(raw_cfg):
-        return "ct_int4"
+    if is_compressed_tensors_config(raw_cfg):
+        return "ct"
     if is_qat_q4_0_unquantized_config(raw_cfg):
         return "qat"
     return "quantize"
+
+
+def _infer_prequantized_spec(
+    mod: Optional[nn.Module],
+    w: mx.array,
+    scales: mx.array,
+    biases: Optional[mx.array],
+    fallback_spec: dict[str, Any],
+) -> dict[str, Any]:
+    """Derive exact MLX ``(group_size, bits, mode)`` from a pre-quantized triplet."""
+    if w.dtype == mx.uint32 and scales.dtype == mx.uint8 and biases is None:
+        w_cols = int(w.shape[-1])
+        s_cols = int(scales.shape[-1])
+        if s_cols > 0:
+            if (w_cols * 8) == s_cols * 32:
+                return {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+            if (w_cols * 8) == s_cols * 16:
+                return {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+            if (w_cols * 4) == s_cols * 32:
+                return {"group_size": 32, "bits": 8, "mode": "mxfp8"}
+    if w.dtype == mx.uint32 and biases is not None:
+        in_dim: Optional[int] = None
+        if mod is not None and hasattr(mod, "weight") and hasattr(mod.weight, "shape"):
+            in_dim = int(mod.weight.shape[-1])
+        if in_dim is not None and in_dim > 0:
+            bits = (int(w.shape[-1]) * 32) // in_dim
+            gs = in_dim // int(scales.shape[-1])
+            if bits in (2, 3, 4, 5, 6, 8) and gs in (32, 64, 128):
+                return {"group_size": gs, "bits": bits, "mode": "affine"}
+    return dict(fallback_spec)
+
+
+def _quantize_affine_chunked(
+    w_in: mx.array,
+    *,
+    group_size: int,
+    bits: int,
+    scale_dtype: mx.Dtype,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Chunked ``mx.quantize(..., mode='affine')`` bounding peak RAM on large tables."""
+    if w_in.size <= REPACK_CHUNK_ELEMENTS or w_in.ndim != 2:
+        w_q, scales, biases = mx.quantize(
+            w_in, group_size=group_size, bits=bits, mode="affine"
+        )
+        return w_q, scales.astype(scale_dtype), biases.astype(scale_dtype)
+    n_rows, in_dim = int(w_in.shape[0]), int(w_in.shape[1])
+    rows_per_chunk = max(1, REPACK_CHUNK_ELEMENTS // max(in_dim, 1))
+    w_parts: list[mx.array] = []
+    s_parts: list[mx.array] = []
+    b_parts: list[mx.array] = []
+    for r0 in range(0, n_rows, rows_per_chunk):
+        r1 = min(n_rows, r0 + rows_per_chunk)
+        wq_c, sc_c, bi_c = mx.quantize(
+            w_in[r0:r1], group_size=group_size, bits=bits, mode="affine"
+        )
+        sc_c = sc_c.astype(scale_dtype)
+        bi_c = bi_c.astype(scale_dtype)
+        mx.eval(wq_c, sc_c, bi_c)
+        w_parts.append(wq_c)
+        s_parts.append(sc_c)
+        b_parts.append(bi_c)
+    return (
+        mx.concatenate(w_parts, axis=0),
+        mx.concatenate(s_parts, axis=0),
+        mx.concatenate(b_parts, axis=0),
+    )
+
+
+def _build_oqe_token_batches(
+    src_dir: Path,
+    raw_cfg: dict[str, Any],
+    *,
+    calib_file: Optional[Path] = None,
+    calib_samples: int = 8,
+    calib_seq_len: int = 128,
+) -> list[mx.array]:
+    """Build deterministic token ID batches ``[1, T]`` for oQe imatrix calibration."""
+    texts: list[str] = []
+    if calib_file is not None:
+        raw_text = Path(calib_file).read_text(encoding="utf-8")
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("{"):
+                try:
+                    obj = json.loads(line)
+                    txt = obj.get("text") or obj.get("content") or obj.get("prompt")
+                    if isinstance(txt, str) and txt.strip():
+                        texts.append(txt.strip())
+                        continue
+                except json.JSONDecodeError:
+                    pass
+            texts.append(line)
+    if not texts:
+        texts = list(OQE_BUILTIN_CALIBRATION_TEXTS)
+
+    has_tokenizer = (
+        (src_dir / "tokenizer.json").is_file()
+        or (src_dir / "tokenizer_config.json").is_file()
+    )
+    batches: list[mx.array] = []
+    if has_tokenizer:
+        try:
+            from transformers import AutoTokenizer
+
+            tok = AutoTokenizer.from_pretrained(str(src_dir), local_files_only=True)
+            for txt in texts[: max(1, int(calib_samples))]:
+                ids = tok.encode(txt)[: max(8, int(calib_seq_len))]
+                if len(ids) >= 2:
+                    batches.append(mx.array([ids], dtype=mx.int32))
+        except Exception:
+            batches = []
+
+    if not batches:
+        # Tokenizer-less synthetic checkpoints (e.g. unit tests): deterministic token IDs.
+        tc = raw_cfg.get("text_config") if isinstance(raw_cfg.get("text_config"), dict) else raw_cfg
+        vocab = max(16, int(tc.get("vocab_size") or 256))
+        rng = np.random.default_rng(12345)
+        n_batches = max(1, min(int(calib_samples), 4))
+        seq_len = max(8, min(int(calib_seq_len), 32))
+        for _ in range(n_batches):
+            ids = rng.integers(1, vocab, size=(1, seq_len), dtype=np.int32)
+            batches.append(mx.array(ids))
+    return batches
 
 
 def _resolve_quant_spec(
@@ -754,6 +860,17 @@ def convert_checkpoint(
     skip_audio: bool = False,
     allow_rtn_on_qat: bool = False,
     external_ple: bool = False,
+    mxfp4_scale: str = "ceil_x",
+    nvfp4_scale: str = "4over6",
+    nvfp4_dequant_fallback: bool = False,
+    hadamard_rotate: bool = False,
+    hadamard_block_size: Optional[int] = None,
+    oqe_calib: bool = True,
+    oqe_refine: bool = False,
+    imatrix_path: Optional[Path] = None,
+    calib_file: Optional[Path] = None,
+    calib_samples: int = 8,
+    calib_seq_len: int = 128,
     overwrite: bool = False,
     verify: bool = False,
     verbose: bool = True,
@@ -772,6 +889,8 @@ def convert_checkpoint(
         raw_cfg_disk = json.loads((src_dir / "config.json").read_text(encoding="utf-8"))
 
     resolved_mode = _detect_auto_mode(src_dir, raw_cfg_disk) if mode == "auto" else mode
+    if resolved_mode == "ct_int4":
+        resolved_mode = "ct"
 
     # Delegate specialized lossless vendor packers cleanly to their canonical scripts.
     if resolved_mode == "mistral5":
@@ -794,14 +913,26 @@ def convert_checkpoint(
             verify=verify,
         )
 
-    if resolved_mode not in ("qat", "ct_int4", "quantize", "copy"):
+    if resolved_mode not in ("qat", "ct", "quantize", "oqe", "copy"):
         raise ValueError(f"Unsupported mode {resolved_mode!r}.")
 
-    if resolved_mode == "quantize" and is_qat_q4_0_unquantized_config(raw_cfg_disk) and not allow_rtn_on_qat:
+    if (
+        resolved_mode in ("quantize", "oqe")
+        and is_qat_q4_0_unquantized_config(raw_cfg_disk)
+        and not allow_rtn_on_qat
+    ):
         raise ValueError(
             f"{src_dir.name} declares QAT q4_0 weights (quant_type='q4_0' without quant_method). "
             "Use --mode qat for lossless Q4_0 grid packing, or pass --allow-rtn-on-qat to override."
         )
+    if resolved_mode == "oqe" and quant_mode != "affine":
+        raise ValueError(
+            f"--mode oqe produces native MLX affine weights only (got --quant-mode {quant_mode!r})."
+        )
+    if mxfp4_scale not in ("ceil_x", "mlx"):
+        raise ValueError(f"Unsupported --mxfp4-scale {mxfp4_scale!r}; choose 'ceil_x' or 'mlx'.")
+    if nvfp4_scale not in ("4over6", "mlx"):
+        raise ValueError(f"Unsupported --nvfp4-scale {nvfp4_scale!r}; choose '4over6' or 'mlx'.")
 
     scale_dtype = getattr(mx, dtype)
     if scale_dtype not in (mx.bfloat16, mx.float16):
@@ -831,23 +962,69 @@ def convert_checkpoint(
 
         weights = convert_qwen4_fp8_weights(weights)
 
-    ct_repacked_raw: set[str] = set()
-    if resolved_mode == "ct_int4":
-        weights, ct_repacked_raw = convert_compressed_tensors_int4(
-            weights, scale_dtype=scale_dtype
+    ct_repacked_raw: dict[str, dict[str, Any]] = {}
+    ct_parsed_cfg = parse_compressed_tensors_config(raw_cfg_disk) if resolved_mode == "ct" else None
+    if resolved_mode == "ct":
+        from heylook_llm.models._primitives.moe import SwitchLinear as NativeSwitchLinear
+
+        switch_prefixes: set[str] = set()
+        alias_fn = getattr(model, "quantization_path_aliases", None)
+        for p, m in module_map.items():
+            if isinstance(m, NativeSwitchLinear):
+                switch_prefixes.add(p)
+                if callable(alias_fn):
+                    switch_prefixes.update(alias_fn(p))
+        weights, ct_repacked_raw = convert_compressed_tensors(
+            weights,
+            raw_cfg=raw_cfg_disk or raw_cfg,
+            scale_dtype=scale_dtype,
+            allow_nvfp4_dequant_fallback=nvfp4_dequant_fallback,
+            switch_linear_prefixes=switch_prefixes,
         )
-        if not ct_repacked_raw:
+        if not ct_repacked_raw and not nvfp4_dequant_fallback:
             raise ValueError(
                 f"No compressed-tensors *.weight_packed keys found in {src_dir}."
             )
 
     weights = model.sanitize(weights)
 
+    # Optional architecture-verified offline Hadamard rotation (zero runtime cost).
+    hadamard_info: Optional[dict[str, Any]] = None
+    cfg_updates: dict[str, Any] = {}
+    if hadamard_rotate:
+        if resolved_mode in ("qat", "ct"):
+            raise ValueError(
+                f"--hadamard-rotate cannot be combined with lossless repack mode {resolved_mode!r}."
+            )
+        weights, hadamard_info = apply_offline_hadamard_rotation(
+            weights,
+            raw_cfg,
+            canon_model_type=canon_mt,
+            block_size=hadamard_block_size,
+        )
+        cfg_updates = dict(hadamard_info.get("config_updates") or {})
+        if cfg_updates:
+            updated_cfg = copy.deepcopy(raw_cfg)
+            for uk, uv in cfg_updates.items():
+                updated_cfg[uk] = uv
+                if isinstance(updated_cfg.get("text_config"), dict):
+                    updated_cfg["text_config"][uk] = uv
+            model, is_drafter, canon_mt = _instantiate_for_conversion(
+                src_dir,
+                updated_cfg,
+                skip_vision=skip_vision,
+                skip_audio=skip_audio,
+            )
+            module_map = dict(model.named_modules())
+            model_quant_predicate = getattr(model, "quant_predicate", None)
+            model_cast_predicate = getattr(model, "cast_predicate", None) or (lambda _k: True)
+            raw_cfg = updated_cfg
+
     if resolved_mode == "qat":
         default_quant_spec = dict(_QAT_GRID_SPEC)
-    elif resolved_mode == "ct_int4":
+    elif resolved_mode == "ct":
         default_quant_spec = dict(_QAT_GRID_SPEC)
-    elif resolved_mode == "quantize":
+    elif resolved_mode in ("quantize", "oqe"):
         if recipe in ("4b_g64_body_8b_head", "drafter_4b_body_8b_head"):
             default_quant_spec = {"group_size": 64, "bits": 4, "mode": "affine"}
         elif recipe in ("moe_8_4", "moe_8_5", "moe_8_6", "moe_8_4_down6"):
@@ -869,9 +1046,60 @@ def convert_checkpoint(
             mode=quant_mode,
             model_predicate=model_quant_predicate,
         )
-        if resolved_mode == "quantize"
+        if resolved_mode in ("quantize", "oqe")
         else None
     )
+
+    # Pre-plan quant specs and run optional oQe imatrix / Gram calibration.
+    oqe_planned_specs: dict[str, dict[str, Any]] = {}
+    oqe_imatrix: dict[str, mx.array] = {}
+    oqe_grams: dict[str, mx.array] = {}
+    oqe_stats: Optional[dict[str, Any]] = None
+    if resolved_mode == "oqe":
+        assert recipe_pred is not None
+        for k, w in weights.items():
+            if not k.endswith(".weight") or w.ndim < 2:
+                continue
+            mod_path = k[: -len(".weight")]
+            mod = module_map.get(mod_path)
+            if mod is None or not hasattr(mod, "to_quantized") or _is_protected_module(model, mod_path):
+                continue
+            raw_spec = recipe_pred(mod_path, mod)
+            if not raw_spec:
+                continue
+            spec = _resolve_quant_spec(raw_spec, int(w.shape[-1]))
+            if spec is not None:
+                oqe_planned_specs[mod_path] = spec
+        oqe_planned_specs = unify_fusion_group_specs(oqe_planned_specs)
+
+        im_path = Path(imatrix_path).expanduser().resolve() if imatrix_path is not None else None
+        if oqe_calib and im_path is not None and im_path.is_file() and not oqe_refine:
+            oqe_imatrix = load_oqe_imatrix(im_path)
+            oqe_stats = {
+                "source": "cached_imatrix",
+                "imatrix_modules": len(oqe_imatrix),
+                "gram_modules": 0,
+            }
+        elif oqe_calib and oqe_planned_specs and not is_drafter:
+            # Load sanitized float weights into model for exact activation calibration.
+            model.load_weights(list(weights.items()), strict=False)
+            mx.eval(model.parameters())
+            token_batches = _build_oqe_token_batches(
+                src_dir,
+                raw_cfg,
+                calib_file=calib_file,
+                calib_samples=calib_samples,
+                calib_seq_len=calib_seq_len,
+            )
+            oqe_imatrix, oqe_grams, oqe_stats = collect_oqe_calibration_stats(
+                model,
+                token_batches,
+                target_modules=set(oqe_planned_specs),
+                collect_gram=oqe_refine,
+            )
+            if im_path is not None and oqe_imatrix:
+                save_oqe_imatrix(im_path, oqe_imatrix)
+            mx.clear_cache()
 
     _prepare_dst_dir(dst_dir, overwrite=overwrite)
     max_shard_bytes = max(1, int(float(max_shard_gb) * (1 << 30)))
@@ -882,7 +1110,7 @@ def convert_checkpoint(
     mtp_keys = sorted(k for k in weights if _shard_bucket(k) == "mtp")
     lm_keys = sorted((k for k in weights if _shard_bucket(k) == "lm"), key=_lm_sort_key)
 
-    # Identify pre-quantized modules already carrying `.scales` (e.g. ct_int4).
+    # Identify pre-quantized modules already carrying `.scales` (e.g. ct).
     prequantized_mods = {
         k[: -len(".scales")] for k in weights if k.endswith(".scales")
     }
@@ -897,6 +1125,16 @@ def convert_checkpoint(
     verify_checked_projs = 0
     verify_max_bias_err = 0.0
     verify_min_cos = 1.0
+    oqe_refined_mods = 0
+
+    ct_is_sym_4b = (
+        ct_parsed_cfg is not None
+        and len(ct_parsed_cfg["groups"]) == 1
+        and ct_parsed_cfg["groups"][0]["type"] == "int"
+        and ct_parsed_cfg["groups"][0]["num_bits"] == 4
+        and ct_parsed_cfg["groups"][0]["group_size"] == 32
+        and ct_parsed_cfg["groups"][0]["symmetric"] is True
+    )
 
     def _emit_fp(key: str, tensor: mx.array) -> dict[str, mx.array]:
         if mx.issubdtype(tensor.dtype, mx.floating) and model_cast_predicate(key):
@@ -907,42 +1145,57 @@ def convert_checkpoint(
         return {key: tensor}
 
     def _process_key(key: str) -> dict[str, mx.array]:
-        nonlocal verify_checked_projs, verify_max_bias_err, verify_min_cos
+        nonlocal verify_checked_projs, verify_max_bias_err, verify_min_cos, oqe_refined_mods
         if key not in weights:
             return {}
-        if key.endswith((".scales", ".biases")):
+        if key.endswith((".scales", ".biases", ".global_scale")):
             parent_mod = key.rsplit(".", 1)[0]
             if parent_mod in prequantized_mods and f"{parent_mod}.weight" in weights:
                 # Consumed together with its sibling `.weight` below.
                 return {}
         w = weights.pop(key)
 
-        # Pass through already-packed quantized triplets (e.g. ct_int4).
+        # Pass through already-packed quantized triplets (e.g. ct).
         if key.endswith(".weight"):
             mod_path = key[: -len(".weight")]
             if mod_path in prequantized_mods:
                 scales = weights.pop(f"{mod_path}.scales")
                 biases = weights.pop(f"{mod_path}.biases", None)
-                if scales.dtype != scale_dtype and resolved_mode == "ct_int4":
+                g_scale = weights.pop(f"{mod_path}.global_scale", None)
+                inferred = _infer_prequantized_spec(
+                    module_map.get(mod_path), w, scales, biases, default_quant_spec
+                )
+                if inferred["mode"] == "affine" and scales.dtype != scale_dtype and resolved_mode == "ct":
                     scales = scales.astype(scale_dtype)
-                if biases is not None and biases.dtype != scale_dtype and resolved_mode == "ct_int4":
+                if biases is not None and biases.dtype != scale_dtype and resolved_mode == "ct":
                     biases = biases.astype(scale_dtype)
+                to_eval = [w, scales]
                 if biases is not None:
-                    mx.eval(w, scales, biases)
-                else:
-                    mx.eval(w, scales)
-                module_quant_specs[mod_path] = dict(default_quant_spec)
+                    to_eval.append(biases)
+                if g_scale is not None:
+                    to_eval.append(g_scale)
+                mx.eval(*to_eval)
+                module_quant_specs[mod_path] = inferred
                 counts["repacked"] += 1
-                if verify and resolved_mode == "ct_int4" and is_expected_qat_decoder_proj(mod_path) and biases is not None:
+                if (
+                    verify
+                    and resolved_mode == "ct"
+                    and ct_is_sym_4b
+                    and inferred == _QAT_GRID_SPEC
+                    and is_expected_qat_decoder_proj(mod_path)
+                    and biases is not None
+                ):
                     _n, err = verify_q4_0_biases(scales, biases)
                     verify_checked_projs += 1
                     verify_max_bias_err = max(verify_max_bias_err, err)
                 out_t = {key: w, f"{mod_path}.scales": scales}
                 if biases is not None:
                     out_t[f"{mod_path}.biases"] = biases
+                if g_scale is not None:
+                    out_t[f"{mod_path}.global_scale"] = g_scale
                 return out_t
 
-        if resolved_mode in ("copy", "ct_int4") or not key.endswith(".weight"):
+        if resolved_mode in ("copy", "ct") or not key.endswith(".weight"):
             return _emit_fp(key, w)
 
         mod_path = key[: -len(".weight")]
@@ -967,15 +1220,22 @@ def convert_checkpoint(
                 if override is None:
                     return _emit_fp(key, w)
                 w_in = w.astype(scale_dtype) if w.dtype != scale_dtype else w
-                q_tuple = mx.quantize(
-                    w_in,
-                    group_size=override["group_size"],
-                    bits=override["bits"],
-                    mode=override["mode"],
-                )
-                w_q = q_tuple[0]
-                scales = q_tuple[1].astype(scale_dtype)
-                biases = q_tuple[2].astype(scale_dtype) if len(q_tuple) > 2 else None
+                if override["mode"] == "affine":
+                    w_q, scales, biases = _quantize_affine_chunked(
+                        w_in,
+                        group_size=override["group_size"],
+                        bits=override["bits"],
+                        scale_dtype=scale_dtype,
+                    )
+                else:
+                    q_tuple = mx.quantize(
+                        w_in,
+                        group_size=override["group_size"],
+                        bits=override["bits"],
+                        mode=override["mode"],
+                    )
+                    w_q, scales = q_tuple[0], q_tuple[1]
+                    biases = q_tuple[2].astype(scale_dtype) if len(q_tuple) > 2 else None
                 if biases is not None:
                     mx.eval(w_q, scales, biases)
                 else:
@@ -1029,14 +1289,12 @@ def convert_checkpoint(
                 qat_off_grid_mods.append(f"{mod_path} (kept fp, indivisible K={in_dims})")
                 return _emit_fp(key, w)
             w_in = w.astype(scale_dtype) if w.dtype != scale_dtype else w
-            w_q, scales, biases = mx.quantize(
+            w_q, scales, biases = _quantize_affine_chunked(
                 w_in,
                 group_size=fallback_spec["group_size"],
                 bits=fallback_spec["bits"],
-                mode=fallback_spec["mode"],
+                scale_dtype=scale_dtype,
             )
-            scales = scales.astype(scale_dtype)
-            biases = biases.astype(scale_dtype)
             mx.eval(w_q, scales, biases)
             module_quant_specs[mod_path] = fallback_spec
             counts["quantized_fallback"] += 1
@@ -1049,7 +1307,42 @@ def convert_checkpoint(
                 f"{mod_path}.biases": biases,
             }
 
-        # Standard fusion-safe affine quantization (--mode quantize).
+        if resolved_mode == "oqe":
+            spec = oqe_planned_specs.get(mod_path)
+            if spec is None:
+                return _emit_fp(key, w)
+            w_in = w.astype(scale_dtype) if w.dtype != scale_dtype else w
+            imp = oqe_imatrix.get(mod_path)
+            w_q, scales, biases = weighted_affine_quantize_oqe(
+                w_in,
+                group_size=spec["group_size"],
+                bits=spec["bits"],
+                importance=imp,
+                scale_dtype=scale_dtype,
+            )
+            if oqe_refine and mod_path in oqe_grams:
+                refined = macac_flip_refine_affine(
+                    w_in,
+                    w_q,
+                    scales,
+                    biases,
+                    oqe_grams.pop(mod_path),
+                    bits=spec["bits"],
+                    group_size=spec["group_size"],
+                )
+                if refined is not None:
+                    w_q, _before, _after = refined
+                    oqe_refined_mods += 1
+            mx.eval(w_q, scales, biases)
+            module_quant_specs[mod_path] = spec
+            counts["quantized_oqe"] += 1
+            return {
+                key: w_q,
+                f"{mod_path}.scales": scales,
+                f"{mod_path}.biases": biases,
+            }
+
+        # Standard fusion-safe quantization (--mode quantize).
         assert recipe_pred is not None
         raw_spec = recipe_pred(mod_path, mod)
         if not raw_spec:
@@ -1058,21 +1351,28 @@ def convert_checkpoint(
         if spec is None:
             return _emit_fp(key, w)
         w_in = w.astype(scale_dtype) if w.dtype != scale_dtype else w
-        q_tuple = mx.quantize(
-            w_in,
-            group_size=spec["group_size"],
-            bits=spec["bits"],
-            mode=spec["mode"],
-        )
-        w_q = q_tuple[0]
-        scales = q_tuple[1]
         if spec["mode"] == "affine":
-            scales = scales.astype(scale_dtype)
-        biases = (
-            q_tuple[2].astype(scale_dtype)
-            if len(q_tuple) > 2
-            else None
-        )
+            w_q, scales, biases = _quantize_affine_chunked(
+                w_in,
+                group_size=spec["group_size"],
+                bits=spec["bits"],
+                scale_dtype=scale_dtype,
+            )
+        elif spec["mode"] == "mxfp4" and mxfp4_scale == "ceil_x":
+            w_q, scales = quantize_mxfp4_ceil_x(w_in)
+            biases = None
+        elif spec["mode"] == "nvfp4" and nvfp4_scale == "4over6":
+            w_q, scales = quantize_nvfp4_four_over_six(w_in)
+            biases = None
+        else:
+            q_tuple = mx.quantize(
+                w_in,
+                group_size=spec["group_size"],
+                bits=spec["bits"],
+                mode=spec["mode"],
+            )
+            w_q, scales = q_tuple[0], q_tuple[1]
+            biases = q_tuple[2].astype(scale_dtype) if len(q_tuple) > 2 else None
         if biases is not None:
             mx.eval(w_q, scales, biases)
         else:
@@ -1179,6 +1479,16 @@ def convert_checkpoint(
     # Validate sibling fusion invariants across all quantized modules.
     if module_quant_specs:
         validate_fusion_groups(module_quant_specs)
+        if resolved_mode == "ct":
+            most_common = Counter(
+                (s["group_size"], s["bits"], s["mode"])
+                for s in module_quant_specs.values()
+            ).most_common(1)[0][0]
+            default_quant_spec = {
+                "group_size": most_common[0],
+                "bits": most_common[1],
+                "mode": most_common[2],
+            }
 
     # Finalize shard names cleanly.
     total_lm_shards = len(lm_temp_shards)
@@ -1211,6 +1521,10 @@ def convert_checkpoint(
     if isinstance(out_cfg.get("text_config"), dict):
         out_cfg["text_config"].pop("quantization", None)
         out_cfg["text_config"].pop("quantization_config", None)
+    for uk, uv in cfg_updates.items():
+        out_cfg[uk] = uv
+        if isinstance(out_cfg.get("text_config"), dict):
+            out_cfg["text_config"][uk] = uv
     if module_quant_specs:
         q_block = _build_quantization_config(
             module_quant_specs,
@@ -1291,6 +1605,10 @@ def convert_checkpoint(
                     print(f"    off-grid/override: {item}")
                 if len(qat_off_grid_mods) > 12:
                     print(f"    ... (+{len(qat_off_grid_mods) - 12} more)")
+        if resolved_mode == "oqe":
+            print(f"  oQe summary: stats={oqe_stats} refined_mods={oqe_refined_mods}")
+        if hadamard_info is not None:
+            print(f"  Hadamard offline rotation: {hadamard_info}")
         if verify:
             print(
                 f"  verify OK: strict registry reload passed | "
@@ -1312,6 +1630,10 @@ def convert_checkpoint(
         "quantized_modules": len(module_quant_specs),
         "copied_sidecars": copied,
         "ple_manifest": ple_manifest_path,
+        "hadamard": hadamard_info,
+        "oqe": {**(oqe_stats or {}), "refined_mods": oqe_refined_mods}
+        if resolved_mode == "oqe"
+        else None,
         "verify": {
             "checked_projs": verify_checked_projs,
             "max_bias_ratio_err": verify_max_bias_err,
@@ -1331,7 +1653,7 @@ def configure_parser() -> argparse.ArgumentParser:
     parser.add_argument("dst_dir", type=Path, help="Destination MLX checkpoint directory.")
     parser.add_argument(
         "--mode",
-        choices=("auto", "qat", "ct_int4", "quantize", "copy", "mistral5", "int4"),
+        choices=("auto", "qat", "ct", "ct_int4", "quantize", "oqe", "copy", "mistral5", "int4"),
         default="auto",
         help="Conversion mode (default: auto).",
     )
@@ -1340,14 +1662,14 @@ def configure_parser() -> argparse.ArgumentParser:
         type=int,
         default=4,
         choices=(2, 3, 4, 5, 6, 8),
-        help="Target bit-width for --mode quantize (default: 4).",
+        help="Target bit-width for --mode quantize/oqe (default: 4).",
     )
     parser.add_argument(
         "--group-size",
         type=int,
         default=64,
         choices=(32, 64, 128),
-        help="Quantization group size (default: 64; qat/ct_int4 always use 32).",
+        help="Quantization group size (default: 64; qat always uses 32).",
     )
     parser.add_argument(
         "--quant-mode",
@@ -1359,7 +1681,69 @@ def configure_parser() -> argparse.ArgumentParser:
         "--recipe",
         choices=QUANT_RECIPES,
         default="uniform",
-        help="Fusion-safe mixed-precision recipe for --mode quantize (default: uniform).",
+        help="Fusion-safe mixed-precision recipe for --mode quantize/oqe (default: uniform).",
+    )
+    parser.add_argument(
+        "--mxfp4-scale",
+        choices=("ceil_x", "mlx"),
+        default="ceil_x",
+        help="MXFP4 scale rule for --quant-mode mxfp4 (default: ceil_x UOS c=7.25).",
+    )
+    parser.add_argument(
+        "--nvfp4-scale",
+        choices=("4over6", "mlx"),
+        default="4over6",
+        help="NVFP4 scale rule for --quant-mode nvfp4 (default: 4over6).",
+    )
+    parser.add_argument(
+        "--nvfp4-dequant-fallback",
+        action="store_true",
+        help="Dequantize CT/ModelOpt NVFP4 nn.Linear layers carrying non-unit global scale.",
+    )
+    parser.add_argument(
+        "--hadamard-rotate",
+        action="store_true",
+        help="Apply architecture-verified offline Hadamard rotation (gemma4 R2 / qwen3_5 R1) before quantization.",
+    )
+    parser.add_argument(
+        "--hadamard-block-size",
+        type=int,
+        default=None,
+        help="Optional power-of-2 block size for --hadamard-rotate.",
+    )
+    parser.add_argument(
+        "--no-calib",
+        action="store_true",
+        help="Run --mode oqe data-free (BF16-aware LSQ refit with uniform importance).",
+    )
+    parser.add_argument(
+        "--oqe-refine",
+        action="store_true",
+        help="Enable MACaQ Flip-Refinement (shrunk-Gram code refinement) during --mode oqe.",
+    )
+    parser.add_argument(
+        "--imatrix-path",
+        type=Path,
+        default=None,
+        help="Save/reuse oQe imatrix safetensors cache at this path.",
+    )
+    parser.add_argument(
+        "--calib-file",
+        type=Path,
+        default=None,
+        help="Optional newline-delimited text or JSONL calibration file for --mode oqe.",
+    )
+    parser.add_argument(
+        "--calib-samples",
+        type=int,
+        default=8,
+        help="Number of calibration samples for --mode oqe (default: 8).",
+    )
+    parser.add_argument(
+        "--calib-seq-len",
+        type=int,
+        default=128,
+        help="Max tokens per calibration sample for --mode oqe (default: 128).",
     )
     parser.add_argument(
         "--dtype",
@@ -1386,7 +1770,7 @@ def configure_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-rtn-on-qat",
         action="store_true",
-        help="Allow --mode quantize RTN on checkpoints declaring quant_type='q4_0'.",
+        help="Allow --mode quantize/oqe on checkpoints declaring quant_type='q4_0'.",
     )
     parser.add_argument(
         "--external-ple",
@@ -1428,6 +1812,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         skip_audio=args.skip_audio,
         allow_rtn_on_qat=args.allow_rtn_on_qat,
         external_ple=args.external_ple,
+        mxfp4_scale=args.mxfp4_scale,
+        nvfp4_scale=args.nvfp4_scale,
+        nvfp4_dequant_fallback=args.nvfp4_dequant_fallback,
+        hadamard_rotate=args.hadamard_rotate,
+        hadamard_block_size=args.hadamard_block_size,
+        oqe_calib=not args.no_calib,
+        oqe_refine=args.oqe_refine,
+        imatrix_path=args.imatrix_path,
+        calib_file=args.calib_file,
+        calib_samples=args.calib_samples,
+        calib_seq_len=args.calib_seq_len,
         overwrite=args.overwrite,
         verify=args.verify,
         verbose=not args.quiet,
