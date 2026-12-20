@@ -513,6 +513,97 @@ dialog::backdrop {
     border-radius: var(--r-big);
   }
 }
+
+/* Raw Jinja template editor sheet (mounted on document.body outside models @scope). */
+.cfg-tmpl-sheet {
+  position: fixed;
+  inset: 0;
+  width: 100dvw;
+  height: var(--vvh, 100dvh);
+  max-width: 100dvw;
+  max-height: var(--vvh, 100dvh);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+  color: var(--ink);
+  overflow: hidden;
+}
+.cfg-tmpl-sheet[open] {
+  display: flex;
+  flex-direction: column;
+}
+.cfg-tmpl-sheet::backdrop { background: var(--scrim); }
+.cfg-tmpl-sheet__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 48px;
+  padding: max(var(--space-2), env(safe-area-inset-top, 0px)) max(var(--space-3), env(safe-area-inset-right, 0px)) var(--space-2) max(var(--space-3), env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  flex: 0 0 auto;
+}
+.cfg-tmpl-sheet__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--text-ui);
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cfg-tmpl-sheet__status:empty { display: none; }
+.cfg-tmpl-sheet__status {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  padding: var(--space-1) max(var(--space-3), env(safe-area-inset-right, 0px)) var(--space-1) max(var(--space-3), env(safe-area-inset-left, 0px));
+  flex: 0 0 auto;
+}
+.cfg-tmpl-sheet__status.cfg-tmpl__status--warn {
+  color: var(--warn);
+  background: var(--warn-tint);
+}
+.cfg-tmpl-sheet__status.cfg-tmpl__status--error {
+  color: var(--danger);
+  background: var(--danger-tint);
+}
+.cfg-tmpl-sheet__input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  resize: none;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  white-space: pre;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  scroll-padding-top: var(--space-3);
+  scroll-padding-bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+  padding: var(--space-3) max(var(--space-3), env(safe-area-inset-right, 0px)) calc(var(--space-4) + env(safe-area-inset-bottom, 0px)) max(var(--space-3), env(safe-area-inset-left, 0px));
+}
+.cfg-tmpl-sheet__input:disabled { opacity: 0.6; }
+@media (min-width: 56rem) {
+  .cfg-tmpl-sheet {
+    width: min(56rem, 94dvw);
+    height: min(85dvh, 48rem);
+    max-width: 56rem;
+    max-height: 85dvh;
+    margin: auto;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-big);
+  }
+}
 /* a muted footnote inside a settings panel (e.g. the greedy note) */
 .settings-note { margin-top: var(--space-1); }
 

@@ -1656,6 +1656,7 @@ async function deleteConversation(ctx, convId) {
     else {
       setLocalPresetStack(ctx, []);
       s.settingsBag.hydrate(null);
+      s.carriedBar?.clear?.();
       refreshThinkBtn(ctx);
       drawer.requestRebuild({ force: true });
       s.presetBar.syncIndicator();

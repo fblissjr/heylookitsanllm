@@ -443,6 +443,7 @@ function buildShell(ctx) {
       const text = await file.text();
       if (s.running) stopRun(ctx);
       s.weave = deserializeWeave(text);
+      s.carriedBar?.clear?.();
       s.savedWeaveId = null;
       s.weaveDirty = false;
       s.splitTarget = null;
@@ -2633,6 +2634,7 @@ async function openSavedWeave(ctx, id) {
     if (!ctx.alive || s.openWeaveSeq !== seq) return;
     if (s.running) stopRun(ctx);
     s.weave = deserializeWeave(res.weave);
+    s.carriedBar?.clear?.();
     s.savedWeaveId = res.id || s.weave.id;
     s.weaveDirty = false;
     s.weaveRev = (s.weaveRev ?? 0) + 1;

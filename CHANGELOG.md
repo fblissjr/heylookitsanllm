@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.549] - 2026-12-20
+
+Fix body-mounted raw Jinja editor sheet scoping, missing `carriedBar.clear()` transitions, and identical ternary cleanup from post-`v2.0.546` review (`frontend/applets/models/models.css`, `frontend/css/app.css`, `frontend/js/{model-config,settings}.js`, `frontend/applets/{chat,loom}/index.js`, `tests/unit/test_frontend_css_invariants.py`, `tests/e2e/frontend-fixes.test.mjs`).
+- **Raw Jinja sheet CSS & dismiss safety (`models.css`, `app.css`, `model-config.js`):** Moved `.cfg-tmpl-sheet*` out of `@scope (.applet[data-applet="models"])` into `frontend/css/app.css` beside `.sysprompt-sheet` with self-contained `.cfg-tmpl-sheet__status` and `.cfg-tmpl-sheet__input` rules (so `document.body > dialog.cfg-tmpl-sheet` renders properly on mobile and desktop), and added `closedby: 'closerequest'` so accidental edge taps do not dismiss an edited template.
+- **Carried-override bar cleanup (`chat/index.js`, `loom/index.js`):** Added `s.carriedBar?.clear?.()` when deleting the last conversation enters the no-document state in Chat and when importing a `.loom.json` or opening a saved weave replaces `s.weave` in Loom.
+- **Cleanup & permanent guards (`settings.js`, `test_frontend_css_invariants.py`, `frontend-fixes.test.mjs`):** Simplified the identical comparison ternary in `carrySamplerParamsForNewDoc`, allowlisted `.cfg-tmpl-sheet__input` in `TEXTAREA_SCROLLERS`, added `test_body_mounted_dialogs_not_trapped_in_applet_scope()`, and added source-level regressions covering `cfg-tmpl-sheet` and `carriedBar.clear()` paths.
+- **Checks:** `node --test tests/e2e/*.test.mjs` (**107/107**), `pytest` frontend CSS/token/storage/docs/rule-path/mount suites (**118/118**), `vendor_frontend.py --verify`, `check_version_sync.py`, `guard_stable_channel.sh`, and live Chrome `E2E_MODEL=gemma-4-26B-A4B-it-qat-4bit-g32 node tests/e2e/run.mjs` (**56/56**, 0 page errors).
+
 ## [2.0.548] - 2026-12-20
 
 Backend hooks for the mobile-first `#/models -> Chat template` UI (`sources[].summary`, preview `reasoning_effort` depth selector), redundant `preserve_thinking` variant pruning (`22 -> 17`), and native MLX sampler blueprint review updates (`src/heylook_llm/{chat_template_files,admin_api,config}.py`, `scripts/chat_templates.py`, `src/heylook_llm/data/chat_templates/`, `tests/{unit/test_chat_template_files.py,contract/test_chat_template_routes.py}`, `docs/{api_contract.md,research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md,project/active/template-sampling-diversity.md}`).

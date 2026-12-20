@@ -39,6 +39,7 @@ ALLOWED_VERTICAL_SCROLLERS = frozenset({
     ".loom-doc",
     ".models",
     ".cfg-tmpl__body",  # <textarea> (overflow-anchor: none set globally in app.css)
+    ".cfg-tmpl-sheet__input",  # <textarea>
     ".perf",
     ".presets",
     ".preset-import__body",
@@ -53,6 +54,7 @@ ALLOWED_VERTICAL_SCROLLERS = frozenset({
 # global `#main, textarea { overflow-anchor: none; }` rule in app.css).
 TEXTAREA_SCROLLERS = frozenset({
     ".cfg-tmpl__body",
+    ".cfg-tmpl-sheet__input",
     ".sysprompt-sheet__input",
 })
 
@@ -182,4 +184,62 @@ def test_touch_target_height_rules_match_coarse_or_no_hover():
         "Touch-target height rule(s) gated only on `@media (hover: none)` "
         "(use `@media (pointer: coarse), (hover: none)`):\n"
         + "\n".join(bad)
+    )
+
+
+BODY_MOUNTED_DIALOG_CLASSES = (
+    "sysprompt-sheet",
+    "cfg-tmpl-sheet",
+    "preset-picker-dialog",
+    "hotkeys-dialog",
+    "switcher-dialog",
+    "drawer",
+)
+_BODY_DIALOG_SELECTOR_RE = re.compile(
+    r"(?<![\w-])\.(?:"
+    + "|".join(re.escape(cls) for cls in BODY_MOUNTED_DIALOG_CLASSES)
+    + r")(?:__[\w-]+|--[\w-]+)?(?![\w-])"
+)
+_JS_BODY_DIALOG_RE = re.compile(
+    r"createEl\(\s*['\"]dialog['\"]\s*,\s*\{[^}]*?class\s*:\s*['\"]([^'\"]+)['\"]",
+    re.S,
+)
+
+
+def _discovered_body_dialog_classes() -> set[str]:
+    classes = set(BODY_MOUNTED_DIALOG_CLASSES)
+    for folder in (ROOT / "frontend" / "js", ROOT / "frontend" / "core"):
+        for path in folder.rglob("*.js"):
+            if "vendor" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8")
+            if "document.body.append(" not in text:
+                continue
+            for match in _JS_BODY_DIALOG_RE.finditer(text):
+                for cls in match.group(1).split():
+                    if cls:
+                        classes.add(cls)
+    return classes
+
+
+def test_body_mounted_dialogs_not_trapped_in_applet_scope():
+    classes = sorted(_discovered_body_dialog_classes())
+    sel_re = re.compile(
+        r"(?<![\w-])\.(?:"
+        + "|".join(re.escape(cls) for cls in classes)
+        + r")(?:__[\w-]+|--[\w-]+)?(?![\w-])"
+    )
+    trapped: list[str] = []
+    applets_dir = ROOT / "frontend" / "applets"
+    for path in sorted(applets_dir.rglob("*.css")):
+        rel = path.relative_to(ROOT)
+        for stack, selector, _body in _iter_rules(path.read_text(encoding="utf-8")):
+            if not any(part.startswith("@scope") for part in stack):
+                continue
+            if sel_re.search(selector):
+                trapped.append(f"{rel}: {selector!r} (stack={list(stack)})")
+    assert not trapped, (
+        "Body-mounted `<dialog>` selector(s) trapped inside `@scope (.applet[...])` "
+        "(move them to `frontend/css/app.css` or `frontend/css/shell.css`):\n"
+        + "\n".join(trapped)
     )

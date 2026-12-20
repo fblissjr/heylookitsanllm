@@ -285,13 +285,7 @@ export function carrySamplerParamsForNewDoc(bag, model = null, baseParams = null
   const base = baseParams && typeof baseParams === 'object' ? baseParams : {};
   const carriedKeys = [];
   for (const key of Object.keys(reconciled)) {
-    const nextVal = reconciled[key];
-    const baseVal = base[key];
-    const same = (typeof nextVal === 'number' && typeof baseVal === 'number'
-      && Number.isFinite(nextVal) && Number.isFinite(baseVal))
-      ? nextVal === baseVal
-      : nextVal === baseVal;
-    if (!same) carriedKeys.push(key);
+    if (reconciled[key] !== base[key]) carriedKeys.push(key);
   }
   return {
     params: reconciled,

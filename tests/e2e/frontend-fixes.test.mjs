@@ -552,3 +552,23 @@ test('form overflow safety, active template preview contrast, and safe variant-o
   assert.match(chatCss, /\.chat__status:empty\s*\{\s*display:\s*none;\s*\}/);
   assert.match(chatCss, /\.message-stats__compact\s*\{\s*display:\s*none;\s*\}/);
 });
+
+test('body-mounted cfg-tmpl-sheet lives in app.css and Chat/Loom clear carriedBar on replace/no-doc', () => {
+  const modelsCss = readFileSync(new URL('../../frontend/applets/models/models.css', import.meta.url), 'utf8');
+  const appCss = readFileSync(new URL('../../frontend/css/app.css', import.meta.url), 'utf8');
+  const modelConfigJs = readFileSync(new URL('../../frontend/js/model-config.js', import.meta.url), 'utf8');
+  const chatJs = readFileSync(new URL('../../frontend/applets/chat/index.js', import.meta.url), 'utf8');
+  const loomJs = readFileSync(new URL('../../frontend/applets/loom/index.js', import.meta.url), 'utf8');
+
+  assert.doesNotMatch(modelsCss, /\.cfg-tmpl-sheet\b/);
+  assert.match(appCss, /\.cfg-tmpl-sheet\s*\{[\s\S]*?height:\s*var\(--vvh,\s*100dvh\);/);
+  assert.match(appCss, /\.cfg-tmpl-sheet__status\s*\{/);
+  assert.match(appCss, /\.cfg-tmpl-sheet__input\s*\{[\s\S]*?overflow-anchor:\s*none;/);
+  assert.match(modelConfigJs, /class:\s*'cfg-tmpl-sheet',\s*closedby:\s*'closerequest'/);
+
+  // Chat delete-last-conversation (no-document state) clears carriedBar.
+  assert.match(chatJs, /s\.settingsBag\.hydrate\(null\);\s*s\.carriedBar\?\.clear\?\.\(\);/);
+  // Loom import and openSavedWeave both clear carriedBar after replacing s.weave.
+  assert.match(loomJs, /s\.weave = deserializeWeave\(text\);\s*s\.carriedBar\?\.clear\?\.\(\);/);
+  assert.match(loomJs, /s\.weave = deserializeWeave\(res\.weave\);\s*s\.carriedBar\?\.clear\?\.\(\);/);
+});

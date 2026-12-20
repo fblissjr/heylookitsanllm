@@ -524,6 +524,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
     });
     editorDialog = createEl('dialog', {
       class: 'cfg-tmpl-sheet',
+      closedby: 'closerequest',
       'aria-labelledby': titleId,
     }, [
       createEl('header', { class: 'cfg-tmpl-sheet__head' }, [
