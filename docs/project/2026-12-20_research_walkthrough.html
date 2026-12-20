@@ -421,7 +421,7 @@
       <div>
         <div class="header-meta">
           <span class="badge">2026-12-20</span>
-          <span class="mono">main @ afcd16ad</span>
+          <span class="mono">main @ 81e3d37c (v2.0.554)</span>
           <span>&bull;</span>
           <span>Apple GPU gen 14 (<code>applegpu_g14d</code>) &bull; 192 GB unified RAM &bull; MLX 0.34.0 overlay</span>
         </div>
@@ -455,18 +455,18 @@
       <div class="grid-4">
         <div class="card">
           <div class="kpi-label">Releases Shipped</div>
-          <div class="kpi-val">16</div>
-          <div class="kpi-sub mono">v2.0.534 &rarr; v2.0.549</div>
+          <div class="kpi-val">21</div>
+          <div class="kpi-sub mono">v2.0.534 &rarr; v2.0.554</div>
         </div>
         <div class="card">
-          <div class="kpi-label">Research &amp; Plan Docs</div>
-          <div class="kpi-val">7 <span class="muted xs">(+1 closed)</span></div>
-          <div class="kpi-sub">3 active &bull; 1 blueprint &bull; 1 index &bull; 1 local</div>
+          <div class="kpi-label">Part 3 Audit Bugs</div>
+          <div class="kpi-val" style="color:var(--success)">0 open</div>
+          <div class="kpi-sub">6 / 6 fixed in v2.0.552 (<code>d717ef5b</code>)</div>
         </div>
         <div class="card">
-          <div class="kpi-label">Gemma 4 Lossless QAT</div>
-          <div class="kpi-val" style="color:var(--success)">2 / 2</div>
-          <div class="kpi-sub">31B &amp; 26B-A4B + nested <code>mtp/</code></div>
+          <div class="kpi-label">Active Track Wave 0s</div>
+          <div class="kpi-val" style="color:var(--success)">3 / 3</div>
+          <div class="kpi-sub">Batch, Templates (+W2), Frontend</div>
         </div>
         <div class="card">
           <div class="kpi-label">Bundled Templates</div>
@@ -539,34 +539,34 @@
 
             <g class="track-node" data-jump="samplers">
               <rect x="620" y="30" width="230" height="112" rx="14" fill="var(--surface-alt)" stroke="var(--chart-1)" stroke-width="2"/>
-              <rect x="636" y="44" width="84" height="20" rx="10" fill="var(--chart-1)" opacity="0.18"/>
-              <text x="678" y="58" text-anchor="middle" fill="var(--chart-1)" font-size="12" font-weight="600">ACTIVE W0–4</text>
+              <rect x="636" y="44" width="114" height="20" rx="10" fill="var(--chart-1)" opacity="0.18"/>
+              <text x="693" y="58" text-anchor="middle" fill="var(--chart-1)" font-size="12" font-weight="600">W0–2 DONE</text>
               <text x="636" y="84" fill="var(--fg)" font-size="14" font-weight="600">Templates &amp; Samplers</text>
-              <text x="636" y="104" fill="var(--fg-muted)" font-size="12">thinking_prefix &bull; Muse budget</text>
-              <text x="636" y="122" fill="var(--fg-muted)" font-size="12">SS_XTC &bull; Top-NSigma &bull; 17 variants</text>
+              <text x="636" y="104" fill="var(--fg-muted)" font-size="12">prefix &amp; Muse budget shipped</text>
+              <text x="636" y="122" fill="var(--fg-muted)" font-size="12">Next: SS_XTC &bull; Top-NSigma</text>
             </g>
 
             <g class="track-node" data-jump="batch">
               <rect x="30" y="176" width="230" height="112" rx="14" fill="var(--surface-alt)" stroke="var(--chart-2)" stroke-width="2"/>
-              <rect x="46" y="190" width="84" height="20" rx="10" fill="var(--chart-2)" opacity="0.18"/>
-              <text x="88" y="204" text-anchor="middle" fill="var(--chart-2)" font-size="12" font-weight="600">ACTIVE W0–3</text>
+              <rect x="46" y="190" width="114" height="20" rx="10" fill="var(--chart-2)" opacity="0.18"/>
+              <text x="103" y="204" text-anchor="middle" fill="var(--chart-2)" font-size="12" font-weight="600">W0 DONE v2.0.552</text>
               <text x="46" y="230" fill="var(--fg)" font-size="14" font-weight="600">Shared-Prefix Batching</text>
-              <text x="46" y="250" fill="var(--fg-muted)" font-size="12">branch_runner.py &bull; B=4..8 sweet spot</text>
-              <text x="46" y="268" fill="var(--fg-muted)" font-size="12">/v1/messages/branches &bull; Cascade LSE</text>
+              <text x="46" y="250" fill="var(--fg-muted)" font-size="12">fork_cache &amp; fixes shipped</text>
+              <text x="46" y="268" fill="var(--fg-muted)" font-size="12">Next: branch_runner &bull; LSE</text>
             </g>
 
             <g class="track-node" data-jump="samplers">
               <rect x="620" y="176" width="230" height="112" rx="14" fill="var(--surface-alt)" stroke="var(--chart-3)" stroke-width="2"/>
-              <rect x="636" y="190" width="84" height="20" rx="10" fill="var(--chart-3)" opacity="0.18"/>
-              <text x="678" y="204" text-anchor="middle" fill="var(--chart-3)" font-size="12" font-weight="600">ACTIVE W0–4</text>
+              <rect x="636" y="190" width="114" height="20" rx="10" fill="var(--chart-3)" opacity="0.18"/>
+              <text x="693" y="204" text-anchor="middle" fill="var(--chart-3)" font-size="12" font-weight="600">W0 DONE 169780ed</text>
               <text x="636" y="230" fill="var(--fg)" font-size="14" font-weight="600">Frontend Unification</text>
-              <text x="636" y="250" fill="var(--fg-muted)" font-size="12">PRIMITIVES.md &bull; ctx.shell oracle</text>
-              <text x="636" y="268" fill="var(--fg-muted)" font-size="12">core/ui/* &bull; 4 monolith splits</text>
+              <text x="636" y="250" fill="var(--fg-muted)" font-size="12">PRIMITIVES.md &amp; JS tests</text>
+              <text x="636" y="268" fill="var(--fg-muted)" font-size="12">Next: ctx.shell &bull; core/ui/*</text>
             </g>
 
             <g class="track-node" data-jump="docs">
               <rect x="352" y="130" width="176" height="50" rx="12" fill="var(--surface-soft)" stroke="var(--primary)" stroke-width="1.5"/>
-              <text x="440" y="151" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="600">Master Index (afcd16ad)</text>
+              <text x="440" y="151" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="600">Master Index (81e3d37c)</text>
               <text x="440" y="169" text-anchor="middle" fill="var(--fg-muted)" font-size="12">docs/project/ &bull; 15 papers</text>
             </g>
           </svg>
@@ -580,7 +580,7 @@
             <li><strong>Bandwidth over capacity:</strong> stay on <code>affine</code> + <code>bfloat16</code> scales (QAT 4b g32, 8b g64, <code>oQe</code> 4/5/6b) so fused MoE, dense prefill, and sibling fusion stay active.</li>
             <li><strong>Loom multi-branch batching (<code>B=4..8</code>):</strong> read weights once across sibling branches via <code>branch_runner.py</code> + Cascade LSE while keeping <code>b1_runner.py</code> untouched.</li>
             <li><strong>Reply-gated <code>SS_XTC</code> + <code>thinking_prefix</code> + Muse budget:</strong> deterministic, zero-RNG, lossless with MTP/DFlash speculative decode.</li>
-            <li><strong>Fix Part 3 open bugs when touching those areas:</strong> especially Qwen 3.5/4 <code>mtp.*</code> extraction before <code>sanitize()</code> and <code>pack_factor</code> verification on 3/5/6-bit CT.</li>
+            <li><strong>All 6 Part 3 audit bugs closed in <code>v2.0.552</code>:</strong> pre-<code>sanitize()</code> Qwen 3.5/4 <code>mtp.*</code> extraction, fail-closed 3/5/6-bit CT &amp; divergent NVFP4 checks, E2B/E4B vision/PLE fixes, and <code>qmv_mma_min_rows</code>.</li>
           </ul>
         </div>
         <div class="card">
@@ -619,7 +619,7 @@
         <div class="card-head">
           <div>
             <h2 id="tl-heading">2026-12-20 Commit Spine</h2>
-            <p class="xs muted" style="margin:4px 0 0">Filter commits by engineering track from <code>v2.0.534</code> through <code>afcd16ad</code>.</p>
+            <p class="xs muted" style="margin:4px 0 0">Filter commits by engineering track from <code>v2.0.534</code> through <code>81e3d37c</code> (<code>v2.0.554</code>).</p>
           </div>
           <div class="pill-group" id="tl-filters">
             <button class="pill-btn" type="button" data-track="all" aria-pressed="true">All</button>
@@ -689,9 +689,9 @@
               </tr>
               <tr>
                 <td class="mono"><strong>--mode ct</strong></td>
-                <td class="muted"><code>compressed-tensors</code> (WNA16 2–8b, MXFP4/8, NVFP4)</td>
-                <td class="muted">Zero-search repack; fails closed on ambiguous <code>zp==0</code>, MX NaN byte 255, non-unit NVFP4 <code>nn.Linear</code>; keeps <code>global_scale</code> on MoE.</td>
-                <td><span class="badge badge-info">Unit-tested (check 3/5/6b)</span></td>
+                <td class="muted"><code>compressed-tensors</code> (WNA16 2/4/8b, MXFP4/8, NVFP4)</td>
+                <td class="muted">Zero-search repack; fails closed on <code>3/5/6</code>-bit striding, ambiguous <code>zp==0</code>, MX NaN byte 255, divergent NVFP4 sibling scales, and non-unit NVFP4 <code>nn.Linear</code>; keeps <code>global_scale</code> on MoE.</td>
+                <td><span class="badge badge-ok">Hardened v2.0.552</span></td>
               </tr>
               <tr>
                 <td class="mono"><strong>--mode oqe</strong></td>
@@ -831,8 +831,8 @@
 
       <div class="grid-4">
         <div class="card stack-sm">
-          <div class="xs mono" style="color:var(--chart-2);font-weight:700">Wave 0 &bull; Fixes</div>
-          <div class="xs muted"><code>_run_mrope_kernel</code> contiguity, Qwen4 <code>delta</code> tile + MoE guard, <code>QSAKVCache</code> axis-1, <code>pad4</code> for <code>M=2,3</code>, <code>fork_cache</code>.</div>
+          <div class="xs mono" style="color:var(--success);font-weight:700">Wave 0 &bull; DONE (v2.0.552)</div>
+          <div class="xs muted"><code>_run_mrope_kernel</code> contiguity, Qwen4 <code>delta</code> tile + MoE guard, <code>QSAKVCache</code> axis-1, <code>qmv_mma_min_rows</code> <code>M=B*T</code>, <code>fork_cache</code>.</div>
         </div>
         <div class="card stack-sm">
           <div class="xs mono" style="color:var(--chart-2);font-weight:700">Wave 1 &bull; Runner</div>
@@ -937,11 +937,13 @@
       <div class="card stack-md">
         <div class="card-head">
           <div>
-            <h2>Cross-Track Open Bugs, Traps &amp; Landmines</h2>
-            <p class="xs muted" style="margin:4px 0 0">Consolidated from Part 3 5-repo audit, <a href="./active/shared-prefix-batch-decode.md"><code>shared-prefix-batch-decode.md</code></a>, and <a href="./active/template-sampling-diversity.md"><code>template-sampling-diversity.md</code></a>.</p>
+            <h2>Cross-Track Bug, Trap &amp; Landmine Ledger</h2>
+            <p class="xs muted" style="margin:4px 0 0">Consolidated from Part 3 5-repo audit, <a href="./active/shared-prefix-batch-decode.md"><code>shared-prefix-batch-decode.md</code></a>, and <a href="./active/template-sampling-diversity.md"><code>template-sampling-diversity.md</code></a>. Only <code>llama-server adaptive_p</code> remains open (Wave 3 GGUF forwarding).</p>
           </div>
           <div class="pill-group" id="bug-filters">
             <button class="pill-btn" type="button" data-sev="all" aria-pressed="true">All</button>
+            <button class="pill-btn" type="button" data-sev="open" aria-pressed="false">Open Only</button>
+            <button class="pill-btn" type="button" data-sev="fixed" aria-pressed="false">Fixed</button>
             <button class="pill-btn" type="button" data-sev="high" aria-pressed="false">High</button>
             <button class="pill-btn" type="button" data-sev="medium" aria-pressed="false">Medium</button>
             <button class="pill-btn" type="button" data-sev="landmine" aria-pressed="false">B&gt;1 Landmines</button>
@@ -984,7 +986,7 @@
 
     <footer class="footer">
       <span>Companion to <a href="./2026-12-20_research_and_plans_index.md"><code>docs/project/2026-12-20_research_and_plans_index.md</code></a> &bull; Zero external dependencies</span>
-      <span>Snapshot: 2026-12-20 (<code>main @ afcd16ad</code>)</span>
+      <span>Snapshot: 2026-12-20 (<code>main @ 81e3d37c</code>, <code>v2.0.554</code>)</span>
     </footer>
   </div>
 
@@ -1025,8 +1027,8 @@
       {
         badge: "Step 4 · Samplers & Templates",
         color: "var(--chart-4)",
-        title: "Reply-gated deterministic SS_XTC + Muse channel-hop budgets",
-        body: "A cross-engine audit across 7 engines found loop_cd.py is dead code and layer_cd.py omits Muse 1.5's output_multiplier (before softcap=20.0). Extracting ThinkingPhaseSession unlocks thinking_prefix, Muse multi-token channel-hop thinking budgets, and reply-gated deterministic SS_XTC (zero RNG, lossless with MTP/DFlash). Bundled templates were pruned from 22 to 17 structural variants.",
+        title: "thinking_phase, Muse channel-hop budgets & probe --vision shipped",
+        body: "v2.0.551 deleted dead loop_cd.py (422), fixed layer_cd.py Muse output_multiplier, extracted thinking_phase.py, and added ThinkingConfig.prefix + probe --vision. v2.0.553 shipped Muse multi-token channel-hop thinking.budget_tokens and thinking_loop_guard (live-verified). Wave 3 reply-gated SS_XTC and Top-NSigma are next.",
         jump: "samplers",
         links: [
           { label: "docs/research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", href: "../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md" },
@@ -1034,10 +1036,10 @@
         ]
       },
       {
-        badge: "Step 5 · Frontend & Open Audits",
+        badge: "Step 5 · Frontend & Closed Audit",
         color: "var(--chart-3)",
-        title: "Unified zero-build frontend plan & 6 cross-repo bugs logged",
-        body: "Following mobile/Safari hardening, PARAM_META parity, sampler carry, and body-mounted template sheets (v2.0.534–v2.0.549), frontend-unification.md maps out PRIMITIVES.md, JS invariants, ctx.shell viewport oracle, core/ui/* widgets, and splitting the 4 monoliths. All open Part 3 5-repo bugs and 15 cited papers are indexed cleanly in afcd16ad.",
+        title: "Frontend Wave 0 done & all 6 Part 3 audit bugs closed in v2.0.552",
+        body: "169780ed landed frontend/PRIMITIVES.md and test_frontend_js_invariants.py, while v2.0.550 and v2.0.554 modularized AGENTS.md, sharp_edges/, wiki/, api_contract/, and api_integration/ (40 KB cap). d717ef5b (v2.0.552) closed substrate-and-vision-hardening.md and all 6 Part 3 bugs alongside B>1 Wave 0.",
         jump: "bugs",
         links: [
           { label: "docs/project/active/frontend-unification.md", href: "./active/frontend-unification.md" },
@@ -1047,15 +1049,16 @@
     ];
 
     const DOCS = [
-      { type: "permanent", badge: "Master Index", path: "docs/project/2026-12-20_research_and_plans_index.md", href: "./2026-12-20_research_and_plans_index.md", commit: "afcd16ad", desc: "Dual-audience routing table, full doc inventory, commit spine, consolidated open bugs, and 15+ citations." },
-      { type: "active", badge: "Active Plan", path: "docs/project/active/shared-prefix-batch-decode.md", href: "./active/shared-prefix-batch-decode.md", commit: "389f929b", desc: "Waves 0–3 native MLX/Metal shared-prefix multi-branch decode plan (branch_runner, /v1/messages/branches, Cascade LSE)." },
-      { type: "active", badge: "Active Plan", path: "docs/project/active/template-sampling-diversity.md", href: "./active/template-sampling-diversity.md", commit: "6765ad95", desc: "2025–2026 engine sampler/template synthesis + Waves 0–4 plan (probe --vision, thinking_prefix, Muse budget, SS_XTC)." },
-      { type: "active", badge: "Active Plan", path: "docs/project/active/frontend-unification.md", href: "./active/frontend-unification.md", commit: "9bbd90bc / b006c441", desc: "Waves 0–4 frontend modularity plan (PRIMITIVES.md, JS invariants, ctx.shell, core/ui/*, 4 monolith splits)." },
-      { type: "permanent", badge: "Blueprint", path: "docs/research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", href: "../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", commit: "d1df3753 / daf689d4", desc: "Advanced sampler audit (loop_cd dead, layer_cd Muse bug), 7-engine matrix, SS_XTC/DRY/Top-NSigma/Adaptive-P math, Top/Bottom 10." },
-      { type: "permanent", badge: "Guide", path: "docs/mlx_conversion_guide.md", href: "../mlx_conversion_guide.md", commit: "7e289193", desc: "Rewritten around native convert_mlx.py + _quant_ops.py (qat, ct, oqe, microscale observers, opt-in Hadamard)." },
+      { type: "permanent", badge: "Master Index", path: "docs/project/2026-12-20_research_and_plans_index.md", href: "./2026-12-20_research_and_plans_index.md", commit: "afcd16ad -> HEAD", desc: "Dual-audience routing table, full doc inventory, commit spine through v2.0.554 / 81e3d37c, bug ledger, and 15+ citations." },
+      { type: "active", badge: "Wave 0 Done", path: "docs/project/active/shared-prefix-batch-decode.md", href: "./active/shared-prefix-batch-decode.md", commit: "389f929b / d717ef5b", desc: "Wave 0 shipped in v2.0.552 (fork_cache, rope.py, qwen4, qmv_mma_min_rows). Remaining: Waves 1–3 (branch_runner, /v1/messages/branches, Cascade LSE)." },
+      { type: "active", badge: "Waves 0–2 Done", path: "docs/project/active/template-sampling-diversity.md", href: "./active/template-sampling-diversity.md", commit: "6765ad95 / 81e3d37c", desc: "Wave 0 (+ probe --vision), Wave 1 backend (thinking_phase, ThinkingConfig.prefix), and Wave 2 (Muse budget/loop guard) shipped. Next: Waves 3–4." },
+      { type: "active", badge: "Wave 0 Done", path: "docs/project/active/frontend-unification.md", href: "./active/frontend-unification.md", commit: "9bbd90bc / 169780ed", desc: "Wave 0 landed (PRIMITIVES.md, test_frontend_js_invariants.py). Remaining: Wave 1 ctx.shell, Wave 2 core/ui/*, Wave 3 splits, Wave 4 CSS." },
+      { type: "permanent", badge: "Blueprint", path: "docs/research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", href: "../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", commit: "d1df3753 / daf689d4", desc: "Advanced sampler audit (loop_cd deleted v2.0.551, layer_cd fixed v2.0.551), 7-engine matrix, SS_XTC/DRY/Top-NSigma/Adaptive-P math." },
+      { type: "permanent", badge: "Guide", path: "docs/mlx_conversion_guide.md", href: "../mlx_conversion_guide.md", commit: "7e289193 / d717ef5b", desc: "Native pure-MLX convert_mlx.py + _quant_ops.py (qat, hardened ct 2/4/8b, oqe, pre-sanitize MTP extraction, opt-in Hadamard)." },
       { type: "permanent", badge: "Reference", path: "src/heylook_llm/data/chat_templates/README.md", href: "../../src/heylook_llm/data/chat_templates/README.md", commit: "048d63dd / daf689d4", desc: "Bundled creative chat-template library across 5 families (pruned from 22 to 17 structural variants)." },
-      { type: "local", badge: "Local-Only", path: "internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md", href: null, commit: "unversioned", desc: "3-part report: 20+ method quant survey, raw D=512 SDPA microbench tables, and 5-repo coderef gap audit (6 open bugs)." },
+      { type: "local", badge: "Local-Only", path: "internal/research/2026-12-20_quantization_landscape_and_gemma4_wave3.md", href: null, commit: "unversioned", desc: "3-part report: 20+ method quant survey, raw D=512 SDPA microbench tables, and 5-repo coderef gap audit (all 6 items closed v2.0.552)." },
       { type: "local", badge: "Session Log", path: "internal/log/log_2026-12-20.md", href: null, commit: "unversioned", desc: "Chronological raw measurements, KL/eval tables, checkpoint swaps, and cross-session handoff logs." },
+      { type: "closed", badge: "Closed v2.0.552", path: "docs/project/active/substrate-and-vision-hardening.md", href: null, commit: "622097ff -> d717ef5b", desc: "Closed Stage A substrate & vision hardening: 6/6 Part 3 fixes, B>1 Wave 0, and native VLM vision sizing parity." },
       { type: "closed", badge: "Closed v2.0.547", path: "docs/project/active/gemma4-31b-optimization.md", href: null, commit: "4ba0af70 -> fdbaadab", desc: "Completed Gemma 4 track; deferred watches moved to docs/project/BACKLOG.md. Retrieve via git show fdbaadab~1:<path>." }
     ];
 
@@ -1082,7 +1085,16 @@
       { sha: "b006c441", ver: "docs", track: "frontend", text: "Tightened frontend-unification.md from cross-session review" },
       { sha: "1fb58f87", ver: "v2.0.549", track: "frontend", text: "Moved .cfg-tmpl-sheet* out of @scope, closedby='closerequest', missing carriedBar.clear() calls" },
       { sha: "389f929b", ver: "docs", track: "batch", text: "Added shared-prefix-batch-decode.md" },
-      { sha: "afcd16ad", ver: "docs", track: "batch", text: "Added 2026-12-20_research_and_plans_index.md & linked in CURRENT.md" }
+      { sha: "afcd16ad", ver: "docs", track: "batch", text: "Added 2026-12-20_research_and_plans_index.md & linked in CURRENT.md" },
+      { sha: "e7570073", ver: "docs", track: "batch", text: "Added self-contained offline 2026-12-20_research_walkthrough.html" },
+      { sha: "622097ff", ver: "chore", track: "frontend", text: "Updated purify.es.mjs (3.5.2) in vendor.json & added substrate-and-vision-hardening.md" },
+      { sha: "5bb276ed", ver: "v2.0.550", track: "frontend", text: "Retired .claude/ scaffolding, slimmed AGENTS.md, split sharp_edges/ & wiki/" },
+      { sha: "5ef88067", ver: "v2.0.551", track: "templates", text: "thinking_phase.py, layer_cd fix, loop_cd deletion (422), ThinkingConfig.prefix, probe --vision" },
+      { sha: "169780ed", ver: "docs", track: "frontend", text: "Frontend Wave 0: PRIMITIVES.md & test_frontend_js_invariants.py" },
+      { sha: "d717ef5b", ver: "v2.0.552", track: "quant", text: "Closed substrate-and-vision-hardening.md: 6/6 Part 3 bugs, B>1 Wave 0 (fork_cache), VLM vision parity" },
+      { sha: "9342dde5", ver: "v2.0.553", track: "templates", text: "Muse multi-token channel-hop thinking.budget_tokens & thinking_loop_guard (origin/main)" },
+      { sha: "8926141a", ver: "v2.0.554", track: "frontend", text: "Modularized api_contract/ & api_integration/ with 40 KB cap" },
+      { sha: "81e3d37c", ver: "scripts", track: "templates", text: "Fixed probe inproc import & vision_cached_images; marked Wave 0 complete" }
     ];
 
     const KL_LADDER = [
@@ -1154,19 +1166,19 @@
     ];
 
     const BUGS = [
-      { sev: "high", area: "gemma4/language.py:1091", finding: "chunked_prefill_policy skips bidirectional vision when audio is present, but _make_masks still enables it (E2B/E4B).", fix: "Extract one shared _uses_bidirectional_vision helper after checking HF modeling_gemma4.py." },
-      { sev: "high", area: "gemma4/language.py:870", finding: "_ExactGemma4Verifier drops per_layer_inputs when exact_speculative_verify=True (E2B/E4B only).", fix: "Forward per_layer_inputs into _EXACT_VERIFIER and model.layers; add 2-layer parity test." },
-      { sev: "high", area: "convert_mlx.py / qwen3_5/model.py:67", finding: "model.sanitize() intentionally strips mtp.* before convert_mlx partitions model-mtp.safetensors.", fix: "Stash raw mtp.* keys before model.sanitize() inside convert_mlx.py." },
-      { sev: "high", area: "providers/common/layer_cd.py:264", finding: "_project_captured_hidden omits Muse 1.5 output_multiplier before softcap=20.0.", fix: "Replace hand-copied head block with lm.speculative_logits_from_hidden(h_last); prune dead mlx-vlm names." },
-      { sev: "high", area: "providers/common/loop_cd.py", finding: "Dead code post-mlx-vlm removal (only matches inkling2_loop*, not in native registry).", fix: "Delete module + add loop_contrast to _reject_retired_fields_payload (422) and scrub presets." },
-      { sev: "medium", area: "linear_kernels.py:165", finding: "pad4 hardcodes min_rows=4; non-Ultra gen 13/14 uses 3, NAX non-4b uses 6.", fix: "Add qmv_mma_min_rows(bits, mode) in capabilities.py." },
-      { sev: "medium", area: "scripts/_quant_ops.py:203", finding: "compressed-tensors pack_factor uses 32 // num_bits; 3/5/6-bit unverified against installed compressed_tensors.", fix: "Confirm compressed_tensors.pack_to_int32 source or fail closed on 3/5/6-bit." },
-      { sev: "medium", area: "llama-server adaptive_p", finding: "Silently ignored unless 'adaptive_p' is in samplers array; disables greedy at temp==0.0 if included.", fix: "Emit explicit samplers array ONLY when adaptive_target >= 0 and temperature > 0." },
-      { sev: "medium", area: "scripts/_quant_ops.py:428", finding: "Does not warn when fused NVFP4 sibling projections carry divergent weight_global_scale values.", fix: "Check against _SIBLING_FUSION_GROUPS." },
-      { sev: "landmine", area: "models/_primitives/rope.py:671", finding: "_run_mrope_kernel omits mx.contiguous(position_ids) on zero-stride mx.broadcast_to views (B>1 alias/OOB risk).", fix: "Add mx.contiguous(position_ids) guard before flat indexing." },
-      { sev: "landmine", area: "models/qwen4/language.py:718,2060", finding: "rope_deltas slices instead of tiling when < batch_size; Qwen4SparseMoeBlock blocks x.shape[0] != 1.", fix: "Tile delta to (batch_size, 1) and relax MoE guard (fused kernel handles B*T <= 16)." },
-      { sev: "landmine", area: "models/_primitives/caches.py:1433", finding: "QSAKVCache stores 3D MRoPE index_position_ids as (3, B, S) — batch dim is axis 1, not axis 0.", fix: "Tile axis 1 for 3D index_position_ids inside fork_cache()." },
-      { sev: "landmine", area: "linear_kernels.py:169,211", finding: "pad4 checks x.shape[0]==1 && x.shape[1] in (2,3); misses B=2,3 with T=1 (and doesn't wrap standalone o/down_proj).", fix: "Generalize to M = B*T in (2,3); lower priority if MTP crossover gates B >= 4." }
+      { sev: "high", status: "fixed", ver: "v2.0.552", area: "gemma4/language.py:1091", finding: "chunked_prefill_policy skipped bidirectional vision when audio was present, while _make_masks enabled it (E2B/E4B).", fix: "Unified _uses_bidirectional_vision helper across both paths." },
+      { sev: "high", status: "fixed", ver: "v2.0.552", area: "gemma4/language.py:887", finding: "_ExactGemma4Verifier dropped per_layer_inputs when exact_speculative_verify=True (E2B/E4B only).", fix: "Forwarded per_layer_inputs (with cache-offset slice fallback) into _EXACT_VERIFIER." },
+      { sev: "high", status: "fixed", ver: "v2.0.552", area: "convert_mlx.py / qwen3_5, qwen4", finding: "model.sanitize() stripped mtp.* before convert_mlx partitioned model-mtp.safetensors.", fix: "Extracted raw mtp.* before sanitize() via _prepare_bundled_mtp_for_conversion (+ Hadamard guard & lazy load verify)." },
+      { sev: "high", status: "fixed", ver: "v2.0.551", area: "providers/common/layer_cd.py", finding: "_project_captured_hidden omitted Muse 1.5 output_multiplier before softcap=20.0.", fix: "Replaced hand-copied head block, pruned dead mlx-vlm names, extracted thinking_phase.py." },
+      { sev: "high", status: "fixed", ver: "v2.0.551", area: "providers/common/loop_cd.py", finding: "Dead code post-mlx-vlm removal (only matched inkling2_loop*).", fix: "Deleted module & unit test, added 422 retired-field guard, cleaned frontend references." },
+      { sev: "medium", status: "fixed", ver: "v2.0.552", area: "linear_kernels.py / capabilities.py", finding: "pad4 hardcoded min_rows=4; non-Ultra gen 13/14 uses 3, NAX non-4b uses 6.", fix: "Added apple_gpu_is_ultra() & qmv_mma_min_rows(bits, mode) with HEYLOOK_VERIFY_PAD4." },
+      { sev: "medium", status: "fixed", ver: "v2.0.552", area: "scripts/_quant_ops.py:203", finding: "compressed-tensors 3/5/6-bit pack_factor was unverified against upstream compressed_tensors.", fix: "Failed closed on 3/5/6-bit pack-quantized; only 2/4/8-bit proceed." },
+      { sev: "medium", status: "open", ver: "OPEN", area: "llama-server adaptive_p", finding: "Silently ignored unless 'adaptive_p' is in samplers array; disables greedy at temp==0.0 if included.", fix: "Emit explicit samplers array ONLY when adaptive_target >= 0 and temperature > 0 (Wave 3 GGUF)." },
+      { sev: "medium", status: "fixed", ver: "v2.0.552", area: "scripts/_quant_ops.py:688", finding: "Did not fail when fused NVFP4 sibling projections carried divergent weight_global_scale values.", fix: "Raises ValueError against _SIBLING_FUSION_GROUPS pointing to --nvfp4-dequant-fallback." },
+      { sev: "landmine", status: "fixed", ver: "v2.0.552", area: "models/_primitives/rope.py:668", finding: "_run_mrope_kernel omitted mx.contiguous(position_ids) on zero-stride views.", fix: "Added mx.contiguous(x) and mx.contiguous(position_ids) before flat indexing." },
+      { sev: "landmine", status: "fixed", ver: "v2.0.552", area: "models/qwen4/language.py:716,2064", finding: "rope_deltas sliced instead of tiling; Qwen4SparseMoeBlock blocked x.shape[0] != 1.", fix: "Tiled delta to (batch_size, 1) and relaxed MoE guard to 1 <= B*T <= WINDOW_MAX_ROWS." },
+      { sev: "landmine", status: "fixed", ver: "v2.0.552", area: "models/_primitives/caches.py:2149", finding: "QSAKVCache stores 3D MRoPE index_position_ids as (3, B, S) (batch axis 1).", fix: "Added fork_cache(..., consume_donor=False) with axis-1 tiling, per-layer eval & fail-closed TypeError." },
+      { sev: "landmine", status: "fixed", ver: "v2.0.552", area: "linear_kernels.py / verify_linear.py", finding: "pad4 checked x.shape[0]==1 && x.shape[1] in (2,3); missed B=2,3 with T=1.", fix: "Flattened M = B*T via _pad_and_project_qmv_mma (scope: head & FusedQuantizedLinears >= 32768)." }
     ];
 
     const CITATIONS = [
@@ -1581,9 +1593,11 @@
     function renderBugs(sev = "all") {
       const tb = document.getElementById("bug-tbody");
       tb.innerHTML = "";
-      BUGS.filter(b => sev === "all" || b.sev === sev).forEach(b => {
+      BUGS.filter(b => sev === "all" || b.status === sev || b.sev === sev).forEach(b => {
         const tr = document.createElement("tr");
-        const c = b.sev === "high" ? "var(--error)" : b.sev === "medium" ? "var(--warning)" : "var(--chart-2)";
+        const c = b.status === "fixed"
+          ? "var(--success)"
+          : (b.sev === "high" ? "var(--error)" : b.sev === "medium" ? "var(--warning)" : "var(--chart-2)");
         const td1 = document.createElement("td");
         td1.style.whiteSpace = "nowrap";
         const badge = document.createElement("span");
@@ -1591,7 +1605,9 @@
         badge.style.textTransform = "uppercase";
         badge.style.background = "color-mix(in srgb, " + c + " 18%, transparent)";
         badge.style.color = c;
-        badge.textContent = b.sev === "landmine" ? "B>1" : b.sev;
+        badge.textContent = b.status === "fixed"
+          ? ("FIXED " + b.ver)
+          : (b.sev === "landmine" ? "B>1 OPEN" : (b.sev + " OPEN"));
         td1.appendChild(badge);
         const td2 = document.createElement("td");
         td2.className = "mono";
