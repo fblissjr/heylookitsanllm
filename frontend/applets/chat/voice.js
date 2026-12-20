@@ -185,7 +185,7 @@ export async function toggleChatMic(ctx) {
     s.micBtn.classList.add('btn--recording');
     refreshMicBtn(ctx);
     // Announce milestone once (never spam aria-live every 500ms into VoiceOver/mic).
-    ctx.chat.showStatus('Recording… (press Mic again to transcribe, Esc to cancel)');
+    ctx.chat.showStatus('Recording… (tap Mic to transcribe)');
     s.micTimer = setInterval(() => {
       if (ctx.alive && ctx.active && s.micRecorder) {
         const secs = s.micRecorder.elapsedSeconds().toFixed(0);

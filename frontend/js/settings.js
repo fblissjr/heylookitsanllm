@@ -1,3 +1,5 @@
+import { createEl } from './utils.js';
+
 // Sampler settings and per-surface SettingsBag factory.
 //
 // Every key defaults to null = "use backend cascade" (global floor -> vendor
@@ -260,6 +262,78 @@ export function documentScopeNote(noun, hasActive) {
   return hasActive
     ? `Applies to this ${noun} — changes save as you make them.`
     : `The next ${noun} you start is created with these. Not saved until then.`;
+}
+
+function formatCarriedItem(key, value) {
+  if (key === 'enable_thinking') return value ? 'Thinking on' : 'Thinking off';
+  if (key === 'reasoning_effort') return `Depth ${value}`;
+  if (key === 'preserve_thinking') return value ? 'Keep thinking on' : 'Keep thinking off';
+  if (typeof value === 'boolean') return `${PARAM_META[key]?.label ?? key} ${value ? 'on' : 'off'}`;
+  return `${PARAM_META[key]?.label ?? key} ${value}`;
+}
+
+export function formatCarriedSummary(params, keys) {
+  const list = Array.isArray(keys) ? keys : Object.keys(params ?? {});
+  if (!list.length) return '';
+  const shown = list.slice(0, 3).map((k) => formatCarriedItem(k, params?.[k]));
+  const extra = list.length - shown.length;
+  return extra > 0 ? `${shown.join(', ')} +${extra} more` : shown.join(', ');
+}
+
+export function carrySamplerParamsForNewDoc(bag, model = null, baseParams = null) {
+  const reconciled = bag ? bag.samplerParams(model) : {};
+  const base = baseParams && typeof baseParams === 'object' ? baseParams : {};
+  const carriedKeys = [];
+  for (const key of Object.keys(reconciled)) {
+    const nextVal = reconciled[key];
+    const baseVal = base[key];
+    const same = (typeof nextVal === 'number' && typeof baseVal === 'number'
+      && Number.isFinite(nextVal) && Number.isFinite(baseVal))
+      ? nextVal === baseVal
+      : nextVal === baseVal;
+    if (!same) carriedKeys.push(key);
+  }
+  return {
+    params: reconciled,
+    carriedKeys,
+    summary: formatCarriedSummary(reconciled, carriedKeys),
+  };
+}
+
+export function createCarriedBar() {
+  const textEl = createEl('span', { class: 'carried-bar__text' });
+  const resetBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost carried-bar__reset',
+  }, ['Reset']);
+  const dismissBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost carried-bar__dismiss',
+    'aria-label': 'Dismiss carried overrides notice',
+  }, ['×']);
+  const el = createEl('div', { class: 'carried-bar', role: 'status', hidden: true }, [
+    textEl, resetBtn, dismissBtn,
+  ]);
+  let onResetFn = null;
+  const clear = () => {
+    onResetFn = null;
+    textEl.textContent = '';
+    el.hidden = true;
+  };
+  const show = (summary, onReset = null) => {
+    if (!summary) { clear(); return; }
+    onResetFn = typeof onReset === 'function' ? onReset : null;
+    textEl.textContent = summary;
+    resetBtn.hidden = !onResetFn;
+    el.hidden = false;
+  };
+  resetBtn.addEventListener('click', () => {
+    const fn = onResetFn;
+    clear();
+    fn?.();
+  });
+  dismissBtn.addEventListener('click', clear);
+  return { element: el, show, clear };
 }
 
 export function toMessagesParams(bagParams) {

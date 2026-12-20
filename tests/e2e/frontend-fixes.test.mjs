@@ -538,8 +538,17 @@ test('form overflow safety, active template preview contrast, and safe variant-o
   assert.match(modelsCss, /\.cfg-tmpl__preview-tabs\s+\.btn\[aria-pressed="true"\],\s*\.cfg-tmpl__source\s+\.btn\[aria-pressed="true"\]\s*\{[^}]*background:\s*var\(--brand-tint\);/);
 
   const modelConfigJs = readFileSync(new URL('../../frontend/js/model-config.js', import.meta.url), 'utf8');
-  assert.match(modelConfigJs, /\[originEl,\s*thinkingEl,\s*sourcesEl,\s*previewBox,\s*label,\s*area,\s*actions,\s*statusEl\]/);
-  assert.match(modelConfigJs, /const isVariant = src\.provenance === 'heylook variant' \|\| src\.provenance === 'bundled variant';/);
-  assert.match(modelConfigJs, /const canApply = isVariant && !src\.in_force && !area\.disabled;/);
-  assert.match(modelConfigJs, /armedConfirm\(\s*applyBtn,/);
+  assert.match(modelConfigJs, /\[topBar,\s*pickerRow,\s*pickerSummaryEl,\s*statusEl,\s*previewBox,\s*ladderEl\]/);
+  assert.match(modelConfigJs, /class:\s*'input cfg-tmpl__picker'/);
+  assert.match(modelConfigJs, /class:\s*'cfg-tmpl-sheet'/);
+  assert.match(modelConfigJs, /function isTemplateVariant\(src\)[\s\S]*?'heylook variant'[\s\S]*?'bundled variant'/);
+  assert.match(modelConfigJs, /const canApply = isTemplateVariant\(src\) && !src\.in_force && !area\.disabled;/);
+  assert.match(modelConfigJs, /armedConfirm\(\s*pickerApplyBtn,/);
+  assert.match(modelConfigJs, /function paintDiffLines\(/);
+  assert.match(modelConfigJs, /fmtDelta\(previewData\.delta_off_tokens,\s*'tok vs vendor'\)\s*\?\?\s*fmtDelta\(previewData\.delta_off_chars,\s*'ch vs vendor'\)/);
+  assert.match(modelConfigJs, /payload\.reasoning_effort = previewDepthSel\.value/);
+
+  const chatCss = readFileSync(new URL('../../frontend/applets/chat/chat.css', import.meta.url), 'utf8');
+  assert.match(chatCss, /\.chat__status:empty\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(chatCss, /\.message-stats__compact\s*\{\s*display:\s*none;\s*\}/);
 });

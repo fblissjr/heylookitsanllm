@@ -415,7 +415,7 @@
     .prompt-preview__text {
       margin: 0;
       padding: 0.6rem;
-      max-height: 40dvh;
+      max-height: min(40dvh, calc(var(--vvh, 100dvh) * 0.45));
       overflow: auto;
       overscroll-behavior: contain;
       overflow-anchor: none;
@@ -472,6 +472,7 @@
       text-align: center;
       min-height: 1.4rem;
     }
+    .chat__status:empty { display: none; }
 
     /* Pre-switch warning: inline in the status area (never a modal -- it must
        not block reading the conversation being decided about). */
@@ -494,6 +495,7 @@
     .message--user .message-drop-note { text-align: right; }
     .message-model-note { padding: 0.1rem var(--space-1); }
     .message-stats { padding: 0.1rem var(--space-1); font-variant-numeric: tabular-nums; }
+    .message-stats__compact { display: none; }
     .message-stats-details > summary.message-stats {
       cursor: pointer;
       list-style: none;
@@ -974,6 +976,13 @@
       }
     }
     :scope[data-compact] .chat__messages { padding: var(--space-4) var(--space-3) var(--space-2); }
+    :scope[data-compact] .chat__status:not(.error-note) {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    :scope[data-compact] .message-stats__full { display: none; }
+    :scope[data-compact] .message-stats__compact { display: inline; }
     :scope[data-compact] .chat__composer {
       width: calc(100% - 2 * var(--space-3));
       margin: 0 auto var(--space-1);
@@ -1028,7 +1037,7 @@
       border-bottom: 1px solid var(--line);
       background: var(--surface);
       padding: var(--space-1) var(--space-4) var(--space-2);
-      max-height: 40dvh;
+      max-height: min(40dvh, calc(var(--vvh, 100dvh) * 0.45));
       overflow-y: auto;
       overscroll-behavior: contain;
       overflow-anchor: none;

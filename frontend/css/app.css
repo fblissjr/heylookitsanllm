@@ -768,4 +768,29 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
   }
 }
 
+.carried-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.2rem var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+}
+.carried-bar__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.carried-bar__reset {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+.carried-bar__dismiss {
+  flex: 0 0 auto;
+}
+
 } /* end @layer applet */

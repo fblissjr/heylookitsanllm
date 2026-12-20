@@ -254,6 +254,27 @@ export function formatStats(stats) {
   return parts.join(' · ');
 }
 
+export function formatStatsCompact(stats, { isFollowUp = false } = {}) {
+  const parts = [];
+  if (stats.output_tokens != null) parts.push(`${stats.output_tokens} tok`);
+  if (stats.generation_tps != null) parts.push(`${stats.generation_tps.toFixed(1)} tok/s`);
+  const cache = stats.cache;
+  if (cache?.outcome === 'reused' && cache.prompt_tokens > 0) {
+    parts.push(`${Math.round((cache.cached_tokens / cache.prompt_tokens) * 100)}% cache`);
+  }
+  const decodingLabels = formatDecodingStats(stats.decoding);
+  if (decodingLabels.length) {
+    for (const label of decodingLabels) {
+      if (/^DoLa|^LoopCD/i.test(label)) parts.push(label.split(' ')[0]);
+    }
+  }
+  // Surface backend anomalies even in the collapsed 1-line mobile summary.
+  if (stats.decoding?.thinking_loop_broken_at != null) parts.push('loop cut');
+  if (cache?.outcome === 'miss' && isFollowUp) parts.push('cache miss');
+  if (stats.decoding?.draft_blocked) parts.push('no draft');
+  return parts.join(' · ');
+}
+
 export function buildTelemetryDetailsEl(stats) {
   if (!stats || typeof stats !== 'object') return null;
   const rows = [];
@@ -409,14 +430,20 @@ function buildMessageEl(ctx, msg, modelNote = '', { compactActions = false } = {
   }
   const statsLine = msg.role === 'assistant' && msg.stats ? formatStats(msg.stats) : '';
   if (statsLine) {
+    const isFollowUp = Number(msg.position) > 1;
+    const compactLine = formatStatsCompact(msg.stats, { isFollowUp }) || statsLine;
+    const statsContent = [
+      createEl('span', { class: 'message-stats__full' }, [statsLine]),
+      createEl('span', { class: 'message-stats__compact' }, [compactLine]),
+    ];
     const detailsEl = buildTelemetryDetailsEl(msg.stats);
     if (detailsEl) {
       children.push(createEl('details', { class: 'message-stats-details' }, [
-        createEl('summary', { class: 'message-stats muted small' }, [statsLine]),
+        createEl('summary', { class: 'message-stats muted small' }, statsContent),
         detailsEl,
       ]));
     } else {
-      children.push(createEl('div', { class: 'message-stats muted small' }, [statsLine]));
+      children.push(createEl('div', { class: 'message-stats muted small' }, statsContent));
     }
   }
   children.push(buildActions(ctx, msg, { compact: compactActions }));

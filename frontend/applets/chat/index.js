@@ -14,6 +14,7 @@ import {
   createSettingsBag, rowThinking, rowModel, unrepresentableNote,
   droppedNote, defaultDepthIsOff, defaultOnDepthLevel, isOffDepth,
   isThinkingOff, activeDepthLevel, documentScopeNote, PARAM_META,
+  carrySamplerParamsForNewDoc, createCarriedBar,
 } from '../../js/settings.js';
 import { buildPrefixSnapshotPanel } from '../../js/model-config.js';
 import { createPresetBar, paintPresetChip } from '../../js/preset-bar.js';
@@ -508,6 +509,7 @@ function buildSkeleton(ctx) {
   }, ['↓ Latest']);
   s.jumpBottomBtn.addEventListener('click', () => scrollMessages(ctx, true));
 
+  s.carriedBar = createCarriedBar();
   s.statusEl = createEl('div', { class: 'chat__status', role: 'status' });
   s.switchWarnEl = createEl('div', { class: 'chat__status chat__switch-host', role: 'status', hidden: true });
 
@@ -617,7 +619,10 @@ function buildSkeleton(ctx) {
     }
     flash();
   });
-  ctx.onTeardown(s.settingsBag.onChange(ctx.guard(() => refreshThinkBtn(ctx))));
+  ctx.onTeardown(s.settingsBag.onChange(ctx.guard(() => {
+    s.carriedBar?.clear?.();
+    refreshThinkBtn(ctx);
+  })));
 
   s.promptBtn = createEl('button', {
     type: 'button',
@@ -742,6 +747,7 @@ function buildSkeleton(ctx) {
     s.enginePanelEl,
     s.messagesEl,
     createEl('div', { class: 'chat__jump-wrap' }, [s.jumpBottomBtn]),
+    s.carriedBar.element,
     s.statusEl,
     s.switchWarnEl,
     s.attachStrip,
@@ -982,13 +988,9 @@ function paintReadoutNow(ctx) {
   const parts = [];
 
   const runtime = readFact(engine?.runtime);
-  const backend = readFact(engine?.decoding?.model_backend);
-  if (runtime) parts.push(backend === 'native' ? `${runtime} (native)` : runtime);
-
-  if (!s.ctxSelectEl || !s.ctxSelectEl.isConnected) {
-    s.ctxSelectEl = s.barEl?.querySelector('.chat__ctx-select') ?? null;
-  }
-  const ctxSelectEl = s.ctxSelectEl;
+  const ctxSelectEl = s.ctxSelectEl && s.ctxSelectEl.isConnected
+    ? s.ctxSelectEl
+    : (s.ctxSelectEl = s.barEl?.querySelector('.chat__ctx-select') ?? null);
   const chosenCtx = ctxSelectEl && !ctxSelectEl.closest('[hidden]') && ctxSelectEl.value
     ? Number(ctxSelectEl.value) : null;
   const runningCtx = row?.loaded ? contextRunning(row) : null;
@@ -996,9 +998,6 @@ function paintReadoutNow(ctx) {
   const ceilingCtx = contextCeiling(row);
   const ctxVal = (Number.isFinite(chosenCtx) && chosenCtx > 0 ? chosenCtx : null)
     ?? runningCtx ?? storedCtx ?? ceilingCtx;
-  if (ctxVal) parts.push(`ctx ${formatTokens(ctxVal)}`);
-
-  if (id && isCold(ctx, id)) parts.push('cold');
 
   let lastAssistant = null;
   for (let i = (s.messages?.length ?? 0) - 1; i >= 0; i--) {
@@ -1006,30 +1005,29 @@ function paintReadoutNow(ctx) {
     if (m.role === 'assistant' && m.stats) { lastAssistant = m; break; }
   }
   const cache = lastAssistant?.stats?.cache;
-  if (cache) {
-    if (cache.outcome === 'reused') {
-      parts.push(`cache ${formatTokens(cache.cached_tokens)}/${formatTokens(cache.prompt_tokens)}`);
-    } else {
-      parts.push(cache.outcome === 'miss' ? 'cache miss' : 'cache not used');
+  const isColdModel = Boolean(id && isCold(ctx, id));
+  if (isColdModel) {
+    parts.push('cold');
+    if (ctxVal) parts.push(`ctx ${formatTokens(ctxVal)}`);
+  } else if (lastAssistant?.stats) {
+    if (lastAssistant.stats.generation_tps != null) {
+      parts.push(`${lastAssistant.stats.generation_tps.toFixed(1)} tok/s`);
     }
-    if (cache.vision_total_images != null && cache.vision_total_images > 0) {
-      parts.push(`v-hit ${cache.vision_cached_images ?? 0}/${cache.vision_total_images}`);
+    if (cache?.outcome === 'reused' && cache.prompt_tokens > 0) {
+      parts.push(`cache ${Math.round((cache.cached_tokens / cache.prompt_tokens) * 100)}%`);
+    } else if (cache?.outcome === 'miss') {
+      parts.push('cache miss');
     }
-  } else {
-    const reuse = readFact(engine?.cache?.reuse_class)
-      ?? readFact(engine?.cache?.reuse_mode)
-      ?? readFact(engine?.cache?.reuse);
-    if (reuse != null) parts.push(`cache ${reuse}`);
-  }
-
-  if (lastAssistant?.stats?.generation_tps != null) {
-    parts.push(`${lastAssistant.stats.generation_tps.toFixed(1)} tok/s`);
-  }
-  const spec = lastAssistant?.stats?.speculative;
-  if (spec?.acceptance_rate != null) {
-    parts.push(`draft ${(spec.acceptance_rate * 100).toFixed(0)}%`);
-  } else if (spec?.draft_share != null) {
-    parts.push(`draft ${(spec.draft_share * 100).toFixed(0)}%`);
+    const spec = lastAssistant.stats.speculative;
+    if (spec?.acceptance_rate != null) {
+      parts.push(`draft ${(spec.acceptance_rate * 100).toFixed(0)}%`);
+    } else if (spec?.draft_share != null) {
+      parts.push(`draft ${(spec.draft_share * 100).toFixed(0)}%`);
+    }
+  } else if (ctxVal) {
+    parts.push(`ctx ${formatTokens(ctxVal)}`);
+  } else if (runtime) {
+    parts.push(runtime);
   }
 
   if (s.presetChip && !s.presetChip.hidden && s.presetChip.textContent) {
@@ -1039,8 +1037,9 @@ function paintReadoutNow(ctx) {
   const decoding = currentDecodingSummary(ctx);
   if (decoding.labels.length > 0) parts.push(...decoding.labels);
 
-  const sysText = s.sysPromptChip?.textContent || 'No system prompt';
-  parts.push(sysText);
+  if (s.systemPrompt || s.systemMedia?.length) {
+    parts.push('System prompt');
+  }
 
   const text = parts.join(' · ');
   s.readoutBtn.textContent = text;
@@ -1581,24 +1580,33 @@ async function newConversation(ctx) {
   try {
     const preset = s.presetBar.presetForNewDoc();
     const carryComposed = !draft && (s.appliedPresetIds.length > 1 || preset?.kind === 'recipe');
-    const carryDraftOrComposed = draft || carryComposed;
-    const nextIds = carryDraftOrComposed
+    const carryPromptMedia = draft || carryComposed;
+    const basePresetParams = preset?.params ? { ...preset.params } : {};
+    const carried = carrySamplerParamsForNewDoc(s.settingsBag, currentModel(ctx), basePresetParams);
+    const nextIds = carryPromptMedia
       ? [...s.appliedPresetIds]
       : (preset?.id ? [preset.id] : []);
     const conv = await api.createConversation({
       title: 'New conversation',
       model_id: s.modelSelect.value || undefined,
-      system_prompt: (carryDraftOrComposed ? s.systemPrompt : preset?.system_prompt) || undefined,
-      system_media: (carryDraftOrComposed ? s.systemMedia : preset?.system_media)?.length
-        ? (carryDraftOrComposed ? s.systemMedia : preset.system_media)
+      system_prompt: (carryPromptMedia ? s.systemPrompt : preset?.system_prompt) || undefined,
+      system_media: (carryPromptMedia ? s.systemMedia : preset?.system_media)?.length
+        ? (carryPromptMedia ? s.systemMedia : preset.system_media)
         : undefined,
-      params: carryDraftOrComposed ? s.settingsBag.snapshot() : { ...(preset?.params ?? {}) },
+      params: carried.params,
       applied_preset_ids: nextIds.length ? nextIds : undefined,
     });
     if (!ctx.alive) return;
     writeDraftPrompt(null);
     s.conversations.unshift(conv);
     await selectConversation(ctx, conv.id, { preserveAttachments: draft });
+    if (!draft && !carryComposed && carried.carriedKeys.length > 0 && s.activeId === conv.id) {
+      s.carriedBar?.show(`Carried: ${carried.summary}`, () => {
+        s.settingsBag.apply(basePresetParams);
+        s.paramsBinder?.flush?.();
+        drawer.requestRebuild({ force: true });
+      });
+    }
     s.rootEl.classList.remove('chat--convs-open');
     s.textarea.focus();
   } catch (err) {
@@ -1711,6 +1719,7 @@ async function selectConversation(ctx, convId, { preserveAttachments = false } =
   if (!preserveAttachments) clearPendingAttachments(ctx);
   closePromptPreview(ctx);
   clearSwitchWarning(ctx);
+  s.carriedBar?.clear?.();
   showStatus(ctx, '');
   clearTimeout(s.recoveryTimer);
   clearTimeout(s.resyncTimer);
@@ -1874,7 +1883,7 @@ function setRemoteGenerating(ctx, on) {
     notifyChatActivity(ctx);
     setSendButton(s, on);
     if (on) {
-      showStatus(ctx, `${GENERATING_PREFIX} — the reply will appear here when it finishes. Stop ends it and keeps the partial.`);
+      showStatus(ctx, `${GENERATING_PREFIX}…`);
     } else if (isGeneratingNote(s.statusEl.textContent)) {
       showStatus(ctx, '');
     }

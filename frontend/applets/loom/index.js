@@ -9,6 +9,7 @@ import { createTailFollower } from '../../js/tail-follow.js';
 import { api } from '../../js/api.js';
 import {
   createSettingsBag, rowModel, rowThinking, droppedNote,
+  carrySamplerParamsForNewDoc, createCarriedBar,
 } from '../../js/settings.js';
 import * as drawer from '../../core/drawer.js';
 import { createPresetBar } from '../../js/preset-bar.js';
@@ -521,6 +522,10 @@ function buildShell(ctx) {
 
   const onNewWeave = () => {
     if (s.running) stopRun(ctx);
+    const preset = s.presetBar.presetForNewDoc();
+    const basePresetParams = preset?.params ? { ...preset.params } : {};
+    const carried = carrySamplerParamsForNewDoc(s.settingsBag, selectedRowModel(ctx), basePresetParams);
+    s.settingsBag.apply(carried.params, { silent: true });
     s.weave = createWeave();
     s.savedWeaveId = null;
     s.weaveDirty = false;
@@ -532,6 +537,14 @@ function buildShell(ctx) {
     s.canvasCtrl?.resetFit();
     s.weavesPopover.hidePopover?.();
     renderAll(ctx);
+    if (carried.carriedKeys.length > 0) {
+      s.carriedBar?.show(`Carried: ${carried.summary}`, () => {
+        s.settingsBag.apply(basePresetParams);
+        drawer.requestRebuild({ force: true });
+      });
+    } else {
+      s.carriedBar?.clear?.();
+    }
     showStatus(ctx, 'Started new weave.');
   };
 
@@ -763,10 +776,13 @@ function buildShell(ctx) {
     dataset: { armNum: String(armNum) },
   }));
 
+  s.carriedBar = createCarriedBar();
+  ctx.onTeardown(s.settingsBag.onChange(ctx.guard(() => s.carriedBar?.clear?.())));
   s.actionBarEl = createEl('div', { class: 'loom-actionbar' });
   s.rightEl = createEl('section', { class: 'loom-right', 'aria-label': 'Active weave document' }, [
     s.modeStripEl,
     s.docScrollEl,
+    s.carriedBar.element,
     s.actionBarEl,
     ...s.armPopovers,
   ]);
@@ -2242,6 +2258,7 @@ async function startFork(ctx, {
       activeNode.id === s.weave.rootId &&
       !nodeText(activeNode).trim() &&
       getChildren(s.weave, activeNode.id).length === 0;
+    s.carriedBar?.clear?.();
     baseParams = s.settingsBag.messagesParams(selectedRowModel(ctx));
 
     // Build reticle crops once per fork burst so every sibling shares identical image bytes.

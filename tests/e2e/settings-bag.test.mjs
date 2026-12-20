@@ -74,7 +74,10 @@ globalThis.document = {
   createTextNode: (t) => String(t),
 };
 
-const { createSettingsBag, hydratePresetSchema, keyOffered, rowModel, PARAM_META } = await import('../../frontend/js/settings.js');
+const {
+  createSettingsBag, hydratePresetSchema, keyOffered, rowModel, PARAM_META,
+  carrySamplerParamsForNewDoc, createCarriedBar,
+} = await import('../../frontend/js/settings.js');
 const { createSettingsPanel } = await import('../../frontend/core/ui/settings-panel.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
 
@@ -441,4 +444,40 @@ test('PARAM_META contract: Settings panel, Presets knobControl, and Loom sanitiz
   );
   assert.equal('preserve_thinking' in dropped.params, false);
   assert.ok(dropped.warnings.some((w) => w.includes('preserve_thinking')));
+});
+
+test('carrySamplerParamsForNewDoc reconciles, diffs against preset base, and createCarriedBar resets/dismisses', () => {
+  const bag = createSettingsBag({
+    temperature: 0.7,
+    enable_thinking: false,
+    layer_contrast: 0.8,
+  });
+  // Model without layer_contrast: must reconcile it out before computing carriedKeys.
+  const modelNoDola = { caps: ['chat', 'thinking'], thinking: { switch: 'enable_thinking' } };
+  const carried = carrySamplerParamsForNewDoc(bag, modelNoDola, { temperature: 0.7 });
+  assert.deepEqual(carried.params, { temperature: 0.7, enable_thinking: false });
+  assert.deepEqual(carried.carriedKeys, ['enable_thinking']);
+  assert.equal(carried.summary, 'Thinking off');
+
+  // Matching preset base yields empty carriedKeys and empty summary.
+  const none = carrySamplerParamsForNewDoc(bag, modelNoDola, { temperature: 0.7, enable_thinking: false });
+  assert.deepEqual(none.carriedKeys, []);
+  assert.equal(none.summary, '');
+
+  // createCarriedBar shows summary, calls onReset + hides on Reset, and hides on Dismiss.
+  const bar = createCarriedBar();
+  assert.equal(bar.element.hidden, true);
+  let resets = 0;
+  bar.show(`Carried: ${carried.summary}`, () => { resets += 1; });
+  assert.equal(bar.element.hidden, false);
+  assert.equal(bar.element.children[0].textContent, 'Carried: Thinking off');
+  bar.element.children[1].dispatch('click'); // Reset
+  assert.equal(resets, 1);
+  assert.equal(bar.element.hidden, true);
+
+  bar.show('Carried: Temperature 1.2', () => { resets += 1; });
+  assert.equal(bar.element.hidden, false);
+  bar.element.children[2].dispatch('click'); // Dismiss
+  assert.equal(resets, 1);
+  assert.equal(bar.element.hidden, true);
 });

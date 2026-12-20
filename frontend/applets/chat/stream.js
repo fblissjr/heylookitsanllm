@@ -34,7 +34,7 @@ export function isCold(ctx, id) {
 }
 
 function abandonNote() {
-  return `${GENERATING_PREFIX} — the reply will be saved to this conversation and will appear here when it finishes.`;
+  return `${GENERATING_PREFIX} — reply will appear when done.`;
 }
 
 export function abortStream(ctx, reason = ABANDON.TEARDOWN) {
@@ -87,6 +87,7 @@ export async function send(ctx) {
   renderAttachStrip(ctx);
   ctx.chat.showStatus('');
   ctx.chat.closePromptPreview();
+  ctx.state.carriedBar?.clear?.();
   let home = s.activeId ?? null;
   const draftCreate = home ? null : {
     model_id: s.modelSelect.value || undefined,
@@ -282,9 +283,7 @@ export function startStream(ctx, opts = {}) {
   const modelId = s.modelSelect.value;
   const cold = isCold(ctx, modelId);
   let coldRefreshed = false;
-  stream.waitStatus = cold
-    ? `Loading ${modelId}… (the first token follows the load — this can take a while)`
-    : 'Waiting for the first token…';
+  stream.waitStatus = cold ? 'Loading model…' : 'Waiting…';
   ctx.chat.showStatus(stream.waitStatus);
 
   const isCurrent = () => s.stream === stream && s.activeId === stream.targetConvId;
@@ -307,7 +306,7 @@ export function startStream(ctx, opts = {}) {
     onSaved: () => { stream.sawEvent = true; },
     onProgress: ({ processed, total }) => {
       if (!stream.waiting || !ctx.alive || !isCurrent()) return;
-      stream.waitStatus = `Reading the prompt… ${processed.toLocaleString()} / ${total.toLocaleString()} tokens`;
+      stream.waitStatus = `Prefill ${processed.toLocaleString()} / ${total.toLocaleString()} tok`;
       ctx.chat.showStatus(stream.waitStatus);
     },
     onRetryWait: (wait) => {

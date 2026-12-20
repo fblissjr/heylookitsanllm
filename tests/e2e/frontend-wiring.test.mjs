@@ -121,7 +121,7 @@ const { buildPrefixSnapshotPanel } = await import('../../frontend/js/model-confi
 const { renderEngine, renderEngineCompact } = await import('../../frontend/js/engine.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
 const { ATTACH_KINDS, buildContentBlocks, editedContentBlocks } = await import('../../frontend/applets/chat/attachments.js');
-const { formatStats, buildTelemetryDetailsEl } = await import('../../frontend/applets/chat/thread.js');
+const { formatStats, formatStatsCompact, buildTelemetryDetailsEl } = await import('../../frontend/applets/chat/thread.js');
 const { formatModelCacheOccupancy, formatCacheVision, summarizeRecord } = await import('../../frontend/applets/perf/index.js');
 
 test('ctxStepsFor includes power-of-two steps, non-pow2 ceiling, and off-grid stored ctx_size', () => {
@@ -544,4 +544,31 @@ test('audio and video attachment prepare() do not allocate unused previewUrl Blo
   } finally {
     URL.createObjectURL = origCreate;
   }
+});
+
+test('formatStatsCompact keeps mobile summary 1-line while preserving backend anomaly tags', () => {
+  const normal = formatStatsCompact({
+    output_tokens: 120,
+    generation_tps: 48.5,
+    cache: { outcome: 'reused', cached_tokens: 2048, prompt_tokens: 3072 },
+    decoding: { dola_alpha: 0.75, dola_layer: 18 },
+  }, { isFollowUp: true });
+  assert.equal(normal, '120 tok · 48.5 tok/s · 67% cache');
+
+  const firstTurnMiss = formatStatsCompact({
+    output_tokens: 80,
+    generation_tps: 30.0,
+    cache: { outcome: 'miss', cached_tokens: 0, prompt_tokens: 100 },
+  }, { isFollowUp: false });
+  assert.equal(firstTurnMiss, '80 tok · 30.0 tok/s');
+
+  const anomalies = formatStatsCompact({
+    output_tokens: 90,
+    generation_tps: 25.0,
+    cache: { outcome: 'miss', cached_tokens: 0, prompt_tokens: 500 },
+    decoding: { thinking_loop_broken_at: 412, draft_blocked: 'dola' },
+  }, { isFollowUp: true });
+  assert.match(anomalies, /loop cut/);
+  assert.match(anomalies, /cache miss/);
+  assert.match(anomalies, /no draft/);
 });

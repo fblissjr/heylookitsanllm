@@ -343,34 +343,73 @@ function thinkingSummary(thinking) {
   return `Thinking controls${from}: ${thinkingParts(thinking).join('; ')}.`;
 }
 
+function isTemplateVariant(src) {
+  return src?.provenance === 'heylook variant' || src?.provenance === 'bundled variant';
+}
+
+function paintDiffLines(preEl, diffText) {
+  const nodes = [];
+  const lines = String(diffText ?? '').split('\n');
+  lines.forEach((line, idx) => {
+    if (idx > 0) nodes.push(document.createTextNode('\n'));
+    if (line.startsWith('@@') || line.startsWith('---') || line.startsWith('+++')) {
+      nodes.push(createEl('span', { class: 'cfg-tmpl__diff-hunk' }, [line]));
+    } else if (line.startsWith('+')) {
+      nodes.push(createEl('span', { class: 'cfg-tmpl__diff-add' }, [line]));
+    } else if (line.startsWith('-')) {
+      nodes.push(createEl('span', { class: 'cfg-tmpl__diff-del' }, [line]));
+    } else {
+      nodes.push(document.createTextNode(line));
+    }
+  });
+  preEl.replaceChildren(...nodes);
+}
+
 function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onReload }) {
   const statusEl = createEl('div', { class: 'cfg-tmpl__status', role: 'status' });
   const originEl = createEl('div', { class: 'cfg-tmpl__origin muted small' });
   const areaId = `cfg-tmpl-${model.id}`.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const titleId = `${areaId}-sheet-title`;
   // Disabled until the FIRST SUCCESSFUL render, which is the only thing that
   // knows whether this model's template is writable -- or what it currently
-  // says. Before that the box is empty because nothing has loaded, not because
-  // the model has no template, and typing into it enabled Save: one click then
-  // PUT a fragment as the model's ENTIRE template (after a failed load), or
-  // threw away the body that arrived mid-typing (during one, where
-  // `draft[TMPL_DRAFT] ?? serverText` shows the fragment and hides what came
-  // back). render() re-enables it, so both paths are covered by the one flag.
-  // A REJECTED SAVE deliberately leaves it enabled: that path never re-renders,
-  // and the repair belongs in the box you typed the template into.
+  // says.
   const area = createEl('textarea', {
-    class: 'cfg-tmpl__body', id: areaId, spellcheck: 'false', rows: '16',
+    class: 'cfg-tmpl__body cfg-tmpl-sheet__input', id: areaId, spellcheck: 'false',
+    disabled: true, 'aria-label': 'Chat template Jinja body',
+  });
+  const saveBtn = createEl('button', { class: 'btn btn--sm btn--primary', type: 'button', disabled: true }, ['Save template']);
+  const tmplReloadBtn = createEl('button', { class: 'btn btn--sm', type: 'button', hidden: true }, ['Reload now']);
+  const revertBtn = createEl('button', { class: 'btn btn--sm', type: 'button', hidden: true }, ['Revert to model default']);
+  const topBar = createEl('div', { class: 'cfg-tmpl__top' }, [
+    originEl,
+    createEl('div', { class: 'cfg-tmpl__top-actions' }, [tmplReloadBtn, revertBtn]),
+  ]);
+
+  // Compact variant picker (mobile-first: pick -> preview -> Apply -> Reload).
+  const pickerSel = createEl('select', {
+    class: 'input cfg-tmpl__picker',
+    'aria-label': 'Select chat template variant',
     disabled: true,
   });
-  const label = createEl('label', { class: 'cfg-tmpl__label', for: areaId },
-    ['Template body']);
-  const saveBtn = createEl('button', { class: 'btn btn--sm', disabled: true }, ['Save template']);
-  const tmplReloadBtn = createEl('button', { class: 'btn btn--sm', hidden: true }, ['Reload now']);
-  const revertBtn = createEl('button', { class: 'btn btn--sm', hidden: true }, ['Revert to model default']);
-  const actions = createEl('div', { class: 'cfg-actions' }, [saveBtn, tmplReloadBtn, revertBtn]);
+  const pickerApplyBtn = createEl('button', {
+    class: 'btn btn--sm btn--primary cfg-tmpl__picker-apply',
+    type: 'button',
+    hidden: true,
+  }, ['Apply']);
+  const editRawBtn = createEl('button', {
+    class: 'btn btn--sm btn--ghost cfg-tmpl__edit-raw',
+    type: 'button',
+  }, ['Edit raw Jinja…']);
+  const pickerRow = createEl('div', { class: 'cfg-tmpl__picker-row' }, [
+    pickerSel, pickerApplyBtn, editRawBtn,
+  ]);
+  const pickerSummaryEl = createEl('div', { class: 'cfg-tmpl__picker-summary muted small' });
+
   // Rendered sample preview (CPU-rendered server-side in the engine-mirroring
   // Jinja env so the browser never reimplements Jinja).
   const previewTitleEl = createEl('span', { class: 'cfg-tmpl__preview-title muted small' },
     ['Sample preview']);
+  const previewDeltaPill = createEl('span', { class: 'cfg-tmpl__delta-pill', hidden: true });
   const previewBackBtn = createEl('button', {
     class: 'btn btn--sm btn--ghost', type: 'button', hidden: true,
   }, ['Back to editor']);
@@ -392,26 +431,41 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
     createEl('option', { value: 'true' }, ['Keep thinking: on']),
     createEl('option', { value: 'false' }, ['Keep thinking: off']),
   ]);
+  const previewDepthSel = createEl('select', {
+    class: 'input cfg-tmpl__preview-depth',
+    'aria-label': 'Preview reasoning effort',
+    hidden: true,
+  }, [createEl('option', { value: '' }, ['Depth: auto'])]);
   const previewMetaEl = createEl('div', { class: 'cfg-tmpl__preview-meta muted small' });
   const previewBadgesEl = createEl('div', { class: 'cfg-tmpl__badges' });
   const previewPreEl = createEl('pre', { class: 'cfg-tmpl__preview-pre' });
   const previewBox = createEl('div', { class: 'cfg-tmpl__preview' }, [
     createEl('div', { class: 'cfg-tmpl__preview-head' }, [
       previewTitleEl,
+      previewDeltaPill,
       previewBackBtn,
       createEl('div', { class: 'cfg-tmpl__preview-tabs' }, [previewOffBtn, previewOnBtn, previewDiffBtn]),
+      previewDepthSel,
       previewPreserveSel,
     ]),
     previewBadgesEl,
     previewMetaEl,
     previewPreEl,
   ]);
-  // Plan W2 + W3: what the in-force template offers for thinking, and every
-  // copy of the template present, with where it came from. Filled by render().
+
+  // Quiet collapsed ladder audit disclosure (hashes, provenance, Edit copy).
   const thinkingEl = createEl('div', { class: 'cfg-tmpl__thinking muted small' });
   const sourcesEl = createEl('ul', { class: 'cfg-tmpl__sources' });
+  const ladderSummaryEl = createEl('summary', { class: 'cfg-tmpl__ladder-summary muted small' },
+    ['Sources & ladder']);
+  const ladderEl = createEl('details', { class: 'cfg-tmpl__ladder' }, [
+    ladderSummaryEl,
+    thinkingEl,
+    sourcesEl,
+  ]);
+
   const body = createEl('div', { class: 'cfg-tmpl__inner' },
-    [originEl, thinkingEl, sourcesEl, previewBox, label, area, actions, statusEl]);
+    [topBar, pickerRow, pickerSummaryEl, statusEl, previewBox, ladderEl]);
 
   const el = createEl('details', { class: 'cfg-section cfg-tmpl' }, [
     createEl('summary', { class: 'cfg-section__title' }, ['Chat template']),
@@ -421,6 +475,8 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
   let loaded = false;
   let serverText = '';
   let busy = false;
+  let currentSources = [];
+  let selectedSource = null;
   let previewMode = 'off';
   let previewData = null;
   let previewTarget = null; // null = editor draft; else { label, template }
@@ -428,11 +484,82 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
   let previewCtl = null;
   let previewSeq = 0;
   const previewButtons = new Map();
+  let editorDialog = null;
+  let sheetStatusEl = null;
 
   const fmtDelta = (n, unit) => {
     if (n == null) return null;
     if (n === 0) return `±0 ${unit}`;
     return `${n > 0 ? '+' : ''}${n} ${unit}`;
+  };
+
+  const syncEditRawLabel = () => {
+    const dirty = eol(area.value) !== eol(serverText) && Boolean(draft[TMPL_DRAFT]);
+    editRawBtn.textContent = dirty ? 'Edit raw Jinja (Unsaved)…' : 'Edit raw Jinja…';
+    editRawBtn.classList.toggle('cfg-tmpl__edit-raw--dirty', dirty);
+  };
+
+  const syncPickerUi = () => {
+    const src = selectedSource;
+    pickerSummaryEl.textContent = src?.summary || '';
+    pickerSummaryEl.hidden = !src?.summary;
+    const canApply = isTemplateVariant(src) && !src.in_force && !area.disabled;
+    pickerApplyBtn.hidden = !canApply;
+    pickerApplyBtn.disabled = busy || !canApply;
+    if (pickerApplyBtn.dataset.armedKey && pickerApplyBtn.dataset.armedKey !== src?.source) {
+      pickerApplyBtn.disarm?.();
+    }
+    pickerApplyBtn.dataset.armedKey = src?.source ?? '';
+  };
+
+  const ensureEditorDialog = () => {
+    if (editorDialog) return editorDialog;
+    sheetStatusEl = createEl('div', { class: 'cfg-tmpl__status cfg-tmpl-sheet__status', role: 'status' });
+    const closeBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+    }, ['Close']);
+    closeBtn.addEventListener('click', () => {
+      if (editorDialog?.open) editorDialog.close('close');
+    });
+    editorDialog = createEl('dialog', {
+      class: 'cfg-tmpl-sheet',
+      'aria-labelledby': titleId,
+    }, [
+      createEl('header', { class: 'cfg-tmpl-sheet__head' }, [
+        closeBtn,
+        createEl('h2', { id: titleId, class: 'cfg-tmpl-sheet__title' }, ['Edit raw Jinja']),
+        saveBtn,
+      ]),
+      sheetStatusEl,
+      area,
+    ]);
+    editorDialog.addEventListener('cancel', () => {
+      // Allow Escape inside the dialog to close the sheet without discarding the draft.
+    });
+    document.body.append(editorDialog);
+    return editorDialog;
+  };
+
+  const openEditorSheet = () => {
+    const dlg = ensureEditorDialog();
+    syncDirty();
+    if (!dlg.open && typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.setAttribute('open', '');
+    area.focus();
+  };
+
+  const syncDepthSelect = (data) => {
+    const values = Array.isArray(data?.reasoning_effort_values) ? data.reasoning_effort_values : [];
+    const show = Boolean(data?.reasoning_effort_supported || values.length > 0);
+    previewDepthSel.hidden = !show;
+    if (!show) return;
+    const prev = previewDepthSel.value;
+    previewDepthSel.replaceChildren(
+      createEl('option', { value: '' }, ['Depth: auto']),
+      ...values.map((v) => createEl('option', { value: String(v) }, [String(v)])),
+    );
+    previewDepthSel.value = values.some((v) => String(v) === prev) ? prev : '';
   };
 
   const paintPreview = () => {
@@ -444,20 +571,24 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
     }
     previewBackBtn.hidden = !previewTarget;
     previewTitleEl.textContent = previewTarget
-      ? `Previewing: ${previewTarget.label}`
+      ? `Preview: ${previewTarget.label}`
       : 'Sample preview (editor)';
     if (!previewData) {
+      previewDeltaPill.hidden = true;
       previewBadgesEl.replaceChildren();
       previewMetaEl.textContent = 'Preview not loaded yet.';
-      previewPreEl.textContent = '';
+      previewPreEl.replaceChildren();
       previewPreserveSel.hidden = true;
+      previewDepthSel.hidden = true;
       return;
     }
     if (previewData.error) {
+      previewDeltaPill.hidden = true;
       previewBadgesEl.replaceChildren();
       previewMetaEl.textContent = previewData.error;
-      previewPreEl.textContent = '';
+      previewPreEl.replaceChildren();
       previewPreserveSel.hidden = true;
+      previewDepthSel.hidden = true;
       return;
     }
     previewPreserveSel.hidden = !previewData.preserve_thinking_supported;
@@ -468,8 +599,17 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
         ? 'Keep thinking: auto (on)'
         : (def === false ? 'Keep thinking: auto (off)' : 'Keep thinking: auto');
     }
+    syncDepthSelect(previewData);
     previewBadgesEl.replaceChildren(...(previewData.badges ?? []).map((b) =>
       createEl('span', { class: 'cfg-tmpl__badge' }, [b])));
+
+    // Token delta pill with char fallback for GGUF folders lacking tokenizer.json.
+    const pillDelta = previewMode === 'on'
+      ? (fmtDelta(previewData.delta_on_tokens, 'tok vs vendor') ?? fmtDelta(previewData.delta_on_chars, 'ch vs vendor'))
+      : (fmtDelta(previewData.delta_off_tokens, 'tok vs vendor') ?? fmtDelta(previewData.delta_off_chars, 'ch vs vendor'));
+    previewDeltaPill.textContent = pillDelta || '';
+    previewDeltaPill.hidden = !pillDelta;
+
     if (previewMode === 'diff') {
       const parts = [];
       if (previewData.baseline_source) parts.push(`vs ${previewData.baseline_source}`);
@@ -487,14 +627,11 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
       if (!previewData.baseline_source) {
         previewPreEl.textContent = 'No shipped vendor/embedded template found for diff.';
       } else {
-        const diffOff = previewData.diff_off;
-        const diffOn = previewData.diff_on;
         const chunks = [];
-        if (diffOff) chunks.push(diffOff);
-        if (diffOn) chunks.push(diffOn);
-        previewPreEl.textContent = chunks.length
-          ? chunks.join('\n\n')
-          : 'Identical to vendor template on this sample.';
+        if (previewData.diff_off) chunks.push(previewData.diff_off);
+        if (previewData.diff_on) chunks.push(previewData.diff_on);
+        if (chunks.length) paintDiffLines(previewPreEl, chunks.join('\n\n'));
+        else previewPreEl.textContent = 'Identical to vendor template on this sample.';
       }
       return;
     }
@@ -503,13 +640,9 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
     const err = isOn ? previewData.on_error : previewData.off_error;
     const chars = isOn ? previewData.on_chars : previewData.off_chars;
     const toks = isOn ? previewData.on_tokens : previewData.off_tokens;
-    const dChars = isOn ? previewData.delta_on_chars : previewData.delta_off_chars;
-    const dToks = isOn ? previewData.delta_on_tokens : previewData.delta_off_tokens;
     const stats = [];
     if (toks != null) stats.push(`${toks} tok`);
     if (chars != null) stats.push(`${chars} chars`);
-    const delta = dToks != null ? fmtDelta(dToks, 'tok vs vendor') : fmtDelta(dChars, 'chars vs vendor');
-    if (delta) stats.push(delta);
     previewMetaEl.textContent = err ? `Render error: ${err}` : stats.join(' · ');
     previewPreEl.textContent = err ? '' : (text ?? '');
   };
@@ -534,6 +667,9 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
     const payload = { template: candidate };
     if (pv === 'true') payload.preserve_thinking = true;
     else if (pv === 'false') payload.preserve_thinking = false;
+    if (!previewDepthSel.hidden && previewDepthSel.value) {
+      payload.reasoning_effort = previewDepthSel.value;
+    }
     previewMetaEl.textContent = 'Rendering sample…';
     try {
       const data = await api.adminPreviewChatTemplate(model.id, payload, { signal: ctl.signal });
@@ -558,32 +694,22 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
   const say = (text, kind = '') => {
     statusEl.textContent = text || '';
     statusEl.className = `cfg-tmpl__status${kind ? ` cfg-tmpl__status--${kind}` : ''}`;
+    if (sheetStatusEl) {
+      sheetStatusEl.textContent = text || '';
+      sheetStatusEl.className = `cfg-tmpl__status cfg-tmpl-sheet__status${kind ? ` cfg-tmpl__status--${kind}` : ''}`;
+    }
   };
 
   const syncDirty = () => {
     const body = eol(area.value);
-    // `!loaded` is the half that survives a failed load. The box is re-enabled
-    // there so the user can reach and clear their own draft, but Save must stay
-    // off: `serverText` is still '' because render() never ran, so any typed
-    // text differs from it and would arm a PUT of that fragment as the model's
-    // ENTIRE template -- the bug the disable was added for, reachable again the
-    // moment the box is editable.
     saveBtn.disabled = busy || !loaded || body === eol(serverText) || !body.trim();
-    // Keep only genuinely unsaved text; a pristine panel must not resurrect
-    // a stale body over a template someone changed elsewhere.
     if (body === eol(serverText)) delete draft[TMPL_DRAFT];
     else draft[TMPL_DRAFT] = area.value;
-    // The draft outlives this panel, so whoever owns it hears every change --
-    // including the ones that come from render() and commit(), not just typing.
+    syncEditRawLabel();
     onDraftChange?.();
   };
 
   function render(view) {
-    // EDIT the override's own body, not the winner's. They differ exactly
-    // when an override exists but lost the ladder -- and painting the
-    // winner's body there made the operator's own file unreadable from the
-    // surface that wrote it: a rejected template showed as an empty box with
-    // Save disabled and no way to repair it.
     serverText = (view.override_present ? view.override_template : view.template) || '';
     area.value = draft[TMPL_DRAFT] ?? serverText;
     area.disabled = !view.writable;
@@ -591,46 +717,41 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
     revertBtn.hidden = !view.override_present;
 
     const bits = [`In force: ${view.origin}`];
-    if (view.override_present) bits.push('your override is on disk');
-    // The view's own in-force copy, not the row's engine.thinking: the row
-    // was fetched with the list, so after a write or revert it describes the
-    // template this panel just replaced.
-    const inForce = (view.sources ?? []).find((src) => src.in_force);
-    // Said outright when the override is hiding a file the model ships: the
-    // sources list showed it, but a list of copies does not read as "your
-    // override is why the model's own levels are gone" (owner, 2026-09-26).
-    // Sources come in ladder order, so everything below the winner lost to it.
-    const below = (view.sources ?? []).slice((view.sources ?? []).indexOf(inForce) + 1);
+    if (view.override_present) bits.push('override on disk');
+    const sources = view.sources ?? [];
+    currentSources = sources;
+    const inForce = sources.find((src) => src.in_force);
+    const below = sources.slice(sources.indexOf(inForce) + 1);
     const hidden = inForce?.source === 'heylook override'
-      ? below.filter((src) => src.file && src.provenance !== 'heylook variant' && src.provenance !== 'bundled variant').map((src) => src.file)
+      ? below.filter((src) => src.file && !isTemplateVariant(src)).map((src) => src.file)
       : [];
     if (hidden.length) {
-      bits.push(`it hides ${hidden.join(', ')}; Revert to use ${hidden.length > 1 ? 'them' : 'it'}`);
+      bits.push(`hides ${hidden.join(', ')}`);
     }
     originEl.textContent = bits.join(' · ');
     originEl.classList.toggle('cfg-tmpl__origin--warn', hidden.length > 0);
     thinkingEl.textContent = thinkingSummary(inForce?.thinking
       ? { ...inForce.thinking, template: inForce.file ?? inForce.source }
       : model.engine?.thinking);
-    renderSources(view.sources ?? [], view.override_present);
+    ladderSummaryEl.textContent = `Sources & ladder (${sources.length})`;
 
-    // Ordered worst-first: an edit that cannot land at all matters more than
-    // one that has landed but needs a reload.
+    pickerSel.disabled = !sources.length;
+    pickerSel.replaceChildren(...sources.map((src) =>
+      createEl('option', { value: src.source }, [`${src.source}${src.in_force ? ' (in force)' : ''}`])));
+    const preferred = sources.find((s) => s.in_force) ?? sources[0] ?? null;
+    selectedSource = preferred;
+    if (preferred) pickerSel.value = preferred.source;
+    syncPickerUi();
+
+    renderSources(sources, view.override_present);
+
     if (view.inert_reason) {
       say(view.inert_reason, 'warn');
     } else if (!view.writable) {
       say(view.notes[0] || 'This model folder is not writable.', 'warn');
     } else if (view.stale) {
-      // stale is null for an unloaded model, which is NOT "up to date" --
-      // only an explicit true means the running process differs from disk.
-      say(`Edited since this model loaded. Reload it to apply.${refusalNote(view)}${engineGapNote(view)}${stabilityNote(view)}`, 'warn');
+      say(`Edited since this model loaded. Reload to apply.${refusalNote(view)}${engineGapNote(view)}${stabilityNote(view)}`, 'warn');
     } else if (refusalNote(view) || engineGapNote(view) || stabilityNote(view)) {
-      // A write that SUCCEEDED can still have installed a template that raises
-      // on shapes this app sends. The server validated and told us which; if
-      // nothing paints that, the operator sees "saved", reloads, and every
-      // conversation carrying a system prompt 500s from llama-server turning a
-      // raised jinja exception into one. This was computed, returned, and
-      // rendered nowhere.
       say(`${refusalNote(view) ? 'Saved.' : ''}${refusalNote(view)}${engineGapNote(view)}${stabilityNote(view)}`.trim(), 'warn');
     } else {
       say('');
@@ -640,23 +761,12 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
     refreshPreview();
   }
 
-  // One row per copy: which it is, where it came from, a short hash, whether
-  // it is in force, the lint, and "Start an override from this", which puts
-  // its body in the editor as an unsaved draft (Save writes the override
-  // through the usual validated path; nothing is written until then).
-  // The in-force copy gets no button while no override exists: the editor
-  // already holds it, so the click changed nothing and Save stayed disabled
-  // (owner, 2026-09-26: "clicking that doesnt do anything"). An unchanged copy
-  // is deliberately not saveable -- an identical override is how a stale one
-  // outlives a newer vendor file.
   function renderSources(sources, overridePresent) {
     previewButtons.clear();
     sourcesEl.replaceChildren(...sources.map((src) => {
       const facts = [src.provenance + (src.download_commit ? ` @${src.download_commit.slice(0, 8)}` : ''),
         src.sha256.slice(0, 12)];
       if (src.prefix_stable === false) facts.push(`breaks prompt caching: ${src.prefix_note}`);
-      // What this copy would offer in force, so a losing copy's levels (a
-      // GGUF's embedded template under a jinja beside it) are visible too.
       if (src.thinking) facts.push(`thinking: ${thinkingParts(src.thinking).join('; ')}`);
       const inEditor = src.in_force && !overridePresent;
       const previewBtn = !inEditor
@@ -669,6 +779,9 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
       if (previewBtn) {
         previewButtons.set(src.source, previewBtn);
         previewBtn.addEventListener('click', () => {
+          selectedSource = src;
+          pickerSel.value = src.source;
+          syncPickerUi();
           previewTarget = { label: src.source, template: src.template };
           for (const [srcName, btn] of previewButtons) {
             btn.setAttribute('aria-pressed', srcName === src.source ? 'true' : 'false');
@@ -679,21 +792,8 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
           previewBox.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
         });
       }
-      const isVariant = src.provenance === 'heylook variant' || src.provenance === 'bundled variant';
-      const canApply = isVariant && !src.in_force && !area.disabled;
-      const applyBtn = canApply
-        ? createEl('button', { class: 'btn btn--sm', type: 'button' }, ['Apply'])
-        : null;
-      if (applyBtn) {
-        armedConfirm(
-          applyBtn,
-          () => commit(() => api.adminSetChatTemplate(model.id, { template: src.template }),
-            `Applying ${src.source}…`),
-          'Confirm apply?',
-        );
-      }
       const copy = inEditor
-        ? createEl('span', { class: 'muted small' }, ['shown in the editor below; edit it to make an override'])
+        ? createEl('span', { class: 'muted small' }, ['in editor'])
         : createEl('button', { class: 'btn btn--sm btn--ghost', type: 'button',
           disabled: area.disabled }, ['Edit copy']);
       if (!inEditor) copy.addEventListener('click', () => {
@@ -702,15 +802,19 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
         syncDirty();
         refreshPreview();
         say(eol(src.template) === eol(serverText)
-          ? `${src.source} is identical to what the editor holds; change it to save an override.`
-          : `Editing a copy of ${src.source}. Save to make it this model's override.`);
+          ? `${src.source} matches the current body; change it to save an override.`
+          : `Editing a copy of ${src.source}. Save to write override.`);
+        openEditorSheet();
       });
+      const summaryLine = src.summary
+        ? createEl('div', { class: 'cfg-tmpl__source-summary muted small' }, [src.summary])
+        : null;
       return createEl('li', { class: `cfg-tmpl__source${src.in_force ? ' cfg-tmpl__source--in-force' : ''}` }, [
         createEl('span', { class: 'cfg-tmpl__source-name' },
           [src.source + (src.in_force ? ' (in force)' : '')]),
         createEl('span', { class: 'muted small' }, [` ${facts.join(' · ')} `]),
+        summaryLine,
         previewBtn,
-        applyBtn,
         src.source === 'heylook override' ? null : copy,
       ]);
     }));
@@ -725,51 +829,63 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
       render(await api.adminChatTemplate(model.id, { signal: tmplCtl.signal }));
     } catch (e) {
       if (e?.name === 'AbortError') return;
-      loaded = false; // let the next open retry
+      loaded = false;
       say(`Could not read the template: ${e.message}`, 'error');
-      // Show the draft and let it be edited. `render()` never ran, so without
-      // this the box stays EMPTY and DISABLED while `draft[TMPL_DRAFT]` still
-      // holds text: unreachable, uneditable, and still arming the leave-site
-      // guard -- with no way for the user to see it or clear it. Save stays
-      // disabled (`serverText` is still '' and syncDirty has no baseline to
-      // compare against, so a blind overwrite is not on offer), which is the
-      // half of the disable that was load-bearing. Re-enabling only the box
-      // keeps the fix for typing over a template that never loaded, and drops
-      // the part that trapped the user's own text behind a failed fetch.
       area.value = draft[TMPL_DRAFT] ?? '';
       area.disabled = false;
       syncDirty();
     }
   }
 
-  async function commit(fn, working) {
+  async function commit(fn, working, { closeSheet = false } = {}) {
     if (busy) return;
     busy = true;
     syncDirty();
+    syncPickerUi();
     say(working);
     try {
       delete draft[TMPL_DRAFT];
       const view = await fn();
       render(view);
       onChanged?.(view);
+      if (closeSheet && editorDialog?.open) editorDialog.close('saved');
     } catch (e) {
-      // The server's refusal message names what would have broken -- it is
-      // the entire value of validating before the write, so show it verbatim
-      // rather than a generic failure.
       say(e.message, 'error');
     } finally {
       busy = false;
       syncDirty();
+      syncPickerUi();
     }
   }
+
+  pickerSel.addEventListener('change', () => {
+    const src = currentSources.find((s) => s.source === pickerSel.value) ?? null;
+    selectedSource = src;
+    syncPickerUi();
+    if (!src) return;
+    previewTarget = src.in_force ? null : { label: src.source, template: src.template };
+    refreshPreview();
+  });
+
+  armedConfirm(
+    pickerApplyBtn,
+    () => {
+      const src = selectedSource;
+      if (!src || !isTemplateVariant(src) || src.in_force || area.disabled) return;
+      commit(() => api.adminSetChatTemplate(model.id, { template: src.template }),
+        `Applying ${src.source}…`);
+    },
+    'Confirm apply?',
+    null,
+    () => selectedSource?.source ?? '',
+  );
+
+  editRawBtn.addEventListener('click', openEditorSheet);
 
   el.addEventListener('toggle', () => {
     draft[TMPL_OPEN] = el.open;
     if (el.open) load();
   });
-  // Restore the open section AFTER the listener exists, and fetch explicitly:
-  // assigning `el.open` programmatically does not fire `toggle`, so setting it
-  // earlier reopened the panel onto a blank box that never loaded.
   if (draft[TMPL_OPEN]) { el.open = true; load(); }
   area.addEventListener('input', () => {
     syncDirty();
@@ -779,16 +895,19 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
   previewOnBtn.addEventListener('click', () => { previewMode = 'on'; paintPreview(); });
   previewDiffBtn.addEventListener('click', () => { previewMode = 'diff'; paintPreview(); });
   previewPreserveSel.addEventListener('change', () => { refreshPreview(); });
-  previewBackBtn.addEventListener('click', () => { previewTarget = null; refreshPreview(); });
+  previewDepthSel.addEventListener('change', () => { refreshPreview(); });
+  previewBackBtn.addEventListener('click', () => {
+    previewTarget = null;
+    const inForce = currentSources.find((s) => s.in_force);
+    if (inForce) { selectedSource = inForce; pickerSel.value = inForce.source; syncPickerUi(); }
+    refreshPreview();
+  });
   saveBtn.addEventListener('click', () =>
     commit(() => api.adminSetChatTemplate(model.id, { template: area.value }),
-           'Saving…'));
+      'Saving…', { closeSheet: true }));
   if (onReload) {
     armedConfirm(tmplReloadBtn, () => { tmplReloadBtn.hidden = true; onReload(); }, 'Confirm reload?');
   }
-  // Armed: reverting discards an override that may be the only copy of work
-  // typed here. (What it CANNOT lose is the model's own template -- the
-  // override is a separate file and the vendor's was never written.)
   armedConfirm(revertBtn,
     () => commit(() => api.adminDelChatTemplate(model.id), 'Reverting…'),
     'Discard your override?');
@@ -799,6 +918,9 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
       clearTimeout(previewTimer);
       previewCtl?.abort();
       tmplCtl.abort();
+      if (editorDialog?.open) editorDialog.close('close');
+      editorDialog?.remove();
+      editorDialog = null;
     },
   };
 }
