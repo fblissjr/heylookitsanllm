@@ -59,9 +59,9 @@ from heylook_llm.providers.common.template_info import (
     AUTO,
     SOURCE_FILES,
     cached_template_info,
+    mlx_supports_thinking_budget,
     reply_follows_channel_hop,
     template_info_from_body,
-    thinking_budget_markers,
 )
 
 _SYMBOLIC_TEMPLATE_SOURCES = frozenset((AUTO, *SOURCE_FILES))
@@ -81,9 +81,9 @@ def template_supports_thinking(model_path: str, source: str | None = None) -> bo
 
 def template_supports_thinking_budget(model_path: str, source: str | None = None) -> bool:
     """Whether the MLX engine can enforce a thinking budget on this model's
-    format (``template_info.thinking_budget_markers``)."""
+    format (``template_info.mlx_supports_thinking_budget``)."""
     try:
-        return thinking_budget_markers(cached_template_info(Path(model_path), source)) is not None
+        return mlx_supports_thinking_budget(cached_template_info(Path(model_path), source))
     except Exception:
         return False
 
@@ -287,9 +287,9 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
         ):
             capabilities.append("thinking")
 
-        # A hard thinking cap (plan W7), where the engine can close the
-        # model's thinking format with one forced token.
-        if "thinking" in capabilities and template_supports_thinking_budget(
+        # A hard thinking cap (plan W7) and loop guard, where the MLX engine can
+        # close the thinking block (single-token closer or Muse channel hop).
+        if ("thinking" in capabilities or _has_depth(model_config)) and template_supports_thinking_budget(
             str(getattr(config, "model_path", "") or ""), tpl_source
         ):
             capabilities.append("thinking_budget")

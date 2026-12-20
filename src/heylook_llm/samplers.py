@@ -284,13 +284,13 @@ def resolve_effective_sampling_trace(
                 try:
                     from heylook_llm.providers.common.template_info import (
                         cached_template_info,
-                        thinking_budget_markers,
+                        mlx_supports_thinking_budget,
                     )
                     info = cached_template_info(
                         p, model_config.get('chat_template_source')
                     )
                     if info.chat_template:
-                        return thinking_budget_markers(info) is not None
+                        return mlx_supports_thinking_budget(info)
                 except Exception:
                     pass
         return None

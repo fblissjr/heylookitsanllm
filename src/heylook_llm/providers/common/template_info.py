@@ -78,7 +78,7 @@ SOURCE_FILES = {
 # stamp identical and `/v1/models` publishing a stale answer until restart --
 # the same bug the stamp was introduced to fix, one file over.
 #
-# This is .claude/rules/engine-contract.md's named defect ("adding a rung to a ladder invalidates every
+# This is docs/rules/engine-contract.md's named defect ("adding a rung to a ladder invalidates every
 # hand-written subset of it") in its other form: a subset of what a function
 # READS rather than of an ordered list. Adding a read above means adding it
 # HERE, and consumers derive.
@@ -250,6 +250,29 @@ def thinking_budget_markers(info: Optional["ModelTemplateInfo"]) -> Optional[tup
     return None
 
 
+def thinking_budget_close_sequence(info: Optional["ModelTemplateInfo"]) -> Optional[str]:
+    """Multi-token channel-hop close sequence enforceable by MLX, or None.
+
+    Muse recipient-channel templates (``to=self<|message|>``) leave reasoning
+    via ``<|eom|><|start|>assistant to=user<|message|>``. MLX's
+    ``GracefulThinkingBudgetCriteria`` can force that exact multi-token hop;
+    GGUF (``llama-server``) cannot, so GGUF continues to refuse it.
+    """
+    if info is None:
+        return None
+    if getattr(info, "has_recipient_channel_structure", False):
+        return "<|eom|><|start|>assistant to=user<|message|>"
+    return None
+
+
+def mlx_supports_thinking_budget(info: Optional["ModelTemplateInfo"]) -> bool:
+    """Whether the MLX engine can enforce a thinking budget / loop guard."""
+    return (
+        thinking_budget_markers(info) is not None
+        or thinking_budget_close_sequence(info) is not None
+    )
+
+
 def thinking_resume_opener(info: Optional["ModelTemplateInfo"]) -> Optional[str]:
     """The marker a mid-thought resume must re-open, by template family, or
     None when the family has no resumable block.
@@ -278,13 +301,17 @@ def validate_thinking_budget_support(
     *,
     budget: Any = None,
     loop_guard: Any = None,
+    allow_channel_hop: bool = False,
 ) -> Optional[tuple[str, str]]:
     """Shared MLX/GGUF thinking-budget refusal gate for channel-hop formats.
 
     Returns ``thinking_budget_markers(info)`` when a budget or loop guard is
-    requested and supported, or raises ``InvalidGenerationRequest`` (400) when
-    the model uses a multi-token channel-hop format (harmony, recipient
-    channels, message frames) that cannot be closed mid-channel.
+    requested and supported via a single-token closer. When
+    ``allow_channel_hop=True`` (MLX) and ``thinking_budget_close_sequence(info)``
+    is defined (Muse recipient channels), returns ``None`` without raising so
+    the caller can wire the multi-token channel-hop criteria. Raises
+    ``InvalidGenerationRequest`` (400) for unsupported channel-hop formats
+    (harmony, message frames, and recipient channels on GGUF).
     """
     from heylook_llm.providers.base import InvalidGenerationRequest
 
@@ -293,6 +320,8 @@ def validate_thinking_budget_support(
         return None
     markers = thinking_budget_markers(info)
     if markers is None and reply_follows_channel_hop(info):
+        if allow_channel_hop and thinking_budget_close_sequence(info) is not None:
+            return None
         which = "thinking budget_tokens" if budget else "thinking_loop_guard"
         raise InvalidGenerationRequest(
             f"{which} is not supported for this model: its thinking "

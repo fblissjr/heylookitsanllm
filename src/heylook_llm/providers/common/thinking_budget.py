@@ -340,6 +340,8 @@ class GracefulThinkingBudgetCriteria:
         graceful_start_ratio: float = GRACEFUL_START_RATIO,
         min_graceful_budget: int = GRACEFUL_MIN_BUDGET,
         loop_guard: Optional[str] = None,
+        close_sequence: Optional[str] = None,
+        phase_session: Any = None,
     ) -> None:
         self.tokenizer = tokenizer
         self.thinking_budget: Optional[int] = (
@@ -361,17 +363,13 @@ class GracefulThinkingBudgetCriteria:
         self.loop_triggered: bool = False
         self.loop_trigger_token: Optional[int] = None
 
-        self.thinking_end_token_id: Optional[int] = _encode_single_token(
-            tokenizer, thinking_end_token
+        self._is_channel_hop: bool = close_sequence is not None
+        self._phase_session: Any = phase_session
+        self._initial_phase_session: Any = (
+            phase_session.clone() if (phase_session is not None and callable(getattr(phase_session, "clone", None))) else None
         )
-        self.thinking_start_token_id: Optional[int] = (
-            _encode_single_token(tokenizer, thinking_start_token)
-            if thinking_start_token is not None
-            else None
-        )
-        self._requires_thought_channel: bool = thinking_start_token == "<|channel>"
-        self.disabled: bool = False
 
+        self.disabled: bool = False
         self._forced_sequence: List[int] = []
         self._newline_token_id: Optional[int] = None
         self._forced_index = 0
@@ -381,6 +379,44 @@ class GracefulThinkingBudgetCriteria:
         decode_fn = getattr(tokenizer, "decode", None)
         self._decode_fn = decode_fn if callable(decode_fn) else None
         self._tail_text = ""
+
+        if self._is_channel_hop:
+            self.thinking_end_token_id: Optional[int] = None
+            self.thinking_start_token_id: Optional[int] = None
+            self._requires_thought_channel: bool = False
+            seq_ids: List[int] = []
+            try:
+                raw_ids = tokenizer.encode(close_sequence, add_special_tokens=False)
+                seq_ids = [int(t) for t in raw_ids] if raw_ids else []
+            except Exception:
+                seq_ids = []
+            if not seq_ids or self._phase_session is None:
+                logging.warning(
+                    "GracefulThinkingBudgetCriteria disabled: channel-hop close_sequence %r "
+                    "could not be encoded or phase_session is missing",
+                    close_sequence,
+                )
+                self.disabled = True
+                self.enable_thinking = False
+                self.loop_guard = None
+                self._loop_detector = None
+                self._state: ThinkingState = ThinkingState.DONE
+                return
+            self._forced_sequence = seq_ids
+            if self._phase_session.in_thinking:
+                self.prompt_preopens_thinking = True
+            self._state = self._initial_state()
+            return
+
+        self.thinking_end_token_id = _encode_single_token(
+            tokenizer, thinking_end_token
+        )
+        self.thinking_start_token_id = (
+            _encode_single_token(tokenizer, thinking_start_token)
+            if thinking_start_token is not None
+            else None
+        )
+        self._requires_thought_channel = thinking_start_token == "<|channel>"
 
         if self.thinking_end_token_id is None or (
             thinking_start_token is not None and self.thinking_start_token_id is None
@@ -398,7 +434,7 @@ class GracefulThinkingBudgetCriteria:
             self.enable_thinking = False
             self.loop_guard = None
             self._loop_detector = None
-            self._state: ThinkingState = ThinkingState.DONE
+            self._state = ThinkingState.DONE
             return
 
         newline_ids = tokenizer.encode("\n", add_special_tokens=False)
@@ -447,9 +483,17 @@ class GracefulThinkingBudgetCriteria:
         """Track thinking open/close transitions for standby ``end_thinking_criteria``.
 
         Never revives terminal ``DONE`` and respects Gemma 4's ``AWAITING_CHANNEL``
-        gate and consecutive ``<|channel><|channel>thought`` tokens.
+        gate, consecutive ``<|channel><|channel>thought`` tokens, and parser-driven
+        recipient-channel transitions (Muse ``to=self<|message|>`` -> ``<|eom|>``).
         """
         if self.disabled or self._state == ThinkingState.DONE:
+            return
+        if self._phase_session is not None:
+            self._phase_session.observe_token(token_id)
+            if self._state == ThinkingState.BEFORE_THINK and self._phase_session.in_thinking:
+                self._state = ThinkingState.IN_THINK
+            elif self._state == ThinkingState.IN_THINK and not self._phase_session.in_thinking:
+                self._enter_done()
             return
         if self._state == ThinkingState.BEFORE_THINK:
             if (
@@ -504,6 +548,8 @@ class GracefulThinkingBudgetCriteria:
 
     def reset_thinking_state(self) -> None:
         """Reset thinking state between generations."""
+        if self._initial_phase_session is not None:
+            self._phase_session = self._initial_phase_session.clone()
         self._state = self._initial_state()
         self.thinking_token_count = 0
         self._forced_index = 0
@@ -547,6 +593,15 @@ class GracefulThinkingBudgetCriteria:
             return None
 
         if self._state == ThinkingState.BEFORE_THINK:
+            if self._phase_session is not None:
+                self._phase_session.observe_token(token_id)
+                if self._phase_session.in_thinking:
+                    self._state = ThinkingState.IN_THINK
+                    self._tail_text = ""
+                    if self._loop_detector is not None:
+                        self._loop_detector.reset()
+                self.forced_token_id = None
+                return None
             if (
                 self.thinking_start_token_id is not None
                 and token_id == self.thinking_start_token_id
@@ -584,7 +639,12 @@ class GracefulThinkingBudgetCriteria:
             return None
 
         if self._state == ThinkingState.IN_THINK:
-            if token_id == self.thinking_end_token_id:
+            if self._phase_session is not None:
+                self._phase_session.observe_token(token_id)
+                if not self._phase_session.in_thinking:
+                    self._enter_done()
+                    return None
+            elif token_id == self.thinking_end_token_id:
                 self._enter_done()
                 return None
 
@@ -632,10 +692,17 @@ class GracefulThinkingBudgetCriteria:
                 self.forced_token_id = None
                 return None
 
-        # ThinkingState.CLOSING
-        if token_id == self.thinking_end_token_id:
-            self._enter_done()
-            return None
+        # ThinkingState.CLOSING:
+        # Once we have started emitting our forced close sequence (_forced_index > 0),
+        # drain it unconditionally to the end (critical for multi-token channel hops
+        # whose token 0 is <|eom|> and would otherwise look like a natural close).
+        if self._forced_index == 0:
+            if self._phase_session is None and token_id == self.thinking_end_token_id:
+                self._enter_done()
+                return None
+        elif self._phase_session is not None:
+            self._phase_session.observe_token(token_id)
+
         if self._forced_index < len(self._forced_sequence):
             forced = self._forced_sequence[self._forced_index]
             self._forced_index += 1

@@ -840,15 +840,20 @@ def apply_mlx_model_defaults_with_sampling(
         resolve_effective_sampling_trace,
     )
     from ..base import SamplingReport
-    from .template_info import template_thinking_controls, thinking_budget_markers
+    from .template_info import (
+        mlx_supports_thinking_budget,
+        template_thinking_controls,
+        thinking_budget_close_sequence,
+    )
 
     if provider._vendor_sampling is None:
         provider._vendor_sampling = load_vendor_sampling(provider.config.get("model_path", ""))
 
     tinfo = getattr(provider, "_template_info", None)
     tinfo_tmpl = getattr(tinfo, "chat_template", None)
+    has_channel_close = thinking_budget_close_sequence(tinfo) is not None
     thinking_budget_capable = (
-        bool(provider.thinking_capable and thinking_budget_markers(tinfo) is not None)
+        bool((provider.thinking_capable or has_channel_close) and mlx_supports_thinking_budget(tinfo))
         if tinfo_tmpl
         else None
     )
@@ -874,7 +879,16 @@ def apply_mlx_model_defaults_with_sampling(
         sampling_values["max_tokens"] = 0
         sampling_sources["max_tokens"] = "request"
 
-    thinking_on = bool(merged_config.get("enable_thinking")) or request.starts_with_thinking_injection()
+    effort_lower = str(merged_config.get("reasoning_effort") or "").strip().lower()
+    thinking_on = (
+        bool(merged_config.get("enable_thinking"))
+        or request.starts_with_thinking_injection()
+        or (
+            has_channel_close
+            and merged_config.get("enable_thinking") is not False
+            and effort_lower not in ("none", "off", "disabled")
+        )
+    )
     if "thinking_budget_tokens" in sampling_values:
         reason = (
             "unsupported_capability"
@@ -915,7 +929,7 @@ def validate_mlx_request_capabilities(
     from ...tool_calling import validate_tool_choice, validate_tools_request
     from ..base import InvalidGenerationRequest, SamplingReport
     from .layer_cd import model_supports_layer_contrast
-    from .template_info import thinking_budget_markers, thinking_resume_opener
+    from .template_info import mlx_supports_thinking_budget, thinking_resume_opener
     from .vlm_inputs import (
         _has_audio_parts,
         _has_video_parts,
@@ -1004,12 +1018,12 @@ def validate_mlx_request_capabilities(
 
     loop_guard = effective_request.get("thinking_loop_guard")
     if loop_guard in ("standard", "strict"):
-        markers_ok = thinking_budget_markers(provider._template_info) is not None
+        markers_ok = mlx_supports_thinking_budget(provider._template_info)
         if not markers_ok:
             if request.thinking_loop_guard in ("standard", "strict"):
                 raise InvalidGenerationRequest(
                     f"Model '{provider.model_id}' does not support thinking_loop_guard "
-                    "(requires an autoregressive MLX model with a single-token thinking closer)."
+                    "(requires an autoregressive MLX model with a closeable thinking format)."
                 )
             logging.warning(
                 "stored thinking_loop_guard=%s ignored on unsupported model '%s'",

@@ -63,6 +63,7 @@ def create_mlx_module_mocks() -> dict:
     mock_mx = MagicMock()
     mock_mx.core = MagicMock()
     mock_mx.nn = MagicMock()
+    mock_mx.utils = MagicMock()
     # mx.new_thread_local_stream and mx.default_device are called at module
     # level (the provider imports `mlx.core as mx`, i.e. mock_mx.core).
     mock_mx.core.new_thread_local_stream.return_value = MagicMock()
@@ -76,6 +77,9 @@ def create_mlx_module_mocks() -> dict:
         "mlx": mock_mx,
         "mlx.core": mock_mx.core,
         "mlx.nn": mock_mx.nn,
+        "mlx.nn.layers": mock_mx.nn.layers,
+        "mlx.nn.layers.distributed": mock_mx.nn.layers.distributed,
+        "mlx.utils": mock_mx.utils,
         # PIL
         "PIL": mock_pil,
         "PIL.Image": mock_pil.Image,

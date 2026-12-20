@@ -636,6 +636,7 @@ def _thinking(model_id: str, cfg: dict, *, tpl_view: Any = None):
         reply_follows_channel_hop,
         template_info_from_body,
         template_thinking_controls,
+        thinking_budget_close_sequence,
     )
 
     view = tpl_view if tpl_view is not None else chat_template_files.view(model_id, "mlx", cfg)
@@ -643,7 +644,16 @@ def _thinking(model_id: str, cfg: dict, *, tpl_view: Any = None):
     if controls is None:
         return None
     budget = None
-    if controls.get("switch"):
+    tinfo = template_info_from_body(view.template)
+    if thinking_budget_close_sequence(tinfo) is not None:
+        budget = {
+            "enforced": True,
+            "reason": (
+                "heylook's MLX engine closes the reasoning channel with a "
+                "forced multi-token channel hop"
+            ),
+        }
+    elif controls.get("switch"):
         # The same marker check the thinking_budget capability reads.
         enforced = template_supports_thinking_budget(
             str(cfg.get("model_path") or ""),
@@ -653,7 +663,7 @@ def _thinking(model_id: str, cfg: dict, *, tpl_view: Any = None):
             "heylook's MLX engine closes the thinking block with one forced token"
             if enforced else
             "the template's thinking markers were not found, so no cap can be forced")}
-    elif reply_follows_channel_hop(template_info_from_body(view.template)):
+    elif reply_follows_channel_hop(tinfo):
         budget = {
             "enforced": False,
             "reason": (

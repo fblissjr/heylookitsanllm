@@ -546,3 +546,221 @@ class TestThinkingLoopGuard:
         parsed = DecodingInfo(**wire)
         assert parsed.thinking_loop_guard == "strict"
         assert parsed.thinking_loop_broken_at == 1024
+
+
+class _MuseTokenizer:
+    """Deterministic tokenizer mirroring Muse Glimmer 1.5's 6-token channel hop."""
+
+    CLOSE_STR = "<|eom|><|start|>assistant to=user<|message|>"
+
+    def __init__(self):
+        self._id_to_text: dict[int, str] = {
+            1: "<|eom|>",
+            2: "<|start|>",
+            3: "assistant",
+            4: " to",
+            5: "=self",
+            6: "=user",
+            7: "<|message|>",
+            8: "\n",
+        }
+        self._text_to_id: dict[str, int] = {v: k for k, v in self._id_to_text.items()}
+        self._next_id = 100
+
+    def intern(self, piece: str) -> int:
+        if piece not in self._text_to_id:
+            tid = self._next_id
+            self._next_id += 1
+            self._text_to_id[piece] = tid
+            self._id_to_text[tid] = piece
+        return self._text_to_id[piece]
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:  # noqa: ARG002
+        if text == self.CLOSE_STR:
+            return [1, 2, 3, 4, 6, 7]
+        if text in self._text_to_id:
+            return [self._text_to_id[text]]
+        return [self.intern(text)]
+
+    def decode(self, ids: list[int]) -> str:
+        return "".join(self._id_to_text.get(int(i), "") for i in ids)
+
+
+_MUSE_TEMPLATE = (
+    "{% for m in messages %}<|start|>{{ m.role }}"
+    "{% if m.thinking %} to=self<|message|>{{ m.thinking }}<|eom|><|start|>assistant{% endif %}"
+    " to=user<|message|>{{ m.content }}<|eot|>{% endfor %}"
+    "{% if add_generation_prompt %}<|start|>assistant{% endif %}"
+    "{%- set reasoning_effort = reasoning_effort | default('medium') -%}"
+)
+
+
+@pytest.mark.unit
+class TestMuseChannelHopThinkingBudget:
+    def test_hard_budget_drains_full_6_token_channel_hop_without_early_exit(self):
+        from heylook_llm.config import ChatMessage, ChatRequest
+        from heylook_llm.providers.common.template_info import template_info_from_body
+        from heylook_llm.providers.common.vlm_inputs import _thinking_budget_criteria
+
+        tok = _MuseTokenizer()
+        info = template_info_from_body(_MUSE_TEMPLATE)
+        req = ChatRequest(
+            model="muse15",
+            messages=[ChatMessage(role="user", content="Hi")],
+            thinking_budget_tokens=4,
+        )
+        crit = _thinking_budget_criteria(req, {"thinking_budget_tokens": 4}, info, tok)
+        assert crit is not None
+        assert not crit.disabled
+        assert crit._forced_sequence == [1, 2, 3, 4, 6, 7]
+
+        # Model opens to=self<|message|>, thinks 6 tokens, then emits reply token
+        words = [tok.intern(f" w{i}") for i in range(6)]
+        reply_tok = tok.intern("Answer")
+        stream = [4, 5, 7, *words, reply_tok]
+        emitted = _drive_undrafted(crit, stream)
+
+        # Must emit full 6-token hop [1, 2, 3, 4, 6, 7] after budget+1=5 thinking tokens
+        hop = [1, 2, 3, 4, 6, 7]
+        text = tok.decode(emitted)
+        assert _MuseTokenizer.CLOSE_STR in text
+        # Verify the exact 6-token hop appears contiguously right after w4
+        w4_idx = emitted.index(words[4])
+        assert emitted[w4_idx + 1 : w4_idx + 7] == hop
+        assert crit.in_thinking is False
+
+    def test_natural_eom_before_budget_does_not_force_tokens(self):
+        from heylook_llm.config import ChatMessage, ChatRequest
+        from heylook_llm.providers.common.template_info import template_info_from_body
+        from heylook_llm.providers.common.vlm_inputs import _thinking_budget_criteria
+
+        tok = _MuseTokenizer()
+        info = template_info_from_body(_MUSE_TEMPLATE)
+        req = ChatRequest(
+            model="muse15",
+            messages=[ChatMessage(role="user", content="Hi")],
+            thinking_budget_tokens=20,
+        )
+        crit = _thinking_budget_criteria(req, {"thinking_budget_tokens": 20}, info, tok)
+        assert crit is not None
+
+        w0, w1 = tok.intern(" short"), tok.intern(" thought")
+        ans = tok.intern("Hello")
+        stream = [4, 5, 7, w0, w1, 1, 2, 3, 4, 6, 7, ans]
+        emitted = _drive_undrafted(crit, stream)
+        assert emitted == stream
+        assert crit.thinking_token_count == 2
+        assert crit.in_thinking is False
+
+    def test_loop_guard_strict_forces_full_muse_channel_hop(self):
+        from heylook_llm.config import ChatMessage, ChatRequest
+        from heylook_llm.providers.common.template_info import template_info_from_body
+        from heylook_llm.providers.common.vlm_inputs import _thinking_budget_criteria
+
+        tok = _MuseTokenizer()
+        info = template_info_from_body(_MUSE_TEMPLATE)
+        req = ChatRequest(
+            model="muse15",
+            messages=[ChatMessage(role="user", content="Hi")],
+            thinking_loop_guard="strict",
+        )
+        crit = _thinking_budget_criteria(req, {"thinking_loop_guard": "strict"}, info, tok)
+        assert crit is not None
+
+        warmup = [tok.intern(f" u{i}") for i in range(260)]
+        phrase = [tok.intern(f" loop{i}") for i in range(12)]
+        stream = [4, 5, 7] + warmup + phrase * 5 + [tok.intern("Done")]
+        emitted = _drive_undrafted(crit, stream)
+        assert crit.loop_triggered is True
+        assert crit.loop_trigger_token is not None
+        assert _MuseTokenizer.CLOSE_STR in tok.decode(emitted)
+
+    def test_standby_end_thinking_and_thinking_prefix_and_phase_clone(self):
+        from heylook_llm.config import ChatMessage, ChatRequest
+        from heylook_llm.providers.common.template_info import template_info_from_body
+        from heylook_llm.providers.common.thinking_phase import make_phase_session
+        from heylook_llm.providers.common.vlm_inputs import _end_thinking_criteria, _thinking_budget_criteria
+
+        tok = _MuseTokenizer()
+        info = template_info_from_body(_MUSE_TEMPLATE)
+
+        # thinking_prefix starts directly inside IN_THINK
+        req_pfx = ChatRequest(
+            model="muse15",
+            messages=[ChatMessage(role="user", content="Hi")],
+            thinking_prefix="Stay concise. ",
+            thinking_budget_tokens=3,
+        )
+        crit = _thinking_budget_criteria(req_pfx, {"thinking_budget_tokens": 3}, info, tok)
+        assert crit is not None
+        assert crit.in_thinking is True
+
+        # make_phase_session returns an independent parser-driven clone
+        cloned = make_phase_session(crit)
+        assert cloned.in_thinking is True
+        cloned.observe_token(1)  # <|eom|>
+        assert cloned.in_thinking is False
+        assert crit.in_thinking is True
+
+        # Standby criteria tracks to=self<|message|> entry and force_close drains full 6-token hop
+        req_plain = ChatRequest(model="muse15", messages=[ChatMessage(role="user", content="Hi")])
+        standby = _end_thinking_criteria(req_plain, {}, info, tok)
+        assert standby is not None
+        assert standby.in_thinking is False
+        for tid in (4, 5, 7, tok.intern(" ponder")):
+            standby.observe_standby_token(tid)
+        assert standby.in_thinking is True
+        first_forced = standby.force_close()
+        assert first_forced == 1
+        rest = _drive_undrafted(standby, [first_forced, tok.intern("Reply")])
+        assert rest[:6] == [1, 2, 3, 4, 6, 7]
+
+    def test_capabilities_unlock_mlx_muse_only_and_keep_gguf_and_harmony_gated(self, tmp_path):
+        import json
+
+        from heylook_llm.capabilities import infer_model_capabilities
+        from heylook_llm.config import GGUFModelConfig, MLXModelConfig, ModelConfig
+        from heylook_llm.providers.base import InvalidGenerationRequest
+        from heylook_llm.providers.common.template_info import (
+            template_info_from_body,
+            validate_thinking_budget_support,
+        )
+
+        mdir = tmp_path / "muse15"
+        mdir.mkdir()
+        (mdir / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
+        (mdir / "chat_template.jinja").write_text(_MUSE_TEMPLATE)
+        # MLX Muse with enable_thinking / thinking template advertises budget + loop guard
+        mc_mlx = ModelConfig(
+            id="muse15-mlx",
+            provider="mlx",
+            config=MLXModelConfig(model_path=str(mdir), enable_thinking=True),
+        )
+        caps_mlx = infer_model_capabilities(mc_mlx, serves_vision=False)
+        assert "thinking_budget" in caps_mlx
+        assert "thinking_loop_guard" in caps_mlx
+
+        # GGUF Muse remains gated (llama-server cannot force multi-token channel hops)
+        gguf_path = tmp_path / "muse15.gguf"
+        gguf_path.write_bytes(b"")
+        (tmp_path / "chat_template.heylook.jinja").write_text(_MUSE_TEMPLATE)
+        mc_gguf = ModelConfig(
+            id="muse15-gguf",
+            provider="gguf",
+            config=GGUFModelConfig(model_path=str(gguf_path), supports_thinking=True),
+        )
+        caps_gguf = infer_model_capabilities(mc_gguf, serves_vision=False)
+        assert "thinking_budget" not in caps_gguf
+        assert "thinking_loop_guard" not in caps_gguf
+
+        muse_info = template_info_from_body(_MUSE_TEMPLATE)
+        # Default (GGUF) still refuses Muse channel-hop
+        with pytest.raises(InvalidGenerationRequest):
+            validate_thinking_budget_support(muse_info, budget=64)
+        # MLX (allow_channel_hop=True) accepts Muse
+        assert validate_thinking_budget_support(muse_info, budget=64, allow_channel_hop=True) is None
+
+        # Harmony still refused even with allow_channel_hop=True
+        harmony_info = template_info_from_body("<|channel|>analysis<|message|>...<|end|>")
+        with pytest.raises(InvalidGenerationRequest):
+            validate_thinking_budget_support(harmony_info, budget=64, allow_channel_hop=True)

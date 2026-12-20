@@ -142,6 +142,9 @@ def make_phase_session(criteria: Any) -> ThinkingPhaseSession:
             think_open_id=None,
             think_close_id=None,
         )
+    inner_phase = getattr(criteria, "_phase_session", None)
+    if isinstance(inner_phase, ThinkingPhaseSession):
+        return inner_phase.clone()
     decode_fn = getattr(criteria, "_decode_fn", None)
     return ThinkingPhaseSession(
         enabled=bool(getattr(criteria, "enable_thinking", True)),

@@ -955,8 +955,9 @@ def _depth_kwargs(effective_request: dict, template_info: Any) -> dict | None:
 def _thinking_budget_criteria(request: Any, effective_request: dict, template_info: Any, tokenizer: Any):
     """Graceful thinking-budget criteria for this request, or None (plan W7)."""
     from ...reasoning_parser import starts_inside_thinking
-    from .template_info import validate_thinking_budget_support
+    from .template_info import thinking_budget_close_sequence, validate_thinking_budget_support
     from .thinking_budget import GracefulThinkingBudgetCriteria
+    from .thinking_phase import make_phase_session_from_template
 
     budget = effective_request.get("thinking_budget_tokens")
     raw_guard = effective_request.get("thinking_loop_guard")
@@ -964,15 +965,44 @@ def _thinking_budget_criteria(request: Any, effective_request: dict, template_in
     if not budget and active_guard is None:
         return None
     markers = validate_thinking_budget_support(
-        template_info, budget=budget, loop_guard=active_guard
+        template_info, budget=budget, loop_guard=active_guard, allow_channel_hop=True
     )
+    close_seq = thinking_budget_close_sequence(template_info) if markers is None else None
     inject_fn = getattr(request, "starts_with_thinking_injection", None)
     starts_in_thinking = bool(inject_fn()) if callable(inject_fn) else request.resumes_thinking()
+    if markers is None and close_seq is None:
+        return None
+    post_tool = bool(request.messages and request.messages[-1].role == "tool")
+    if close_seq is not None:
+        # Depth-only channel-hop templates (e.g. Muse 1.5) think by default even
+        # when enable_thinking is omitted; only skip if explicitly disabled.
+        effort = str(effective_request.get("reasoning_effort") or "").strip().lower()
+        if effective_request.get("enable_thinking") is False or (
+            not starts_in_thinking and effort in ("none", "off", "disabled")
+        ):
+            return None
+        phase_session = make_phase_session_from_template(
+            template_info,
+            tokenizer,
+            thinking_enabled=True,
+            continuing=request.is_continuation(),
+            resumes_thinking=starts_in_thinking,
+            post_tool_response=post_tool,
+        )
+        if phase_session is None:
+            return None
+        return GracefulThinkingBudgetCriteria(
+            tokenizer,
+            int(budget) if budget else None,
+            enable_thinking=True,
+            close_sequence=close_seq,
+            phase_session=phase_session,
+            loop_guard=active_guard,
+        )
     thinking = _resolve_enable_thinking(effective_request) or starts_in_thinking
-    if markers is None or not thinking:
+    if not thinking:
         return None
     opener, closer = markers
-    post_tool = bool(request.messages and request.messages[-1].role == "tool")
     return GracefulThinkingBudgetCriteria(
         tokenizer,
         int(budget) if budget else None,
@@ -993,8 +1023,9 @@ def _thinking_budget_criteria(request: Any, effective_request: dict, template_in
 def _end_thinking_criteria(request: Any, effective_request: dict, template_info: Any, tokenizer: Any):
     """Standby ``GracefulThinkingBudgetCriteria`` for mid-stream ``end_reasoning``."""
     from ...reasoning_parser import starts_inside_thinking
-    from .template_info import thinking_budget_markers
+    from .template_info import thinking_budget_close_sequence, thinking_budget_markers
     from .thinking_budget import GracefulThinkingBudgetCriteria
+    from .thinking_phase import make_phase_session_from_template
 
     if (
         effective_request.get("thinking_budget_tokens")
@@ -1002,13 +1033,39 @@ def _end_thinking_criteria(request: Any, effective_request: dict, template_info:
     ):
         return None
     markers = thinking_budget_markers(template_info)
+    close_seq = thinking_budget_close_sequence(template_info) if markers is None else None
+    if markers is None and close_seq is None:
+        return None
     inject_fn = getattr(request, "starts_with_thinking_injection", None)
     starts_in_thinking = bool(inject_fn()) if callable(inject_fn) else request.resumes_thinking()
+    post_tool = bool(request.messages and request.messages[-1].role == "tool")
+    if close_seq is not None:
+        effort = str(effective_request.get("reasoning_effort") or "").strip().lower()
+        if effective_request.get("enable_thinking") is False or (
+            not starts_in_thinking and effort in ("none", "off", "disabled")
+        ):
+            return None
+        phase_session = make_phase_session_from_template(
+            template_info,
+            tokenizer,
+            thinking_enabled=True,
+            continuing=request.is_continuation(),
+            resumes_thinking=starts_in_thinking,
+            post_tool_response=post_tool,
+        )
+        if phase_session is None:
+            return None
+        return GracefulThinkingBudgetCriteria(
+            tokenizer,
+            0,
+            enable_thinking=True,
+            close_sequence=close_seq,
+            phase_session=phase_session,
+        )
     thinking = _resolve_enable_thinking(effective_request) or starts_in_thinking
-    if markers is None or not thinking:
+    if not thinking:
         return None
     opener, closer = markers
-    post_tool = bool(request.messages and request.messages[-1].role == "tool")
     return GracefulThinkingBudgetCriteria(
         tokenizer,
         0,

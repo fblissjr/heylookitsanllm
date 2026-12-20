@@ -141,10 +141,10 @@ Verified against local checkouts (`coderef/mlx-lm` Dec 16 2026, `~/.heylook/llam
 - [ ] **Gate:** Unit + contract tests on Gemma 4, Muse 1.5, Qwen 4 (`test_thinking_prefix.py` green), plus live A/B `probe --thinking-prefix` on Gemma 4 & Muse 1.5 once Metal GPU is clear.
 
 ### Wave 2 — Muse Multi-Token Channel-Hop `thinking.budget_tokens` & `thinking_loop_guard`
-- [ ] Extend `GracefulThinkingBudgetCriteria` (`thinking_budget.py`) to accept multi-token `forced_close_tokens` (`tokenizer.encode("<|eom|><|start|>assistant to=user<|message|>", add_special_tokens=False)`) and drain the full `_forced_sequence` in `ThinkingState.CLOSING` without premature single-token exit.
-- [ ] Reuse `layer_cd.make_phase_session_from_template()` (or recipient header tracking) so `GracefulThinkingBudgetCriteria` accurately enters/exits `to=self<|message|>` on Muse 1.5/1.0.
-- [ ] Unlock `thinking_budget` and `thinking_loop_guard` capabilities for MLX recipient-channel models in `capabilities.py` + `template_info.py` while keeping GGUF gated (`400`).
-- [ ] **Gate:** Unit tests for multi-token forced hop + loop-guard breakout (`tests/unit/test_thinking_budget.py`) and live Metal test on `Muse-Glimmer-1.5-30B-INT4-mlx` with `budget_tokens=64` (AR + DFlash speculative).
+- [x] Extend `GracefulThinkingBudgetCriteria` (`thinking_budget.py`) to accept multi-token `close_sequence` (`tokenizer.encode("<|eom|><|start|>assistant to=user<|message|>", add_special_tokens=False)`) and drain the full `_forced_sequence` in `ThinkingState.CLOSING` without premature single-token exit — `v2.0.553`.
+- [x] Reuse `thinking_phase.make_phase_session_from_template()` so `GracefulThinkingBudgetCriteria` accurately enters/exits `to=self<|message|>` on Muse 1.5/1.0 (`vlm_inputs.py`, `thinking_phase.py`, `mlx_strategies.py`, `mlx_describe.py`, `samplers.py`) — `v2.0.553`.
+- [x] Unlock `thinking_budget` and `thinking_loop_guard` capabilities for MLX recipient-channel models in `capabilities.py` + `template_info.py` while keeping GGUF and Harmony gated (`400`) — `v2.0.553`.
+- [x] **Gate:** Unit tests for multi-token forced hop + loop-guard breakout (`tests/unit/test_thinking_budget.py`) and live Metal test on `meta-models_Muse-Glimmer-1.5-30B-INT4-mlx` with `budget_tokens=48` + `thinking_prefix` — `v2.0.553`.
 
 ### Wave 3 — Reply-Scoped Anti-Slop Samplers (`SS_XTC`, `Top-NSigma`, optional `DRY` / `Adaptive-P`)
 - [ ] Implement deterministic expectation-averaged `SS_XTC` (`xtc_probability`, `xtc_threshold`, protecting `\n` + EOS + structural tokens) and logit-space `top_n_sigma` in `providers/common/samplers.py` + `fast_sampling.py`.
