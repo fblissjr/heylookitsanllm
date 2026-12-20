@@ -118,6 +118,7 @@ const { createPromptSection } = await import('../../frontend/js/prompt-section.j
 const { attachableFiles } = await import('../../frontend/applets/chat/attachments.js');
 const { createLoadPanel } = await import('../../frontend/js/load-panel.js');
 const { buildPrefixSnapshotPanel } = await import('../../frontend/js/model-config.js');
+const { isTemplateVariant, fmtDelta, thinkingSummary } = await import('../../frontend/js/model-template-editor.js');
 const { renderEngine, renderEngineCompact } = await import('../../frontend/js/engine.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
 const { createApplet } = await import('../../frontend/core/applet.js');
@@ -625,4 +626,20 @@ test('Wave 1: createApplet provides NOOP_SHELL viewport oracle and auto-cleaned 
   seen.length = 0;
   target.dispatchEvent(keyEvt('w', 'DIV'));
   assert.deepEqual(seen, []);
+});
+
+test('Wave 3.1: model-template-editor pure helpers classify variants, format deltas, and summarize thinking', () => {
+  assert.equal(isTemplateVariant({ provenance: 'heylook variant' }), true);
+  assert.equal(isTemplateVariant({ provenance: 'bundled variant' }), true);
+  assert.equal(isTemplateVariant({ provenance: 'model file' }), false);
+  assert.equal(fmtDelta(null, 'tok vs vendor'), null);
+  assert.equal(fmtDelta(0, 'tok vs vendor'), '±0 tok vs vendor');
+  assert.equal(fmtDelta(12, 'tok vs vendor'), '+12 tok vs vendor');
+  assert.equal(fmtDelta(-5, 'ch vs vendor'), '-5 ch vs vendor');
+  assert.equal(thinkingSummary(null), 'Thinking controls: unknown (no template to judge).');
+  assert.match(thinkingSummary({
+    template: 'clean.jinja',
+    switch: 'enable_thinking',
+    depth: { variable: 'reasoning_effort', values: ['low', 'high'], default: 'low', unknown: 'error' },
+  }), /clean\.jinja.*enable_thinking.*low, high/);
 });

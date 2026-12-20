@@ -537,7 +537,7 @@ test('form overflow safety, active template preview contrast, and safe variant-o
   const modelsCss = readFileSync(new URL('../../frontend/applets/models/models.css', import.meta.url), 'utf8');
   assert.match(modelsCss, /\.cfg-tmpl__preview-tabs\s+\.btn\[aria-pressed="true"\],\s*\.cfg-tmpl__source\s+\.btn\[aria-pressed="true"\]\s*\{[^}]*background:\s*var\(--brand-tint\);/);
 
-  const modelConfigJs = readFileSync(new URL('../../frontend/js/model-config.js', import.meta.url), 'utf8');
+  const modelConfigJs = readFileSync(new URL('../../frontend/js/model-template-editor.js', import.meta.url), 'utf8');
   assert.match(modelConfigJs, /\[topBar,\s*pickerRow,\s*pickerSummaryEl,\s*statusEl,\s*previewBox,\s*ladderEl\]/);
   assert.match(modelConfigJs, /class:\s*'input cfg-tmpl__picker'/);
   assert.match(modelConfigJs, /className:\s*'cfg-tmpl-sheet'/);
@@ -556,7 +556,7 @@ test('form overflow safety, active template preview contrast, and safe variant-o
 test('body-mounted cfg-tmpl-sheet lives in app.css and Chat/Loom clear carriedBar on replace/no-doc', () => {
   const modelsCss = readFileSync(new URL('../../frontend/applets/models/models.css', import.meta.url), 'utf8');
   const appCss = readFileSync(new URL('../../frontend/css/app.css', import.meta.url), 'utf8');
-  const modelConfigJs = readFileSync(new URL('../../frontend/js/model-config.js', import.meta.url), 'utf8');
+  const modelConfigJs = readFileSync(new URL('../../frontend/js/model-template-editor.js', import.meta.url), 'utf8');
   const chatJs = readFileSync(new URL('../../frontend/applets/chat/index.js', import.meta.url), 'utf8');
   const loomJs = readFileSync(new URL('../../frontend/applets/loom/index.js', import.meta.url), 'utf8');
 
