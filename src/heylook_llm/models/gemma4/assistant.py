@@ -182,8 +182,9 @@ def bidirectional_swa_mask(
         and (kv_valid_len is None or isinstance(kv_valid_len, int))
         and isinstance(key_offset, int)
         and kv_len <= window
-        and query_offset - key_offset < window
-        and key_offset + kv_len - (query_offset + query_len) < window
+        and (kv_valid_len is None or key_offset + kv_len <= kv_valid_len)
+        and (query_offset + query_len - 1) - key_offset < window
+        and (key_offset + kv_len - 1) - query_offset < window
     ):
         return None
 
@@ -237,23 +238,20 @@ def make_drafter_masks(
     for layer_type, (keys, _values) in shared_kv_states.items():
         kv_len = int(keys.shape[-2])
         if layer_type == "sliding_attention":
-            local_query_offset = (
-                min(query_offset, kv_len)
-                if isinstance(query_offset, int)
-                else mx.minimum(query_offset, kv_len)
-            )
-            local_valid_len = (
-                min(kv_valid_len, kv_len)
+            # Align keys onto absolute positions [key_offset, key_offset + kv_len)
+            # so query_offset = kv_valid_len - 1 keeps all window valid keys.
+            key_offset = (
+                max(kv_valid_len - kv_len, 0)
                 if isinstance(kv_valid_len, int)
-                else mx.minimum(kv_valid_len, kv_len)
+                else mx.maximum(kv_valid_len - kv_len, 0)
             )
             masks[layer_type] = bidirectional_swa_mask(
                 query_len,
-                local_query_offset,
+                query_offset,
                 kv_len,
                 sliding_window,
-                local_valid_len,
-                0,
+                kv_valid_len,
+                key_offset,
                 dtype,
             )
         else:

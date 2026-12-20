@@ -83,29 +83,27 @@ def slice_shared_kv_after_reject(
 def slice_sliding_shared_kv(
     shared: dict[str, Any], *, position: int, window: Optional[int]
 ) -> dict[str, Any]:
-    """Trim sliding-attention shared KV to ``window - 1`` once ``position > window``.
+    """Keep at most ``window`` trailing sliding-attention shared KV keys.
 
-    Once decoded/prefill position exceeds ``sliding_window``, ``make_drafter_masks``
-    maps ``local_query_offset = window`` over ``window`` keys and masks key index
-    ``0`` to ``-inf`` (distance ``== window``). Slicing to ``window - 1`` keys drops
-    only that masked-out slot so ``bidirectional_swa_mask`` returns ``None`` and SDPA
-    runs maskless.
+    ``make_drafter_masks`` aligns sliding keys onto absolute positions
+    ``[kv_valid_len - kv_len, kv_valid_len)`` so all ``window`` keys stay valid
+    at ``query_offset = kv_valid_len - 1`` and run maskless.
     """
-    if not shared or not window or int(window) <= 1:
+    del position
+    if not shared or not window or int(window) <= 0:
         return shared
     win = int(window)
     kv = shared.get("sliding_attention")
     if kv is None:
         return shared
     keys, values = kv
-    if keys is None or values is None or int(position) <= win:
+    if keys is None or values is None:
         return shared
     klen = int(keys.shape[2])
-    keep = win - 1 if klen >= win else 0
-    if not keep or klen == keep:
+    if klen <= win:
         return shared
     out = dict(shared)
-    out["sliding_attention"] = (keys[..., -keep:, :], values[..., -keep:, :])
+    out["sliding_attention"] = (keys[..., -win:, :], values[..., -win:, :])
     return out
 
 

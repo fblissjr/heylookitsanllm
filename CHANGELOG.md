@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.537] - 2026-12-20
+
+Gemma 4 drafter sliding-window mask fix and active optimization track (`src/heylook_llm/models/gemma4/{assistant,language}.py`, `src/heylook_llm/models/_primitives/speculative_ops.py`, `tests/unit/{test_native_gemma4,test_native_protocols}.py`, `docs/project/active/gemma4-31b-optimization.md`, `docs/project/CURRENT.md`).
+- **Drafter SWA alignment (`assistant.py`, `speculative_ops.py`):** Aligned sliding-attention shared keys in `make_drafter_masks` onto absolute positions `key_offset = max(kv_valid_len - kv_len, 0)` (matching `full_attention`), tightened `bidirectional_swa_mask`'s maskless fast-return to check both extreme corners (`q_max - k_min` and `k_max - q_min`) plus `kv_valid_len is None or key_offset + kv_len <= kv_valid_len`, and updated `slice_sliding_shared_kv` to keep up to `window` keys instead of dropping the oldest valid slot (`window - 1`).
+- **HF vision mask parity documented (`language.py`):** Added a concise comment confirming `_apply_bidirectional_vision_overlay`'s one-sided `(q_idx - k_idx) < self.window_size` clamp matches Hugging Face `masking_utils.sliding_window_overlay` (`kv_idx > q_idx - window`).
+- **Active roadmap (`docs/project/active/gemma4-31b-optimization.md`, `docs/project/CURRENT.md`):** Recorded the Gemma 4 31B native audit, QAT Q4_0 / `w4a16-ct` conversion findings (including the verified QAT assistant Q4_0 grid), MLX `0.34.0` kernel context, and GPU gen 14 runtime A/B waves.
+- **Checks:** `scripts/syntax_check.py` (231/231), `tests/unit/test_docs_hygiene.py` (4/4), `tests/unit/test_native_gemma4.py` + `tests/unit/test_stage2_gemma4_accuracy_and_importer.py` + `tests/unit/test_native_protocols.py` (32/32), and Gemma 4 cache/mask tests in `test_prefix_scoped_media_cache.py` + `test_prefix_cache_and_b1_runner.py` (3/3).
+
 ## [2.0.536] - 2026-12-20
 
 Dense prefill for quantized projections on M1/M2-class GPUs: a projection over `DENSE_PREFILL_MIN_ROWS` or more rows dequantizes its weight and runs MLX's dense GEMM instead of `quantized_matmul`, which cuts long-prompt time to first token on every native MLX model with unchanged logits (`src/heylook_llm/models/_primitives/{kernels/linear_kernels.py,kernels/moe_kernels.py,loader.py,capabilities.py}`).

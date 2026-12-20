@@ -6,7 +6,9 @@ Session-start dashboard: active multi-day mini-projects, live operational caveat
 
 ## Active Mini-Projects
 
-None currently active — Wave 3B & Architectural Hardening (`v2.0.519`–`v2.0.528`, Track A Frontend Waves `F1`–`F4` + Track B Backend Waves `B0`–`B4` + `B3B` full `mlx-vlm` removal) completed and closed at `v2.0.528`.
+- [gemma4-31b-optimization.md](./active/gemma4-31b-optimization.md) — **Active** (started 2026-12-20, baseline `v2.0.533` / `86afb164`): Gemma 4 31B drafter SWA fix, native QAT Q4_0 / `w4a16-ct` conversion analysis (`scripts/convert_mlx.py` active in parallel session), and GPU gen 14 runtime A/B roadmap.
+
+Wave 3B & Architectural Hardening (`v2.0.519`–`v2.0.528`, Track A Frontend Waves `F1`–`F4` + Track B Backend Waves `B0`–`B4` + `B3B` full `mlx-vlm` removal) completed and closed at `v2.0.528`.
 
 Parallel sessions add their own `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above, then `git rm` both when done.
 

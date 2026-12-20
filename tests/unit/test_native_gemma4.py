@@ -672,3 +672,127 @@ def test_fused_quantized_linears_pad4_parity():
         assert mx.allclose(fu.astype(mx.float32), ru.astype(mx.float32), atol=2e-2).item()
 
 
+@pytest.mark.unit
+def test_gemma4_bidirectional_vision_overlay_matches_hf_sliding_window():
+    from heylook_llm.models._primitives.caches import create_causal_mask
+
+    raw = _dense_text_cfg(num_layers=2)
+    raw["sliding_window"] = 4
+    lm = Gemma4LanguageModel(Gemma4TextConfig.from_dict(raw))
+
+    # Matches HF masking_utils.sliding_window_overlay (kv_idx > q_idx - window):
+    # backward beyond window is masked; forward inside the same vision block is allowed.
+    mm_types = mx.array([[1, 1, 1, 1, 1, 1]], dtype=mx.int32)
+    base = create_causal_mask(6, window_size=4)
+    overlaid = lm.model._apply_bidirectional_vision_overlay(base, mm_types)
+    mx.eval(overlaid)
+    grid = overlaid.tolist()
+
+    assert grid[0][3] is True
+    assert grid[3][0] is True
+    assert grid[0][4] is True
+    assert grid[0][5] is True
+    assert grid[4][0] is False
+    assert grid[5][0] is False
+
+
+@pytest.mark.unit
+def test_gemma4_drafter_swa_mask_and_slice_keep_full_window():
+    from heylook_llm.models.gemma4.assistant import (
+        bidirectional_swa_mask,
+        make_drafter_masks,
+    )
+    from heylook_llm.models._primitives.speculative_ops import slice_sliding_shared_kv
+
+    window = 8
+    # Oversized bank trims to `window` (not `window - 1`).
+    k_over = mx.zeros((1, 2, 10, 4), dtype=mx.float32)
+    v_over = mx.zeros((1, 2, 10, 4), dtype=mx.float32)
+    trimmed = slice_sliding_shared_kv(
+        {"sliding_attention": (k_over, v_over)}, position=12, window=window
+    )
+    assert int(trimmed["sliding_attention"][0].shape[2]) == window
+
+    # Exact window bank stays intact past ctx > window.
+    k_win = mx.zeros((1, 2, window, 4), dtype=mx.float32)
+    v_win = mx.zeros((1, 2, window, 4), dtype=mx.float32)
+    kept = slice_sliding_shared_kv(
+        {"sliding_attention": (k_win, v_win)}, position=window + 1, window=window
+    )
+    assert int(kept["sliding_attention"][0].shape[2]) == window
+
+    # At position = window + 1 (9), keys hold absolute positions [1..8] and
+    # query_offset = 8: every key has distance in [0, 7] < 8, so mask is None.
+    masks = make_drafter_masks(
+        kept,
+        query_len=1,
+        query_offset=window,
+        sliding_window=window,
+        dtype=mx.float32,
+        kv_valid_len=window + 1,
+    )
+    assert masks["sliding_attention"] is None
+
+    # When query_offset == kv_valid_len == window + 1 (9), key at pos 1 has
+    # distance == 8 and must be masked out while keys [2..8] stay valid.
+    masks_ahead = make_drafter_masks(
+        kept,
+        query_len=1,
+        query_offset=window + 1,
+        sliding_window=window,
+        dtype=mx.float32,
+        kv_valid_len=window + 1,
+    )
+    assert isinstance(masks_ahead["sliding_attention"], mx.array)
+    row = masks_ahead["sliding_attention"][0, 0, 0].tolist()
+    assert row[0] == float("-inf")
+    assert all(val == 0.0 for val in row[1:])
+
+    # Multi-query fast-return must not skip masking when the tail query exceeds window.
+    mask_q2 = bidirectional_swa_mask(
+        query_len=2,
+        query_offset=window,
+        kv_len=window,
+        window=window,
+        kv_valid_len=window + 1,
+        key_offset=1,
+        dtype=mx.float32,
+    )
+    assert isinstance(mask_q2, mx.array)
+    grid = mask_q2[0, 0].tolist()
+    assert all(val == 0.0 for val in grid[0])
+    assert grid[1][0] == float("-inf")
+    assert all(val == 0.0 for val in grid[1][1:])
+
+    # Multi-query fast-return must not skip masking when k_max - q_min >= window.
+    mask_q3 = bidirectional_swa_mask(
+        query_len=3,
+        query_offset=0,
+        kv_len=window,
+        window=window,
+        kv_valid_len=window + 1,
+        key_offset=1,
+        dtype=mx.float32,
+    )
+    assert isinstance(mask_q3, mx.array)
+    grid_q3 = mask_q3[0, 0].tolist()
+    assert grid_q3[0][-1] == float("-inf")
+    assert all(val == 0.0 for val in grid_q3[0][:-1])
+    assert all(val == 0.0 for val in grid_q3[1])
+    assert all(val == 0.0 for val in grid_q3[2])
+
+    # Invalid tail entries (kv_valid_len < key_offset + kv_len) must not fast-return None.
+    mask_tail = bidirectional_swa_mask(
+        query_len=1,
+        query_offset=4,
+        kv_len=6,
+        window=window,
+        kv_valid_len=5,
+        key_offset=0,
+        dtype=mx.float32,
+    )
+    assert isinstance(mask_tail, mx.array)
+    assert mask_tail[0, 0, 0, 5].item() == float("-inf")
+    assert mask_tail[0, 0, 0, 4].item() == 0.0
+
+

@@ -480,7 +480,7 @@ def test_native_models_and_drafters_conform_to_protocols():
         )
     }
     trimmed = g4_asst.prepare_shared_kv(sw, position=6)
-    assert int(trimmed["sliding_attention"][0].shape[2]) == 3
+    assert int(trimmed["sliding_attention"][0].shape[2]) == 4
 
     for drafter in (
         Qwen3_5MTPDraftModel(

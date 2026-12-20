@@ -547,6 +547,7 @@ class Gemma4TextModel(nn.Module):
         if self.window_size > 0:
             q_idx = mx.arange(q_len)[:, None]
             k_idx = mx.arange(q_len)[None, :]
+            # Matches HF masking_utils.sliding_window_overlay: kv_idx > q_idx - window.
             same_block = same_block & ((q_idx - k_idx) < self.window_size)
         if k_len > q_len:
             pad_cols = mx.zeros(
