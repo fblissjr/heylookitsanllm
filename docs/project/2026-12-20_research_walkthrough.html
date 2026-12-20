@@ -938,7 +938,7 @@
         <div class="card-head">
           <div>
             <h2>Cross-Track Bug, Trap &amp; Landmine Ledger</h2>
-            <p class="xs muted" style="margin:4px 0 0">Consolidated from Part 3 5-repo audit, <a href="./active/shared-prefix-batch-decode.md"><code>shared-prefix-batch-decode.md</code></a>, and <a href="./active/template-sampling-diversity.md"><code>template-sampling-diversity.md</code></a>. Only <code>llama-server adaptive_p</code> remains open (Wave 3 GGUF forwarding).</p>
+            <p class="xs muted" style="margin:4px 0 0">Consolidated from Part 3 5-repo audit, <code>shared-prefix-batch-decode.md</code> (closed <code>v2.0.557</code>), and <code>template-sampling-diversity.md</code> (closed <code>v2.0.555</code>). <code>llama-server adaptive_p</code> and <code>DRY</code> are parked in <code>docs/project/BACKLOG.md</code>.</p>
           </div>
           <div class="pill-group" id="bug-filters">
             <button class="pill-btn" type="button" data-sev="all" aria-pressed="true">All</button>
@@ -1021,7 +1021,7 @@
         body: "4-agent research mapped MLX's applegpu_g14d dispatch: B=2,3 is a dead zone (re-reading weights via qmv_fast), while B=4..8 hits affine_qmv_mma (peaking at B=8). Keeping b1_runner untouched, shared-prefix branch_runner.py + POST /v1/messages/branches + Wave 3 Cascade LSE attention solves Loom forks without duplicating prefix KV or reading 17.4 GB/step of tiled Gemma 4 31B KV.",
         jump: "batch",
         links: [
-          { label: "docs/project/active/shared-prefix-batch-decode.md", href: "./active/shared-prefix-batch-decode.md" }
+          { label: "docs/wiki/performance/mlx_and_hardware.md", href: "../wiki/performance/mlx_and_hardware.md" }
         ]
       },
       {
@@ -1050,8 +1050,8 @@
 
     const DOCS = [
       { type: "permanent", badge: "Master Index", path: "docs/project/2026-12-20_research_and_plans_index.md", href: "./2026-12-20_research_and_plans_index.md", commit: "afcd16ad -> HEAD", desc: "Dual-audience routing table, full doc inventory, commit spine through v2.0.554 / 81e3d37c, bug ledger, and 15+ citations." },
-      { type: "active", badge: "Wave 0 Done", path: "docs/project/active/shared-prefix-batch-decode.md", href: "./active/shared-prefix-batch-decode.md", commit: "389f929b / d717ef5b", desc: "Wave 0 shipped in v2.0.552 (fork_cache, rope.py, qwen4, qmv_mma_min_rows). Remaining: Waves 1–3 (branch_runner, /v1/messages/branches, Cascade LSE)." },
-      { type: "active", badge: "Waves 0–2 Done", path: "docs/project/active/template-sampling-diversity.md", href: "./active/template-sampling-diversity.md", commit: "6765ad95 / 81e3d37c", desc: "Wave 0 (+ probe --vision), Wave 1 backend (thinking_phase, ThinkingConfig.prefix), and Wave 2 (Muse budget/loop guard) shipped. Next: Waves 3–4." },
+      { type: "closed", badge: "Closed v2.0.557", path: "docs/project/active/shared-prefix-batch-decode.md", href: null, commit: "389f929b -> v2.0.557", desc: "Closed multi-branch shared-prefix decode: Wave 0 (fork_cache), Waves 1–2 (branch_runner, POST /v1/messages/branches, Loom canBatchArms), Wave 3 (ForkedPrefixKVCache, 2-kernel Metal shared_prefix_sdpa_lse)." },
+      { type: "closed", badge: "Closed v2.0.555", path: "docs/project/active/template-sampling-diversity.md", href: null, commit: "6765ad95 -> 0b985c7e", desc: "Closed template & sampling diversity: thinking_phase, ThinkingConfig.prefix, Muse budgets/loop guard, SS_XTC + Top-NSigma, presets.description v9, 12-preset catalog." },
       { type: "active", badge: "Wave 0 Done", path: "docs/project/active/frontend-unification.md", href: "./active/frontend-unification.md", commit: "9bbd90bc / 169780ed", desc: "Wave 0 landed (PRIMITIVES.md, test_frontend_js_invariants.py). Remaining: Wave 1 ctx.shell, Wave 2 core/ui/*, Wave 3 splits, Wave 4 CSS." },
       { type: "permanent", badge: "Blueprint", path: "docs/research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", href: "../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md", commit: "d1df3753 / daf689d4", desc: "Advanced sampler audit (loop_cd deleted v2.0.551, layer_cd fixed v2.0.551), 7-engine matrix, SS_XTC/DRY/Top-NSigma/Adaptive-P math." },
       { type: "permanent", badge: "Guide", path: "docs/mlx_conversion_guide.md", href: "../mlx_conversion_guide.md", commit: "7e289193 / d717ef5b", desc: "Native pure-MLX convert_mlx.py + _quant_ops.py (qat, hardened ct 2/4/8b, oqe, pre-sanitize MTP extraction, opt-in Hadamard)." },

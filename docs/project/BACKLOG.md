@@ -14,6 +14,7 @@ Parked designs, upstream watches, and lower-priority follow-ups (not read at ses
 - [ ] **Multi-model `APC_MEMORY_SHARE` budgeting (`v2.0.252`).** Moot at default `max_loaded_models = 1`. Above `1`, each loaded MLX model currently claims its own `APC_MEMORY_SHARE`; divide share by `max_loaded_models` or clear idle stores before load if `> 1` becomes common.
 - [ ] **Streaming battery / paint-cost instrumentation (`paint_cost.mjs`).** Port `git show 310c7ac4:tests/e2e/paint_cost.mjs` onto `tests/e2e/lib/cdp.mjs` only if real-phone battery/heat telemetry justifies refactoring thinking-trace DOM growth or streaming-tail sanitization.
 - [ ] **Deferred sampler & template enhancements (`template-sampling-diversity.md` closeout, `v2.0.555`).** Host-token Z-algorithm `DRY` penalty, `Adaptive-P` (remembering `llama-server`'s `common/sampling.cpp` silently skips greedy fallback at `temp == 0.0` when `"adaptive_p"` is in `"samplers"`), Muse `to=commentary` routing metadata, and non-comment direct-variant chat-template metadata.
+- [ ] **Deferred shared-prefix batch enhancements (`shared-prefix-batch-decode.md` closeout, `v2.0.557`).** Batched `gated_delta.py` `grid.y = batch` Metal kernel for `B > 1` hybrid recurrent models (`Qwen3.5`/`Qwen4`), and lone-survivor MTP handoff when `B_active` compacts down to `1` inside `branch_runner.py`.
 
 ## Open Follow-Ups
 

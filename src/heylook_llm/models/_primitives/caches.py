@@ -2164,12 +2164,169 @@ def _collect_mx_arrays(value: Any, out: list[mx.array]) -> None:
             _collect_mx_arrays(item, out)
 
 
-def _fork_cache_entry(entry: Any, batch_size: int, eval_buf: list[mx.array]) -> Any:
+SHARED_PREFIX_MIN_SAVED_KV_TOKENS = 4096
+
+
+class ForkedPrefixKVCache(_BaseCache):
+    """Immutable ``[1, Hkv, P_eff, D]`` shared prefix plus mutable ``[B, Hkv, S, D]`` suffix."""
+
+    cache_kind = "forked_prefix_kv"
+    step = 64
+
+    def __init__(
+        self,
+        prefix_keys: mx.array,
+        prefix_values: mx.array,
+        *,
+        batch_size: int,
+        offset: int,
+        max_size: Optional[int] = None,
+    ) -> None:
+        self.prefix_keys: Optional[mx.array] = prefix_keys
+        self.prefix_values: Optional[mx.array] = prefix_values
+        self.batch_size: int = int(batch_size)
+        self.offset: int = int(offset)
+        self.max_size: Optional[int] = int(max_size) if max_size is not None else None
+        self.suffix_keys: Optional[mx.array] = None
+        self.suffix_values: Optional[mx.array] = None
+        self.suffix_len: int = 0
+
+    def is_rotating_cache(self) -> bool:
+        return self.max_size is not None
+
+    def min_rotating_window(self) -> Optional[int]:
+        return self.max_size
+
+    @property
+    def state(self):
+        return (
+            self.prefix_keys,
+            self.prefix_values,
+            self.suffix_keys,
+            self.suffix_values,
+        )
+
+    def size(self) -> int:
+        pre = int(self.prefix_keys.shape[2]) if self.prefix_keys is not None else 0
+        total = pre + self.suffix_len
+        return min(total, self.max_size) if self.max_size is not None else total
+
+    def update_and_fetch(self, keys: mx.array, values: mx.array):
+        from .kernels.prefix_sdpa import SharedPrefixKV
+
+        b, n_kv_heads, n_new, k_dim = (int(x) for x in keys.shape)
+        v_dim = int(values.shape[-1])
+        prev = self.suffix_len
+        if self.suffix_keys is None or (prev + n_new) > int(self.suffix_keys.shape[2]):
+            new_steps = ((n_new + self.step - 1) // self.step) * self.step
+            k_shape = (b, n_kv_heads, new_steps, k_dim)
+            v_shape = (b, n_kv_heads, new_steps, v_dim)
+            new_k = mx.zeros(k_shape, keys.dtype)
+            new_v = mx.zeros(v_shape, values.dtype)
+            if self.suffix_keys is not None and self.suffix_values is not None:
+                self.suffix_keys = mx.concatenate([self.suffix_keys, new_k], axis=2)
+                self.suffix_values = mx.concatenate([self.suffix_values, new_v], axis=2)
+            else:
+                self.suffix_keys = new_k
+                self.suffix_values = new_v
+        self.suffix_keys[..., prev : prev + n_new, :] = keys
+        self.suffix_values[..., prev : prev + n_new, :] = values
+        self.suffix_len = prev + n_new
+        self.offset += n_new
+
+        if self.max_size is not None:
+            rem_pre = max(0, self.max_size - self.suffix_len)
+            if rem_pre == 0 or self.prefix_keys is None or self.prefix_values is None:
+                self.prefix_keys = None
+                self.prefix_values = None
+                start = max(0, self.suffix_len - self.max_size)
+                return (
+                    self.suffix_keys[..., start : self.suffix_len, :],
+                    self.suffix_values[..., start : self.suffix_len, :],
+                )
+            active_pk = self.prefix_keys[..., -rem_pre:, :]
+            active_pv = self.prefix_values[..., -rem_pre:, :]
+            suf_k = self.suffix_keys[..., : self.suffix_len, :]
+            suf_v = self.suffix_values[..., : self.suffix_len, :]
+            if n_new == 1:
+                pre_cap = int(self.prefix_keys.shape[2])
+                pre_start = max(0, pre_cap - rem_pre)
+                return (
+                    SharedPrefixKV(
+                        active_pk,
+                        suf_k,
+                        prefix_buf=self.prefix_keys,
+                        prefix_start=pre_start,
+                        suffix_buf=self.suffix_keys,
+                    ),
+                    SharedPrefixKV(
+                        active_pv,
+                        suf_v,
+                        prefix_buf=self.prefix_values,
+                        prefix_start=pre_start,
+                        suffix_buf=self.suffix_values,
+                    ),
+                )
+            return (
+                mx.concatenate([mx.broadcast_to(active_pk, (b, *active_pk.shape[1:])), suf_k], axis=2),
+                mx.concatenate([mx.broadcast_to(active_pv, (b, *active_pv.shape[1:])), suf_v], axis=2),
+            )
+
+        suf_k = self.suffix_keys[..., : self.suffix_len, :]
+        suf_v = self.suffix_values[..., : self.suffix_len, :]
+        if self.prefix_keys is None or self.prefix_values is None:
+            return suf_k, suf_v
+        if n_new == 1:
+            return (
+                SharedPrefixKV(
+                    self.prefix_keys,
+                    suf_k,
+                    prefix_buf=self.prefix_keys,
+                    prefix_start=0,
+                    suffix_buf=self.suffix_keys,
+                ),
+                SharedPrefixKV(
+                    self.prefix_values,
+                    suf_v,
+                    prefix_buf=self.prefix_values,
+                    prefix_start=0,
+                    suffix_buf=self.suffix_values,
+                ),
+            )
+        return (
+            mx.concatenate(
+                [mx.broadcast_to(self.prefix_keys, (b, *self.prefix_keys.shape[1:])), suf_k],
+                axis=2,
+            ),
+            mx.concatenate(
+                [mx.broadcast_to(self.prefix_values, (b, *self.prefix_values.shape[1:])), suf_v],
+                axis=2,
+            ),
+        )
+
+
+def _fork_cache_entry(
+    entry: Any,
+    batch_size: int,
+    eval_buf: list[mx.array],
+    *,
+    shared_prefix: bool = False,
+    min_saved_kv_tokens: int = SHARED_PREFIX_MIN_SAVED_KV_TOKENS,
+) -> Any:
     if entry is None:
         return None
     if isinstance(entry, CacheList):
         cloned = CacheList(
-            *(_fork_cache_entry(sub, batch_size, eval_buf) for sub in entry.caches)
+            *(
+                _fork_cache_entry(
+                    sub,
+                    batch_size,
+                    eval_buf,
+                    shared_prefix=shared_prefix,
+                    min_saved_kv_tokens=min_saved_kv_tokens,
+                )
+                for sub in entry.caches
+            )
         )
         return cloned
     if type(entry) is QSAKVCache:
@@ -2199,6 +2356,28 @@ def _fork_cache_entry(entry: Any, batch_size: int, eval_buf: list[mx.array]) -> 
         cloned.index_block_ratio = entry.index_block_ratio
         return cloned
     if type(entry) is BufferedRotatingKVCache:
+        if (
+            shared_prefix
+            and batch_size >= 2
+            and int(getattr(entry, "keep", 0) or 0) == 0
+            and entry.keys is not None
+            and entry.values is not None
+            and int(entry.offset) > 0
+        ):
+            ok, ov, valid_len, _, _ = entry.chronological_kv()
+            if ok is not None and ov is not None and valid_len > 0:
+                p_eff = min(valid_len, max(0, int(entry.max_size) - 1))
+                if p_eff > 0 and (batch_size - 1) * p_eff >= min_saved_kv_tokens:
+                    pk = mx.contiguous(ok[..., valid_len - p_eff : valid_len, :])
+                    pv = mx.contiguous(ov[..., valid_len - p_eff : valid_len, :])
+                    eval_buf.extend([pk, pv])
+                    return ForkedPrefixKVCache(
+                        pk,
+                        pv,
+                        batch_size=batch_size,
+                        offset=int(entry.offset),
+                        max_size=int(entry.max_size),
+                    )
         cloned = BufferedRotatingKVCache(
             max_size=entry.max_size,
             keep=entry.keep,
@@ -2217,6 +2396,28 @@ def _fork_cache_entry(entry: Any, batch_size: int, eval_buf: list[mx.array]) -> 
             cloned.rotated = entry.rotated
         return cloned
     if type(entry) is RotatingKVCache:
+        if (
+            shared_prefix
+            and batch_size >= 2
+            and int(getattr(entry, "keep", 0) or 0) == 0
+            and entry.keys is not None
+            and entry.values is not None
+            and int(entry.offset) > 0
+        ):
+            ok, ov, valid_len, _, _ = entry.chronological_kv()
+            if ok is not None and ov is not None and valid_len > 0:
+                p_eff = min(valid_len, max(0, int(entry.max_size) - 1))
+                if p_eff > 0 and (batch_size - 1) * p_eff >= min_saved_kv_tokens:
+                    pk = mx.contiguous(ok[..., valid_len - p_eff : valid_len, :])
+                    pv = mx.contiguous(ov[..., valid_len - p_eff : valid_len, :])
+                    eval_buf.extend([pk, pv])
+                    return ForkedPrefixKVCache(
+                        pk,
+                        pv,
+                        batch_size=batch_size,
+                        offset=int(entry.offset),
+                        max_size=int(entry.max_size),
+                    )
         cloned = RotatingKVCache(max_size=entry.max_size, keep=entry.keep)
         if entry.keys is not None:
             cloned.keys = _tile_batch_array(entry.keys, batch_size, axis=0)
@@ -2230,6 +2431,25 @@ def _fork_cache_entry(entry: Any, batch_size: int, eval_buf: list[mx.array]) -> 
             cloned.rotated = entry.rotated
         return cloned
     if type(entry) is KVCache:
+        if (
+            shared_prefix
+            and batch_size >= 2
+            and entry.keys is not None
+            and entry.values is not None
+            and int(entry.offset) > 0
+            and (batch_size - 1) * int(entry.offset) >= min_saved_kv_tokens
+        ):
+            off = int(entry.offset)
+            pk = mx.contiguous(entry.keys[..., :off, :])
+            pv = mx.contiguous(entry.values[..., :off, :])
+            eval_buf.extend([pk, pv])
+            return ForkedPrefixKVCache(
+                pk,
+                pv,
+                batch_size=batch_size,
+                offset=off,
+                max_size=None,
+            )
         cloned = KVCache()
         if entry.keys is not None:
             cloned.keys = _tile_batch_array(entry.keys, batch_size, axis=0)
@@ -2330,6 +2550,15 @@ def _select_cache_entry_rows(
             )
             eval_buf.append(entry.index_block_keys)
         return entry
+    if type(entry) is ForkedPrefixKVCache:
+        entry.batch_size = len(indices)
+        if entry.suffix_keys is not None:
+            entry.suffix_keys = _take_batch_array(entry.suffix_keys, idx_arr, axis=0)
+            eval_buf.append(entry.suffix_keys)
+        if entry.suffix_values is not None:
+            entry.suffix_values = _take_batch_array(entry.suffix_values, idx_arr, axis=0)
+            eval_buf.append(entry.suffix_values)
+        return entry
     if type(entry) in (BufferedRotatingKVCache, RotatingKVCache, KVCache):
         if entry.keys is not None:
             entry.keys = _take_batch_array(entry.keys, idx_arr, axis=0)
@@ -2401,6 +2630,8 @@ def fork_cache(
     batch_size: int,
     *,
     consume_donor: bool = False,
+    shared_prefix: bool = False,
+    min_saved_kv_tokens: int = SHARED_PREFIX_MIN_SAVED_KV_TOKENS,
 ) -> list[Any]:
     """Fork a singleton (``B=1``) prompt cache into a contiguous ``B=batch_size`` cache.
 
@@ -2408,14 +2639,23 @@ def fork_cache(
     memory. With ``consume_donor=True`` on a mutable sequence, drops each donor
     layer right after its forked tensors are materialized.
     """
+    from .kernels.prefix_sdpa import shared_prefix_sdpa_enabled
+
     b = int(batch_size)
     if b < 1:
         raise ValueError(f"fork_cache requires batch_size >= 1, got {batch_size!r}.")
+    use_shared = bool(shared_prefix and b >= 2 and shared_prefix_sdpa_enabled())
     is_mutable = isinstance(prompt_cache, MutableSequence)
     forked: list[Any] = []
     for idx, entry in enumerate(prompt_cache):
         eval_buf: list[mx.array] = []
-        cloned = _fork_cache_entry(entry, b, eval_buf)
+        cloned = _fork_cache_entry(
+            entry,
+            b,
+            eval_buf,
+            shared_prefix=use_shared,
+            min_saved_kv_tokens=int(min_saved_kv_tokens),
+        )
         if eval_buf:
             mx.eval(*eval_buf)
         forked.append(cloned)
@@ -2428,10 +2668,12 @@ __all__ = [
     "ArraysCache",
     "BufferedRotatingKVCache",
     "CacheList",
+    "ForkedPrefixKVCache",
     "KVCache",
     "QSAKVCache",
     "QuantizedKVCache",
     "RotatingKVCache",
+    "SHARED_PREFIX_MIN_SAVED_KV_TOKENS",
     "SpeculativeCacheTransaction",
     "_BaseCache",
     "_RotatingCacheTransaction",

@@ -69,6 +69,11 @@ def kv_sequence_length(keys: Any) -> int:
         return int(keys.shape[-2])
     if type(keys) in (tuple, list):
         return int(keys[0].shape[-2])
+    from .kernels.prefix_sdpa import SharedPrefixKV
+
+    if isinstance(keys, SharedPrefixKV):
+        suf_len = int(keys.suffix.shape[-2]) if keys.suffix is not None else 0
+        return int(keys.prefix.shape[-2]) + suf_len
     # Duck-typed TurboQuant state tuple/NamedTuple.
     for attr in ("packed", "codes", "keys", "q"):
         part = getattr(keys, attr, None)
@@ -225,6 +230,14 @@ def scaled_dot_product_attention(
     window_size: Optional[int] = None,
 ) -> mx.array:
     """Unified SDPA supporting native ``window_size``, ``sinks``, uniform KV quant, and TurboQuant."""
+    if type(keys) is not mx.array and type(values) is not mx.array:
+        from .kernels.prefix_sdpa import SharedPrefixKV, shared_prefix_cascade_attention
+
+        if isinstance(keys, SharedPrefixKV) and isinstance(values, SharedPrefixKV):
+            return shared_prefix_cascade_attention(
+                queries, keys, values, scale=scale, sinks=sinks
+            )
+
     # Duck-typed TurboQuant cache dispatch.
     if cache is not None and callable(getattr(cache, "decode_attention", None)):
         if sinks is not None and not _sdpa_sink_prefill_compatible(

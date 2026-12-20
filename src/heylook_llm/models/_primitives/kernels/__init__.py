@@ -48,6 +48,15 @@ from .moe_kernels import (
     qwen4_moe_fused_enabled,
     run_fused_qwen4_moe,
 )
+from .prefix_sdpa import (
+    ENV_SHARED_PREFIX_SDPA,
+    SharedPrefixKV,
+    merge_prefix_suffix_lse,
+    shared_prefix_cascade_attention,
+    shared_prefix_sdpa_enabled,
+    shared_prefix_sdpa_lse,
+    suffix_sdpa_lse,
+)
 
 __all__ = [
     "DENSE_PREFILL_GPU_GENERATIONS",
@@ -56,6 +65,7 @@ __all__ = [
     "DENSE_PREFILL_MIN_ROWS",
     "DensePrefillQuantizedLinear",
     "ENV_DENSE_PREFILL",
+    "ENV_SHARED_PREFIX_SDPA",
     "ENV_VERIFY_PAD4",
     "FusedHCDownInject",
     "FusedQuantizedLinears",
@@ -71,6 +81,7 @@ __all__ = [
     "QWEN4_HC_ROWS_ATTR",
     "QWEN4_SDPA_DTYPE_ATTR",
     "QWEN4_SDPA_ROWS_ATTR",
+    "SharedPrefixKV",
     "WINDOW_MAX_ROWS",
     "adopt_dense_prefill_linears",
     "bind_native_qwen4_moe_fused",
@@ -78,6 +89,7 @@ __all__ = [
     "dense_prefill_enabled",
     "fuse_quantized_linears",
     "get_qwen4_moe_plan",
+    "merge_prefix_suffix_lse",
     "qwen4_dense_sdpa_exact_rows",
     "qwen4_hc_exact_rows",
     "qwen4_hc_fused_exact_rows",
@@ -88,5 +100,9 @@ __all__ = [
     "quantized_head_logits",
     "quantized_linear_matmul",
     "run_fused_qwen4_moe",
+    "shared_prefix_cascade_attention",
+    "shared_prefix_sdpa_enabled",
+    "shared_prefix_sdpa_lse",
+    "suffix_sdpa_lse",
     "verified_one_expert_view",
 ]

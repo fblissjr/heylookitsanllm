@@ -360,8 +360,7 @@ class MLXProvider(BaseProvider):
         branch_overrides: list[dict[str, Any]] | tuple[dict[str, Any], ...],
         abort_event: Optional[AbortEvent] = None,
     ) -> Generator:
-        from .common.branch_runner import BranchArmConfig
-        from ..samplers import GLOBAL_SAMPLER_FLOOR
+        from .common.branch_runner import build_branch_arm_configs
 
         if self.embedding:
             raise InvalidGenerationRequest(
@@ -397,69 +396,7 @@ class MLXProvider(BaseProvider):
                         raise InvalidGenerationRequest(
                             "Shared-prefix branch generation does not support layer_contrast > 0."
                         )
-                    arms: list[BranchArmConfig] = []
-                    base_enable_think = bool(effective_request.get("enable_thinking"))
-                    base_budget = effective_request.get("thinking_budget_tokens")
-                    base_loop_guard = effective_request.get("thinking_loop_guard")
-                    for idx, raw_ov in enumerate(branch_overrides):
-                        ov = {k: v for k, v in (raw_ov or {}).items() if v is not None}
-                        merged = {**effective_request, **ov}
-                        raw_stops = merged.get("stop_sequences") or ()
-                        arms.append(
-                            BranchArmConfig(
-                                branch_index=idx,
-                                max_tokens=int(
-                                    merged.get("max_tokens", GLOBAL_SAMPLER_FLOOR["max_tokens"])
-                                ),
-                                temperature=float(
-                                    merged.get("temperature", GLOBAL_SAMPLER_FLOOR["temperature"])
-                                ),
-                                top_p=float(merged.get("top_p", GLOBAL_SAMPLER_FLOOR["top_p"])),
-                                top_k=int(merged.get("top_k", GLOBAL_SAMPLER_FLOOR["top_k"])),
-                                min_p=float(merged.get("min_p", GLOBAL_SAMPLER_FLOOR["min_p"])),
-                                top_n_sigma=float(
-                                    merged.get("top_n_sigma", GLOBAL_SAMPLER_FLOOR["top_n_sigma"])
-                                ),
-                                xtc_probability=float(
-                                    merged.get(
-                                        "xtc_probability", GLOBAL_SAMPLER_FLOOR["xtc_probability"]
-                                    )
-                                ),
-                                xtc_threshold=float(
-                                    merged.get(
-                                        "xtc_threshold", GLOBAL_SAMPLER_FLOOR["xtc_threshold"]
-                                    )
-                                ),
-                                repetition_penalty=float(
-                                    merged.get(
-                                        "repetition_penalty",
-                                        GLOBAL_SAMPLER_FLOOR["repetition_penalty"],
-                                    )
-                                ),
-                                repetition_context_size=int(
-                                    merged.get("repetition_context_size") or 20
-                                ),
-                                presence_penalty=float(
-                                    merged.get(
-                                        "presence_penalty",
-                                        GLOBAL_SAMPLER_FLOOR["presence_penalty"],
-                                    )
-                                ),
-                                seed=int(ov["seed"])
-                                if "seed" in ov
-                                else (
-                                    int(merged["seed"])
-                                    if merged.get("seed") is not None
-                                    else None
-                                ),
-                                stop_sequences=tuple(str(s) for s in raw_stops),
-                                thinking_budget_tokens=int(base_budget)
-                                if base_budget is not None
-                                else None,
-                                thinking_loop_guard=base_loop_guard,
-                                enable_thinking=base_enable_think,
-                            )
-                        )
+                    arms = build_branch_arm_configs(effective_request, branch_overrides)
                     strategy = (
                         self._strategies["vision"]
                         if (self.is_vlm and (has_images or has_videos))

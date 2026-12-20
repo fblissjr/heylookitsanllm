@@ -28,6 +28,7 @@ from .._primitives.attention import (
 )
 from .._primitives.caches import (
     BufferedRotatingKVCache,
+    ForkedPrefixKVCache,
     KVCache,
     RotatingKVCache,
     create_attention_mask,
@@ -600,7 +601,7 @@ class Gemma4TextModel(nn.Module):
             if lt not in mask:
                 if lt == "full_attention":
                     # HF modeling_gemma4.py: full_attention stays strictly causal even on vision prompts.
-                    if c is None or isinstance(c, KVCache):
+                    if c is None or isinstance(c, KVCache) or (isinstance(c, ForkedPrefixKVCache) and n == 1):
                         m: Any = None if n == 1 else "causal"
                     else:
                         return_array = getattr(c, "left_padding", None) is not None
@@ -617,7 +618,10 @@ class Gemma4TextModel(nn.Module):
                         and c.keep == 0
                     )
                     unpadded_b1 = (not use_bidirectional_vision) and (
-                        c is None or is_buf or is_plain
+                        c is None
+                        or is_buf
+                        or is_plain
+                        or (isinstance(c, ForkedPrefixKVCache) and n == 1)
                     )
                     can_native_win = (
                         native_window_sdpa

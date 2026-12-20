@@ -2,6 +2,7 @@
 // Reuses /js/streaming.js, /js/api.js, and /js/image-prep.js directly.
 
 import { request, requestId } from '../../js/api.js';
+import { PARAM_META } from '../../js/settings.js';
 import { streamMessageBranches, streamMessages } from '../../js/streaming.js';
 import { prepareImage, createThumbnailBlob, blobToBase64 } from '../../js/image-prep.js';
 import { releaseCanvas } from '../../js/utils.js';
@@ -224,18 +225,9 @@ const _BRANCH_PREFIX_KEYS = Object.freeze([
 ]);
 
 const _BRANCH_ARM_KEYS = Object.freeze([
-  'max_tokens',
-  'temperature',
-  'top_p',
-  'top_k',
-  'min_p',
-  'top_n_sigma',
-  'xtc_probability',
-  'xtc_threshold',
-  'repetition_penalty',
-  'repetition_context_size',
-  'presence_penalty',
-  'seed',
+  ...Object.entries(PARAM_META)
+    .filter(([k, m]) => m.section !== 'thinking' && k !== 'layer_contrast')
+    .map(([k]) => k),
   'stop_sequences',
 ]);
 

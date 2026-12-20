@@ -552,3 +552,188 @@ def test_branch_runner_seeded_parity_early_eos_compaction_and_warm_cache():
             )
         )
     assert branch_runner.MAX_BRANCH_BATCH == 8
+
+
+def _dense_ref_attention(q, k_pre, v_pre, k_suf, v_suf, scale, sinks=None):
+    import mlx.core as mx
+
+    b, hq, q_len, d = (int(x) for x in q.shape)
+    hkv = int(k_pre.shape[1])
+    gqa = hq // hkv
+    k_all = mx.broadcast_to(k_pre, (b, hkv, int(k_pre.shape[2]), d))
+    v_all = mx.broadcast_to(v_pre, (b, hkv, int(v_pre.shape[2]), d))
+    if k_suf is not None and int(k_suf.shape[2]) > 0:
+        k_all = mx.concatenate([k_all, k_suf], axis=2)
+        v_all = mx.concatenate([v_all, v_suf], axis=2)
+    q_f = q.astype(mx.float32).reshape(b, hkv, gqa, q_len, d) * float(scale)
+    k_f = k_all.astype(mx.float32).reshape(b, hkv, 1, int(k_all.shape[2]), d)
+    v_f = v_all.astype(mx.float32).reshape(b, hkv, 1, int(v_all.shape[2]), d)
+    scores = mx.matmul(q_f, mx.swapaxes(k_f, -1, -2)).reshape(b, hq, q_len, int(k_all.shape[2]))
+    if sinks is not None:
+        s_col = mx.broadcast_to(sinks.astype(mx.float32)[None, :, None, None], (b, hq, q_len, 1))
+        scores_ext = mx.concatenate([scores, s_col], axis=-1)
+        lse = mx.logsumexp(scores_ext, axis=-1, keepdims=True)
+    else:
+        lse = mx.logsumexp(scores, axis=-1, keepdims=True)
+    w = mx.exp(scores - lse).reshape(b, hkv, gqa, q_len, int(k_all.shape[2]))
+    return mx.matmul(w, v_f).reshape(b, hq, q_len, d)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "d,b,hkv,gqa,l_pre,l_suf,use_sinks",
+    [
+        (64, 2, 2, 4, 97, 0, False),
+        (128, 4, 2, 2, 130, 7, False),
+        (256, 8, 4, 2, 200, 12, True),
+        (512, 8, 2, 2, 160, 5, False),
+        (128, 16, 1, 8, 65, 3, True),
+        (64, 4, 2, 1, 1, 0, True),
+    ],
+)
+def test_shared_prefix_sdpa_lse_metal_and_fallback_parity(
+    d: int, b: int, hkv: int, gqa: int, l_pre: int, l_suf: int, use_sinks: bool, monkeypatch
+):
+    mx = require_metal("Metal required")
+    from heylook_llm.models._primitives.kernels.prefix_sdpa import (
+        SharedPrefixKV,
+        merge_prefix_suffix_lse,
+        shared_prefix_cascade_attention,
+        shared_prefix_sdpa_lse,
+        suffix_sdpa_lse,
+    )
+
+    mx.random.seed(123 + d + b)
+    hq = hkv * gqa
+    scale = d ** -0.5
+    q = mx.random.normal((b, hq, 1, d)).astype(mx.float32)
+    k_pre = mx.random.normal((1, hkv, l_pre, d)).astype(mx.float32)
+    v_pre = mx.random.normal((1, hkv, l_pre, d)).astype(mx.float32)
+    k_suf = mx.random.normal((b, hkv, l_suf, d)).astype(mx.float32) if l_suf > 0 else None
+    v_suf = mx.random.normal((b, hkv, l_suf, d)).astype(mx.float32) if l_suf > 0 else None
+    sinks = mx.random.normal((hq,)).astype(mx.float32) if use_sinks else None
+
+    ref = _dense_ref_attention(q, k_pre, v_pre, k_suf, v_suf, scale, sinks=sinks)
+
+    monkeypatch.setenv("HEYLOOK_SHARED_PREFIX_SDPA", "1")
+    got_metal = shared_prefix_cascade_attention(
+        q, SharedPrefixKV(k_pre, k_suf), SharedPrefixKV(v_pre, v_suf), scale=scale, sinks=sinks
+    )
+    assert float(mx.max(mx.abs(got_metal - ref)).item()) < 1e-4
+
+    # Direct shared_prefix_sdpa_lse + suffix_sdpa_lse + merge_prefix_suffix_lse path.
+    o_pre, lse_pre = shared_prefix_sdpa_lse(q, k_pre, v_pre, scale=scale)
+    o_suf, lse_suf = suffix_sdpa_lse(q, k_suf, v_suf, scale=scale, sinks=sinks)
+    got_split = merge_prefix_suffix_lse(o_pre, lse_pre, o_suf, lse_suf, out_dtype=mx.float32)
+    assert float(mx.max(mx.abs(got_split - ref)).item()) < 1e-4
+
+    # Zero-copy backing descriptor path with non-zero prefix_start and padded suffix_buf.
+    pre_pad = 13
+    kp_buf = mx.concatenate([mx.zeros((1, hkv, pre_pad, d)), k_pre], axis=2)
+    vp_buf = mx.concatenate([mx.zeros((1, hkv, pre_pad, d)), v_pre], axis=2)
+    if l_suf > 0 and k_suf is not None and v_suf is not None:
+        ks_buf = mx.concatenate([k_suf, mx.zeros((b, hkv, 64, d))], axis=2)
+        vs_buf = mx.concatenate([v_suf, mx.zeros((b, hkv, 64, d))], axis=2)
+    else:
+        ks_buf, vs_buf = None, None
+    got_zc = shared_prefix_cascade_attention(
+        q,
+        SharedPrefixKV(k_pre, k_suf, prefix_buf=kp_buf, prefix_start=pre_pad, suffix_buf=ks_buf),
+        SharedPrefixKV(v_pre, v_suf, prefix_buf=vp_buf, prefix_start=pre_pad, suffix_buf=vs_buf),
+        scale=scale,
+        sinks=sinks,
+    )
+    assert float(mx.max(mx.abs(got_zc - ref)).item()) < 1e-4
+
+    monkeypatch.setenv("HEYLOOK_SHARED_PREFIX_SDPA", "0")
+    got_fb = shared_prefix_cascade_attention(
+        q, SharedPrefixKV(k_pre, k_suf), SharedPrefixKV(v_pre, v_suf), scale=scale, sinks=sinks
+    )
+    assert float(mx.max(mx.abs(got_fb - ref)).item()) < 1e-4
+
+    # BF16 and FP16 parity checks on the 2-kernel Metal path.
+    monkeypatch.setenv("HEYLOOK_SHARED_PREFIX_SDPA", "1")
+    for dt, tol in ((mx.bfloat16, 2e-2), (mx.float16, 1e-2)):
+        q_d = q.astype(dt)
+        kp_d, vp_d = k_pre.astype(dt), v_pre.astype(dt)
+        ks_d = k_suf.astype(dt) if k_suf is not None else None
+        vs_d = v_suf.astype(dt) if v_suf is not None else None
+        got_d = shared_prefix_cascade_attention(
+            q_d, SharedPrefixKV(kp_d, ks_d), SharedPrefixKV(vp_d, vs_d), scale=scale, sinks=sinks
+        )
+        ref_d = _dense_ref_attention(q_d, kp_d, vp_d, ks_d, vs_d, scale, sinks=sinks).astype(dt)
+        assert float(mx.max(mx.abs(got_d.astype(mx.float32) - ref_d.astype(mx.float32))).item()) < tol
+
+
+@pytest.mark.unit
+def test_forked_prefix_kv_cache_swa_rollover_compaction_and_gemma4_parity():
+    mx = require_metal("Metal required")
+    from heylook_llm.models._primitives.caches import (
+        ForkedPrefixKVCache,
+        KVCache,
+        RotatingKVCache,
+        fork_cache,
+        select_cache_rows,
+    )
+    from heylook_llm.models._primitives.kernels.prefix_sdpa import SharedPrefixKV
+    from heylook_llm.models.gemma4 import Gemma4LanguageModel, Gemma4TextConfig
+
+    # SWA rollover: max_size=4, prefix=3 -> drops prefix cleanly once suffix_len reaches 4.
+    rot = RotatingKVCache(max_size=4, keep=0)
+    rot.update_and_fetch(mx.ones((1, 2, 3, 64)), mx.full((1, 2, 3, 64), 2.0))
+    forked_rot = fork_cache([rot], 4, shared_prefix=True, min_saved_kv_tokens=1)
+    assert isinstance(forked_rot[0], ForkedPrefixKVCache)
+    for step in range(3):
+        fk, _ = forked_rot[0].update_and_fetch(
+            mx.full((4, 2, 1, 64), float(step + 3)), mx.zeros((4, 2, 1, 64))
+        )
+        assert isinstance(fk, SharedPrefixKV)
+        assert int(fk.prefix.shape[2]) == 4 - (step + 1)
+    forked_rot = select_cache_rows(forked_rot, [1, 3])
+    assert forked_rot[0].batch_size == 2
+    fk_drop, _ = forked_rot[0].update_and_fetch(mx.ones((2, 2, 1, 64)), mx.ones((2, 2, 1, 64)))
+    assert isinstance(fk_drop, mx.array)
+    assert forked_rot[0].prefix_keys is None
+    assert int(fk_drop.shape[2]) == 4
+
+    # Gemma 4 multi-layer shared_kv parity: ForkedPrefixKVCache vs tiled KVCache.
+    cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        global_head_dim=64,
+        sliding_window=8,
+        layer_types=["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        num_kv_shared_layers=2,
+        max_position_embeddings=256,
+    )
+    model = Gemma4LanguageModel(cfg)
+    mx.eval(model.parameters())
+    model.eval()
+
+    prompt = mx.array([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], dtype=mx.int32)
+    c_tiled = model.make_cache()
+    model(prompt, cache=c_tiled, logits_to_keep=1)
+    c_shared = model.make_cache()
+    model(prompt, cache=c_shared, logits_to_keep=1)
+
+    t_cache = fork_cache(c_tiled, 4, shared_prefix=False)
+    s_cache = fork_cache(c_shared, 4, shared_prefix=True, min_saved_kv_tokens=1)
+    assert any(isinstance(x, ForkedPrefixKVCache) for x in s_cache)
+
+    step_toks = mx.array([[11], [12], [13], [14]], dtype=mx.int32)
+    for _ in range(3):
+        out_t = model(step_toks, cache=t_cache, logits_to_keep=1).logits
+        out_s = model(step_toks, cache=s_cache, logits_to_keep=1).logits
+        diff = float(mx.max(mx.abs(out_t.astype(mx.float32) - out_s.astype(mx.float32))).item())
+        assert diff < 1e-2, f"Gemma 4 ForkedPrefixKVCache parity drift: {diff}"
+
+    # Verify global KVCache respects min_saved_kv_tokens gating.
+    kv = KVCache()
+    kv.update_and_fetch(mx.ones((1, 2, 4, 64)), mx.ones((1, 2, 4, 64)))
+    assert isinstance(fork_cache([kv], 2, shared_prefix=True, min_saved_kv_tokens=100)[0], KVCache)
+    assert isinstance(fork_cache([kv], 2, shared_prefix=True, min_saved_kv_tokens=4)[0], ForkedPrefixKVCache)

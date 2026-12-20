@@ -654,7 +654,7 @@ class VLMVisionStrategy:
             splice_protected_vlm_inputs,
             tokenize_protected_prompt,
         )
-        from .video_input import extract_video_parts, prepare_video_inputs
+        from .video_input import prepare_video_inputs
 
         raw_source_messages = request.messages[:-1] if resume is not None else request.messages
         source_messages, protected_spans = protect_messages_special_tokens(
@@ -885,8 +885,9 @@ class VLMVisionStrategy:
         abort_event: AbortEvent | None = None,
     ) -> Generator:
         from . import branch_runner
-        from .video_input import extract_video_parts, prepare_video_inputs
+        from .video_input import prepare_video_inputs
         from .vlm_inputs import (
+            extract_video_parts,
             protect_messages_special_tokens,
             splice_protected_vlm_inputs,
             tokenize_protected_prompt,
