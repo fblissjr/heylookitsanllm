@@ -312,6 +312,76 @@ class TestNativeRoPEAndFusedLinears:
         mx.eval(y_q, y_f)
         assert y_q.shape == y_f.shape == (1, 1, 2, 1, 32)
 
+    def test_dense_prefill_dispatch_parity_and_offswitch(self, monkeypatch):
+        """Wide inputs dequantize + GEMM to qmm's bf16 rounding; decode rows and the off-switch never do."""
+        from heylook_llm.models._primitives.kernels import linear_kernels as lk
+
+        # This file's fixture drops mlx submodules a test imported, so a fresh
+        # ``import mlx.nn`` here can be a second copy with its own classes;
+        # build through the module objects linear_kernels holds.
+        mx, nn = lk.mx, lk.nn
+
+        monkeypatch.setattr(lk, "apple_gpu_generation", lambda: 14)
+        calls = {"n": 0}
+        real_dequantize = mx.dequantize
+
+        def counting_dequantize(*args, **kwargs):
+            calls["n"] += 1
+            return real_dequantize(*args, **kwargs)
+
+        monkeypatch.setattr(lk.mx, "dequantize", counting_dequantize)
+        mx.random.seed(21)
+        min_rows = lk.DENSE_PREFILL_MIN_ROWS
+        for bits, gs in ((8, 64), (4, 32)):
+            box = nn.Module()
+            box.a = nn.Linear(512, 1024, bias=False)
+            box.b = nn.Linear(512, 256, bias=True)
+            box.a.update({"weight": (mx.random.normal((1024, 512)) * 0.05).astype(mx.bfloat16)})
+            box.b.update({"weight": (mx.random.normal((256, 512)) * 0.05).astype(mx.bfloat16)})
+            box.b.update({"bias": mx.random.normal((256,)).astype(mx.bfloat16)})
+            nn.quantize(box, group_size=gs, bits=bits)
+            assert lk.adopt_dense_prefill_linears(box) == 2
+            assert type(box.a) is lk.DensePrefillQuantizedLinear
+            # The Qwen4 MoE fused plan still accepts a re-classed shared-expert projection.
+            from heylook_llm.models._primitives.kernels import moe_kernels
+
+            assert moe_kernels._quantized_ok(box.a, switch=False)
+
+            for rows, dense in ((1, False), (5, False), (min_rows - 1, False), (min_rows, True)):
+                x = mx.random.normal((1, rows, 512)).astype(mx.bfloat16)
+                for mod in (box.a, box.b):
+                    ref = mx.quantized_matmul(
+                        x, mod.weight, mod.scales, mod.biases,
+                        transpose=True, group_size=gs, bits=bits,
+                    )
+                    if "bias" in mod:
+                        ref = ref + mod.bias
+                    before = calls["n"]
+                    got = mod(x)
+                    mx.eval(ref, got)
+                    assert (calls["n"] > before) is dense, (bits, rows)
+                    # One bf16 ulp at the output magnitude: same values, maybe another tiling.
+                    tol = float(mx.abs(ref).max()) * 2.0**-7
+                    assert float(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32)).max()) <= tol
+
+            fused = lk.fuse_quantized_linears((box.a, box.a), rebind_slices=False)
+            assert fused is not None
+            before = calls["n"]
+            mx.eval(fused.project_raw(mx.random.normal((1, min_rows, 512)).astype(mx.bfloat16)))
+            assert calls["n"] == before + 1
+
+            # The off-switch, and an M3-class GPU, keep wide inputs on qmm.
+            wide = mx.random.normal((1, min_rows * 2, 512)).astype(mx.bfloat16)
+            monkeypatch.setenv(lk.ENV_DENSE_PREFILL, "0")
+            before = calls["n"]
+            mx.eval(box.a(wide))
+            assert calls["n"] == before
+            monkeypatch.delenv(lk.ENV_DENSE_PREFILL)
+            monkeypatch.setattr(lk, "apple_gpu_generation", lambda: 15)
+            mx.eval(box.a(wide))
+            assert calls["n"] == before
+            monkeypatch.setattr(lk, "apple_gpu_generation", lambda: 14)
+
 
 @pytest.mark.unit
 class TestNativeMTPDraftAndSpeculativeOps:

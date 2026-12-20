@@ -7,15 +7,128 @@ Qwen 4, and Muse-Glimmer native models and runtime shims.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any, Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..capabilities import apple_gpu_generation
+
 MIN_QMV_OUT_ROWS = 32768
 MIN_VERIFY_T = 2
 MAX_VERIFY_T = 8
+
+# Dense prefill: an affine-quantized projection over at least this many rows
+# dequantizes its weight and runs MLX's dense GEMM instead of
+# ``quantized_matmul``. On M1/M2-class GPUs the dense GEMM outruns ``qmm`` on
+# wide projections from about this row count, while a weight's one-off
+# dequantize stays small next to a prefill chunk. omlx measured the same route
+# slower than ``qmm`` on an M3-class GPU (coderef/omlx commit 6d4b7d53), so it is
+# limited to the generations where it was measured to win. Both paths
+# accumulate in fp32 over the same dequantized values, so they agree to bf16
+# rounding (bit-identical on the gemma-4 31B prefill shapes; a different GEMM
+# tiling can move the last bit elsewhere). Decode and speculative verify rows
+# never reach it. Measurement record: ``internal/log/log_2026-12-20.md``.
+DENSE_PREFILL_MIN_ROWS = 512
+DENSE_PREFILL_GPU_GENERATIONS = frozenset({13, 14})
+ENV_DENSE_PREFILL = "HEYLOOK_DENSE_PREFILL"
+_ENV_OFF_VALUES = frozenset({"0", "off", "false", "no"})
+
+
+def dense_prefill_enabled() -> bool:
+    """True on M1/M2-class GPUs unless ``HEYLOOK_DENSE_PREFILL`` is off.
+
+    M3 and later keep ``quantized_matmul``: the dense route lost there in
+    omlx's measurement, and M5+ has its own ``qmm_nax`` kernels.
+    """
+    if os.environ.get(ENV_DENSE_PREFILL, "1").strip().lower() in _ENV_OFF_VALUES:
+        return False
+    return apple_gpu_generation() in DENSE_PREFILL_GPU_GENERATIONS
+
+
+def quantized_linear_matmul(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: Optional[mx.array],
+    *,
+    group_size: int,
+    bits: int,
+    mode: str,
+) -> mx.array:
+    """``x @ W.T`` for a quantized ``W``, taking dense prefill on wide inputs.
+
+    Rows below ``DENSE_PREFILL_MIN_ROWS``, non-affine modes, and inputs whose
+    dtype differs from the scales (a mixed-dtype GEMM would promote to fp32)
+    stay on ``quantized_matmul`` unchanged.
+    """
+    if (
+        x.ndim >= 2
+        and x.size >= DENSE_PREFILL_MIN_ROWS * x.shape[-1]
+        and mode == "affine"
+        and x.dtype == scales.dtype
+        and dense_prefill_enabled()
+    ):
+        # ``depends`` ties the dequantize to this call's input, so the graph
+        # cannot schedule every layer's dense weight ahead of the activations.
+        w = mx.dequantize(
+            mx.depends(weight, x), scales, biases,
+            group_size=group_size, bits=bits, mode=mode,
+        )
+        return x @ w.T
+    return mx.quantized_matmul(
+        x,
+        weight,
+        scales=scales,
+        biases=biases,
+        transpose=True,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+    )
+
+
+class DensePrefillQuantizedLinear(nn.QuantizedLinear):
+    """``nn.QuantizedLinear`` whose wide (prefill) calls take ``quantized_linear_matmul``.
+
+    Decode and verify calls cost one row check, then run the upstream ``__call__``.
+    """
+
+    def __call__(self, x: mx.array) -> mx.array:
+        if (
+            x.ndim < 2
+            or x.size < DENSE_PREFILL_MIN_ROWS * x.shape[-1]
+            or self.mode != "affine"
+        ):
+            return super().__call__(x)
+        y = quantized_linear_matmul(
+            x,
+            self["weight"],
+            self["scales"],
+            self.get("biases"),
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        )
+        if "bias" in self:
+            y = y + self["bias"]
+        return y
+
+
+def adopt_dense_prefill_linears(model: nn.Module) -> int:
+    """Re-class every plain ``nn.QuantizedLinear`` under ``model``; returns how many.
+
+    Only the exact class is adopted: subclasses (LoRA wrappers, scaled or
+    sharded variants) keep their own ``__call__``.
+    """
+    adopted = 0
+    for _, module in model.named_modules():
+        if type(module) is nn.QuantizedLinear:
+            module.__class__ = DensePrefillQuantizedLinear
+            adopted += 1
+    return adopted
 
 
 def _has_additive_bias(mod: Any) -> bool:
@@ -104,12 +217,11 @@ class FusedQuantizedLinears:
                 mode=self.mode,
             )
             return out[:, :t, :]
-        return mx.quantized_matmul(
+        return quantized_linear_matmul(
             x,
             self.weight,
-            scales=self.scales,
-            biases=self.biases,
-            transpose=True,
+            self.scales,
+            self.biases,
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,

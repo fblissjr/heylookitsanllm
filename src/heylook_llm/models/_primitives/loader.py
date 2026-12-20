@@ -12,6 +12,8 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from .kernels.linear_kernels import adopt_dense_prefill_linears
+
 _MULTIMODAL_MODULES = (
     "vision",
     "aligner",
@@ -270,6 +272,7 @@ def install_model_weights(
             mode=mode,
             class_predicate=_class_predicate,
         )
+        adopt_dense_prefill_linears(model)
 
     if declared_keys is not None:
         drop_modules_without_weights(model, weights, declared_keys)

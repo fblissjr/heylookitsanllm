@@ -16,7 +16,7 @@ import mlx.nn as nn
 from ..capabilities import env_enabled
 from ..moe import QuantizedSwitchLinear as NativeQuantizedSwitchLinear
 from ..moe import SwiGLU as NativeSwiGLU
-from .linear_kernels import verified_one_expert_view
+from .linear_kernels import DensePrefillQuantizedLinear, verified_one_expert_view
 
 logger = logging.getLogger(__name__)
 
@@ -766,7 +766,9 @@ def _quantized_ok(layer: Any, *, switch: bool) -> bool:
     if switch:
         if not _is_quantized_switch(layer):
             return False
-    elif type(layer) is not nn.QuantizedLinear:
+    # The loader re-classes plain quantized projections for dense prefill;
+    # both classes hold the same buffers and decode path.
+    elif type(layer) not in (nn.QuantizedLinear, DensePrefillQuantizedLinear):
         return False
     return (
         getattr(layer, "bits", None) in _BITS

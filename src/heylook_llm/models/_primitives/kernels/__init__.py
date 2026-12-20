@@ -22,12 +22,17 @@ from .hc_verify import (
     qwen4_qsa_attentions,
 )
 from .linear_kernels import (
+    DENSE_PREFILL_MIN_ROWS,
     MAX_VERIFY_T,
     MIN_QMV_OUT_ROWS,
     MIN_VERIFY_T,
+    DensePrefillQuantizedLinear,
     FusedQuantizedLinears,
+    adopt_dense_prefill_linears,
+    dense_prefill_enabled,
     fuse_quantized_linears,
     quantized_head_logits,
+    quantized_linear_matmul,
     verified_one_expert_view,
 )
 from .moe_kernels import (
@@ -40,6 +45,8 @@ from .moe_kernels import (
 )
 
 __all__ = [
+    "DENSE_PREFILL_MIN_ROWS",
+    "DensePrefillQuantizedLinear",
     "FusedHCDownInject",
     "FusedQuantizedLinears",
     "MAX_VERIFY_T",
@@ -55,8 +62,10 @@ __all__ = [
     "QWEN4_SDPA_DTYPE_ATTR",
     "QWEN4_SDPA_ROWS_ATTR",
     "WINDOW_MAX_ROWS",
+    "adopt_dense_prefill_linears",
     "bind_native_qwen4_moe_fused",
     "build_fused_hc_down_inject",
+    "dense_prefill_enabled",
     "fuse_quantized_linears",
     "get_qwen4_moe_plan",
     "qwen4_dense_sdpa_exact_rows",
@@ -67,6 +76,7 @@ __all__ = [
     "qwen4_moe_fused_enabled",
     "qwen4_qsa_attentions",
     "quantized_head_logits",
+    "quantized_linear_matmul",
     "run_fused_qwen4_moe",
     "verified_one_expert_view",
 ]

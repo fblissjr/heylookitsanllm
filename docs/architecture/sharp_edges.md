@@ -48,6 +48,7 @@ to it, so the headings stay stable as anchors.
   [reasoning parsers](#reasoning-parsers),
   [template ladders](#template-ladders), [latency checks](#streaming-latency-checks),
   [MTP rejection sampling and rotating cache](#mtp-rejection-sampling-and-rotating-cache),
+  [dense prefill](#dense-prefill-for-quantized-projections-v20536),
   [Qwen4 verify](#qwen4-hyper-connection-verify),
   [MLX activation & CoT steering hooks (retired)](#mlx-activation--cot-steering-hooks-retired),
   [counted gated work](#gated-work-outside-generate-is-counted-too-v20391)
@@ -2464,6 +2465,37 @@ starting and once by ordinary desktop GPU load (WindowServer, an IDE window)
 over the 5% bar, and in both the flagged round was no slower than the clean
 one. A drafted A/B on this machine needs the displays idle as well as no other
 server. Records: `CURRENT.md` verification rows for v2.0.398 to v2.0.402.
+
+### Dense prefill for quantized projections (v2.0.536)
+
+On an M2-class GPU, MLX's quantized `qmm` is slower than its dense bf16
+GEMM once a projection sees a few hundred rows, and dequantizing the weight
+first costs little next to a prefill chunk. Every MLX model prefilled through
+`qmm` regardless, because `nn.QuantizedLinear.__call__` has one path for every
+row count. `linear_kernels.quantized_linear_matmul` now splits on
+`DENSE_PREFILL_MIN_ROWS`; decode and verify rows stay on `quantized_matmul`,
+where the dense path is several times slower.
+
+Three things are easy to get wrong here. The two paths are not always
+bit-identical: they were on every gemma-4 31B prefill shape, but on smaller
+shapes a different GEMM tiling moves the last bf16 bit, so the unit test holds
+them to one bf16 ulp, not to equality. The loader re-classes plain
+`nn.QuantizedLinear` modules in place, so an exact-type check
+(`type(m) is nn.QuantizedLinear`) stops matching anything after load. One
+already existed: `moe_kernels._quantized_ok` required that exact type for the
+Qwen4 shared-expert projections, and would have turned the fused MoE decode
+kernel off without a word; it now accepts both classes, and the dense-prefill
+unit test pins that. And `tests/unit/test_stage3_native_substrate.py`'s autouse
+fixture pops every `mlx.*` submodule a test imported, so a later test's
+`import mlx.nn` there is a second module with its own classes while
+already-imported heylook modules still hold the first: the new test builds its
+modules through `linear_kernels.nn` for that reason.
+
+It runs only on M1/M2-class GPUs. omlx, which ships the same route for one
+Gemma 3 checkpoint, measured it slower than `qmm` on an M3-class GPU (coderef/omlx
+commit 6d4b7d53), and M5+ has dedicated `qmm_nax` kernels; a later generation
+joins `DENSE_PREFILL_GPU_GENERATIONS` only after a `perf_ab` run on one. Records: `internal/log/log_2026-12-20.md`
+and `data/perf/ab_gemma-4-31B-it-8bit_dense_prefill_20261220.json`.
 
 ## Repo conventions
 

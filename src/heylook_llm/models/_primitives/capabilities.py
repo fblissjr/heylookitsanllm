@@ -14,6 +14,7 @@ from typing import Any, Optional
 _SDPA_WINDOW_SUPPORT_CACHE: Optional[tuple[int, bool]] = None
 _NATIVE_GDN_CAPS: Optional[tuple[bool, bool, bool]] = None
 _DEVICE_IS_NAX_CACHE: Optional[tuple[str, bool]] = None
+_APPLE_GPU_GENERATION: Optional[int] = None
 
 
 def env_enabled(name: str, default: bool = True) -> bool:
@@ -182,6 +183,33 @@ def device_is_nax() -> bool:
 
     _DEVICE_IS_NAX_CACHE = (cache_key, is_nax)
     return is_nax
+
+
+def apple_gpu_generation() -> int:
+    """Apple GPU family from MLX's architecture string: 13 (M1), 14 (M2), 15 (M3), 16 (M4), 17 (M5).
+
+    Returns 0 when Metal or the architecture string is unavailable.
+    """
+    global _APPLE_GPU_GENERATION
+    if _APPLE_GPU_GENERATION is not None:
+        return _APPLE_GPU_GENERATION
+    generation = 0
+    try:
+        import mlx.core as mx
+
+        if mx.metal.is_available():
+            arch = str(mx.device_info().get("architecture") or "").lower()
+            if arch.startswith("applegpu_g"):
+                digits = ""
+                for ch in arch[len("applegpu_g") :]:
+                    if not ch.isdigit():
+                        break
+                    digits += ch
+                generation = int(digits) if digits else 0
+    except Exception:
+        generation = 0
+    _APPLE_GPU_GENERATION = generation
+    return generation
 
 
 def mlx_build_info() -> dict[str, Any]:
