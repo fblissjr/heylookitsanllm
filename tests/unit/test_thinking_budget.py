@@ -508,6 +508,42 @@ class TestThinkingLoopGuard:
         assert hit_long is True
         assert crit_long.loop_triggered is True
 
+    @pytest.mark.parametrize("case", ["code_drafts", "verbatim_loop", "counter_loop"])
+    def test_repeat_counts_as_loop_only_when_text_between_sightings_repeats(
+        self, case, monkeypatch
+    ):
+        """A 20-token header seen 4 times trips `standard` only when what lies between
+        sightings repeats too: code drafts restating one signature over different
+        bodies stay quiet (data/perf/loop_guard_false_trip_20261221.json), while a
+        verbatim loop and a "Step N" counting loop still trip within 4 cycles."""
+        from heylook_llm.providers.common import thinking_budget as tb
+
+        tok = _WordTokenizer()
+        warmup = [tok.intern(f" w{i}") for i in range(200)]
+        header = [tok.intern(f" sig{j}") for j in range(20)]
+        if case == "code_drafts":
+            cycles = [header + [tok.intern(f" body{d}_{j}") for j in range(40)] for d in range(4)]
+        elif case == "verbatim_loop":
+            cycles = [header] * 6
+        else:
+            cycles = [[tok.intern(" Step"), tok.intern(f" {n}")] + header for n in range(1, 7)]
+        tokens = warmup + [t for cycle in cycles for t in cycle]
+        within_four_cycles = len(warmup) + sum(len(c) for c in cycles[:4])
+
+        def first_trip() -> int | None:
+            det = tb._RollingLoopDetector(tb.LOOP_GUARD_PROFILES["standard"])
+            return next((i for i, t in enumerate(tokens) if det.observe(t)), None)
+
+        trip = first_trip()
+        if case == "code_drafts":
+            assert trip is None
+            # Control: with the span check disabled the same passage trips on the
+            # fourth header, so the check above is what keeps it quiet.
+            monkeypatch.setattr(tb, "_LOOP_SPAN_AGREEMENT", 0.0)
+            assert first_trip() is not None
+        else:
+            assert trip is not None and trip < within_four_cycles
+
     def test_loop_guard_wire_cascade_capability_and_gguf_refusal(self, tmp_path):
         from heylook_llm.capabilities import infer_model_capabilities
         from heylook_llm.config import ChatMessage, ChatRequest, GGUFModelConfig, MLXModelConfig, ModelConfig

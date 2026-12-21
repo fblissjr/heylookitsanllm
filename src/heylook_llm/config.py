@@ -333,10 +333,13 @@ class ChatRequest(BaseModel):
     thinking_loop_guard: Optional[ThinkingLoopGuard] = Field(
         default=None,
         description="Online repeating-loop breaker inside `<think>` blocks (MLX-only, "
-                    "requires `thinking_loop_guard` capability). `'standard'` catches clear "
-                    "runaway repetition after 512 thinking tokens; `'strict'` trips earlier "
-                    "(256 tokens) and forces the thinking block closed cleanly so the reply "
-                    "continues. `'off'` explicitly disables any model-level default.",
+                    "requires `thinking_loop_guard` capability). Trips when a span of thinking "
+                    "repeats together with the text between its repeats, then forces the "
+                    "thinking block closed cleanly so the reply continues; a header restated "
+                    "over different content (code drafts of one signature) does not trip it. "
+                    "`'strict'` trips earlier and on shorter repeats than `'standard'` "
+                    "(`LOOP_GUARD_PROFILES` in thinking_budget.py). `'off'` explicitly "
+                    "disables any model-level default.",
         json_schema_extra={"sampler": {
             "capability": "thinking_loop_guard", "providers": ["mlx"], "wire_target": "thinking_loop_guard", "depends_on": {"enable_thinking": True},
             "help": {

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.572] - 2026-12-21
+
+The thinking loop guard counts a repeat as a loop only when the text between repeats repeats too, so code drafts that restate one signature no longer trip it.
+
+- **Loop guard span check (`providers/common/thinking_budget.py`):** `_RollingLoopDetector` tripped once any n-gram was seen `ngram_repeats` times in the window. Code thinking that rewrites a whole function, signature included, matched that: on Qwen 3.8 tokens the fourth draft of one typed signature tripped `standard` and cut off the corrected draft, and `strict` tripped on every draft passage tried. Now, at the repeat count, `_spans_agree` also compares the period before the latest sighting with the period before that, position by position, and trips only at `_LOOP_SPAN_AGREEMENT` or more. Verbatim and counting loops ("Check 1 ... / Check 2 ...") trip at the same token as before; a loop whose wording shifts a little each cycle still trips, later in the cycle. Old rule against new on hand-written passages with the Qwen 3.8 tokenizer: `data/perf/loop_guard_false_trip_20261221.json`. `precise-code-json` stays without the guard for now.
+- **Field description (`config.py`):** the `thinking_loop_guard` description said `standard` trips after 512 thinking tokens and `strict` after 256; the warmups were 192 and 128. It now describes the rule and points at `LOOP_GUARD_PROFILES` instead of copying numbers.
+- **Test:** `test_repeat_counts_as_loop_only_when_text_between_sightings_repeats` in `tests/unit/test_thinking_budget.py` covers code drafts staying quiet (with a control that trips when the span check is off), a verbatim loop and a counting loop.
+
 ## [2.0.571] - 2026-12-21
 
 Bundled preset cleanup, thinking-close APC snapshot backlog note, and Gemma 4 thought-replay regression test (`src/heylook_llm/data/presets/{precise-code-json,creative-anti-cliche-xtc,creative-storyteller-capped}.md`, `docs/project/BACKLOG.md`, `tests/unit/test_thinking_prefix.py`).

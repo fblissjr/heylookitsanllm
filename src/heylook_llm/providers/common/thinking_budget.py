@@ -257,6 +257,15 @@ LOOP_GUARD_PROFILES: dict[str, dict[str, int]] = {
 }
 
 
+# A repeated n-gram only counts as a loop when the text BETWEEN its last two
+# sightings also repeats: the span before them must agree position by position
+# on at least this share of tokens. A verbatim loop agrees fully and a
+# counting loop ("Step 7 ... / Step 8 ...") nearly so; code drafts that restate
+# one signature over different bodies do not, and used to trip `standard` on
+# the fourth draft (data/perf/loop_guard_false_trip_20261221.json).
+_LOOP_SPAN_AGREEMENT = 0.85
+
+
 class _RollingLoopDetector:
     """Pure-Python O(1)-amortized repeating-span detector over thinking token IDs."""
 
@@ -276,6 +285,33 @@ class _RollingLoopDetector:
         self._buf.clear()
         self._total = 0
         self._ngram_positions.clear()
+
+    def _spans_agree(self, prev: int, last: int) -> bool:
+        """Whether the text before sighting `last` repeats the text before that.
+
+        `prev` and `last` are the absolute positions of a repeated n-gram's two
+        latest sightings, so `last - prev` is the loop's period P. Compares the P
+        tokens ending at `last` with the P tokens before them, position by
+        position (`buf[-2P:-P]` against `buf[-P:]` when `last` is the newest
+        token). Runs only when an n-gram has reached its repeat count, and stops
+        at the first mismatch over the limit. If the buffer no longer holds the
+        earlier span, only its retained tail is compared; with none of it left,
+        the n-gram count decides alone, as it did before this check existed.
+        """
+        period = last - prev
+        buf = self._buf
+        end = len(buf) - (self._total - 1 - last)  # buffer index just past `last`
+        span = min(period, end - period)
+        if span <= 0:
+            return True
+        limit = span * (1.0 - _LOOP_SPAN_AGREEMENT)
+        mismatches = 0
+        for i in range(end - span, end):
+            if buf[i] != buf[i - period]:
+                mismatches += 1
+                if mismatches > limit:
+                    return False
+        return True
 
     def observe(self, token_id: int) -> bool:
         buf = self._buf
@@ -298,7 +334,11 @@ class _RollingLoopDetector:
                     self._ngram_positions[key] = occ
                 if not occ or pos - occ[-1] >= self._ngram_size:
                     occ.append(pos)
-                if self._total >= self._warmup and len(occ) >= self._ngram_repeats:
+                if (
+                    self._total >= self._warmup
+                    and len(occ) >= self._ngram_repeats
+                    and self._spans_agree(occ[-2], occ[-1])
+                ):
                     return True
 
         if self._total % self._window == 0 and self._ngram_positions:
