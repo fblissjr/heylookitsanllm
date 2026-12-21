@@ -377,8 +377,8 @@ class TestThinkingLoopGuard:
         assert crit.soft_threshold is None
         assert crit.loop_guard == "strict"
 
-        # 260 varied warmup tokens: must not trip
-        for i in range(260):
+        # 130 varied warmup tokens (> 128 strict warmup): must not trip
+        for i in range(130):
             assert crit(tok.intern(f" u{i}")) is None
         assert crit.loop_triggered is False
 
@@ -394,7 +394,7 @@ class TestThinkingLoopGuard:
             if forced_seq:
                 break
         assert crit.loop_triggered is True
-        assert crit.loop_trigger_token is not None and crit.loop_trigger_token >= 256
+        assert crit.loop_trigger_token is not None and crit.loop_trigger_token >= 128
         assert forced_seq == [tok.encode("\n")[-1]]
         assert crit.pop_forced_token_id() == tok.encode("\n")[-1]
         assert crit(tok.encode("\n")[-1]) == tok.encode("</think>")[-1]
@@ -413,7 +413,7 @@ class TestThinkingLoopGuard:
             prompt_preopens_thinking=True,
             loop_guard="strict",
         )
-        for i in range(256):
+        for i in range(128):
             assert crit(tok.intern(f" w{i}")) is None
 
         # Short 1-token markdown horizontal rule (20 dashes) must NOT trigger
@@ -447,7 +447,7 @@ class TestThinkingLoopGuard:
             loop_guard="standard",
         )
         phrase = [tok.intern(f" p{j}") for j in range(16)]
-        # 10 repeats = 160 tokens (< 512 warmup): must not fire yet
+        # 10 repeats = 160 tokens (< 192 standard warmup): must not fire yet
         for _ in range(10):
             for tid in phrase:
                 assert crit(tid) is None
@@ -457,6 +457,56 @@ class TestThinkingLoopGuard:
         assert crit.loop_triggered is False
         assert crit.loop_trigger_token is None
         assert crit.thinking_token_count == 0
+
+    def test_standard_fires_within_384_budget_and_catches_250_token_cycle(self):
+        tok = _WordTokenizer()
+        # 1. Under a 384-token budget (used by reasoned-concise & creative-storyteller-capped),
+        #    standard (warmup 192) must fire before the budget closes.
+        crit_capped = GracefulThinkingBudgetCriteria(
+            tok,
+            thinking_budget=384,
+            thinking_end_token="</think>",
+            thinking_start_token="<think>",
+            enable_thinking=True,
+            prompt_preopens_thinking=True,
+            loop_guard="standard",
+        )
+        for i in range(192):
+            assert crit_capped(tok.intern(f" init{i}")) is None
+        phrase = [tok.intern(f" rep{j}") for j in range(16)]
+        hit_capped = False
+        for _ in range(5):
+            for tid in phrase:
+                if crit_capped(tid) is not None:
+                    hit_capped = True
+                    break
+            if hit_capped:
+                break
+        assert hit_capped is True
+        assert crit_capped.loop_triggered is True
+        assert crit_capped.loop_trigger_token is not None and crit_capped.loop_trigger_token < 384
+
+        # 2. A 250-token verbatim cycle (> 170 tokens) must trip standard (window 1536).
+        crit_long = GracefulThinkingBudgetCriteria(
+            tok,
+            thinking_budget=None,
+            thinking_end_token="</think>",
+            thinking_start_token="<think>",
+            enable_thinking=True,
+            prompt_preopens_thinking=True,
+            loop_guard="standard",
+        )
+        long_cycle = [tok.intern(f" seg{j}") for j in range(250)]
+        hit_long = False
+        for _ in range(5):
+            for tid in long_cycle:
+                if crit_long(tid) is not None:
+                    hit_long = True
+                    break
+            if hit_long:
+                break
+        assert hit_long is True
+        assert crit_long.loop_triggered is True
 
     def test_loop_guard_wire_cascade_capability_and_gguf_refusal(self, tmp_path):
         from heylook_llm.capabilities import infer_model_capabilities

@@ -189,6 +189,9 @@ _REASONING_CONTENT_PATTERN = re.compile(r"\breasoning_content\b")
 # thinking-DISABLED empty block ('<think>\n\n</think>') closes within a few
 # chars and is excluded by the lookahead window.
 _PREFILL_THINK_PATTERN = re.compile(r"<think>(?![\s\S]{0,24}</think>)")
+# Strip Jinja comments before scanning template structure/controls so prose in
+# `{# ... #}` notes never triggers phantom capabilities or prefill detection.
+_JINJA_COMMENT_RE = re.compile(r"\{#[\s\S]*?#\}")
 
 
 def _input_stamp(model_dir: Path, source: Optional[str]) -> tuple:
@@ -363,35 +366,36 @@ def template_info_from_body(
 ) -> ModelTemplateInfo:
     """Build a ``ModelTemplateInfo`` purely from a template string (no disk I/O)."""
     template = template or ""
+    code = _JINJA_COMMENT_RE.sub("", template)
     has_harmony = bool(
-        _HARMONY_CHANNEL_PATTERN.search(template)
-        and _HARMONY_MESSAGE_PATTERN.search(template)
+        _HARMONY_CHANNEL_PATTERN.search(code)
+        and _HARMONY_MESSAGE_PATTERN.search(code)
     )
     has_angle_thinking = bool(
-        _THINK_OPEN_PATTERN.search(template)
-        and _THINK_CLOSE_PATTERN.search(template)
+        _THINK_OPEN_PATTERN.search(code)
+        and _THINK_CLOSE_PATTERN.search(code)
     )
     has_bracket_thinking = bool(
-        _BRACKET_THINK_OPEN_PATTERN.search(template)
-        and _BRACKET_THINK_CLOSE_PATTERN.search(template)
+        _BRACKET_THINK_OPEN_PATTERN.search(code)
+        and _BRACKET_THINK_CLOSE_PATTERN.search(code)
     )
     has_thinking = has_angle_thinking or has_bracket_thinking
     thinking_open_tag = "[THINK]" if (has_bracket_thinking and not has_angle_thinking) else "<think>"
     thinking_close_tag = "[/THINK]" if (has_bracket_thinking and not has_angle_thinking) else "</think>"
     has_gemma_channel = bool(
-        _GEMMA_CHANNEL_OPEN_PATTERN.search(template)
-        and _GEMMA_CHANNEL_CLOSE_PATTERN.search(template)
+        _GEMMA_CHANNEL_OPEN_PATTERN.search(code)
+        and _GEMMA_CHANNEL_CLOSE_PATTERN.search(code)
     )
-    has_recipient_channel = bool(_RECIPIENT_SELF_PATTERN.search(template))
+    has_recipient_channel = bool(_RECIPIENT_SELF_PATTERN.search(code))
     has_message_frame = bool(
-        _FRAME_THINKING_PATTERN.search(template)
-        and _FRAME_END_PATTERN.search(template)
+        _FRAME_THINKING_PATTERN.search(code)
+        and _FRAME_END_PATTERN.search(code)
     )
-    supports_enable_thinking = bool(_ENABLE_THINKING_PATTERN.search(template))
+    supports_enable_thinking = bool(_ENABLE_THINKING_PATTERN.search(code))
     prefills_thinking = bool(
-        has_angle_thinking and _PREFILL_THINK_PATTERN.search(template)
+        has_angle_thinking and _PREFILL_THINK_PATTERN.search(code)
     )
-    reads_reasoning_content = bool(_REASONING_CONTENT_PATTERN.search(template))
+    reads_reasoning_content = bool(_REASONING_CONTENT_PATTERN.search(code))
 
     supports_system_media = False
     if template:

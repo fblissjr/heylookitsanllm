@@ -237,8 +237,8 @@ def _is_clean_sentence_boundary(tail_before: str, piece: str) -> bool:
 # indentation; sustained single/2-token runs still trip the n-gram rule.
 LOOP_GUARD_PROFILES: dict[str, dict[str, int]] = {
     "standard": {
-        "warmup_tokens": 512,
-        "window_tokens": 512,
+        "warmup_tokens": 192,
+        "window_tokens": 1536,
         "ngram_size": 16,
         "ngram_repeats": 4,
         "short_min_period": 3,
@@ -246,8 +246,8 @@ LOOP_GUARD_PROFILES: dict[str, dict[str, int]] = {
         "short_repeats": 8,
     },
     "strict": {
-        "warmup_tokens": 256,
-        "window_tokens": 384,
+        "warmup_tokens": 128,
+        "window_tokens": 1024,
         "ngram_size": 12,
         "ngram_repeats": 3,
         "short_min_period": 3,

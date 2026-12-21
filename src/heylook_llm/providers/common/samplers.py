@@ -29,6 +29,7 @@ import mlx.core as mx
 from ...samplers import GLOBAL_SAMPLER_FLOOR
 
 MIN_SAMPLING_TEMPERATURE = 0.01
+DEFAULT_REPETITION_CONTEXT_SIZE = 64
 
 
 def clamp_temperature(temperature: float) -> float:
@@ -47,7 +48,10 @@ def _penalty_inputs(tokens, logits: mx.array, context_size: int):
     return tokens, mx.pad(logits, [(0, 0), (0, 1)])
 
 
-def make_repetition_penalty(penalty: float, context_size: int = 20):
+def make_repetition_penalty(
+    penalty: float,
+    context_size: int = DEFAULT_REPETITION_CONTEXT_SIZE,
+):
     """Build a repetition penalty logits processor (Keskar et al. 2019)."""
     if penalty < 0 or not isinstance(penalty, (int, float)):
         raise ValueError(f"penalty must be a non-negative float, got {penalty}")
@@ -67,7 +71,7 @@ def make_repetition_penalty(penalty: float, context_size: int = 20):
 def make_logits_processors(
     *,
     repetition_penalty: float | None = None,
-    repetition_context_size: int = 20,
+    repetition_context_size: int = DEFAULT_REPETITION_CONTEXT_SIZE,
 ) -> list:
     """Build active stateless logits processors (omitting identity defaults)."""
     processors = []
@@ -389,7 +393,10 @@ def apply_repetition_penalty_batch(
     return mx.concatenate(out_rows, axis=0)
 
 
-def make_presence_penalty_processor(penalty: float):
+def make_presence_penalty_processor(
+    penalty: float,
+    context_size: int | None = None,
+):
     """Create a presence penalty logits processor.
 
     Uses scatter-count instead of unique+gather: scatter 1s at each token
@@ -403,13 +410,20 @@ def make_presence_penalty_processor(penalty: float):
 
     Args:
         penalty: Penalty value (0.0-2.0). Higher values discourage repetition more.
+        context_size: Optional trailing token window (matching
+            ``repetition_context_size`` on GGUF and ``branch_runner``).
+            ``None`` or ``<= 0`` inspects all supplied tokens.
 
     Returns:
         A logits processor function, ``(tokens, logits) -> logits``.
     """
+    window = int(context_size) if (context_size is not None and int(context_size) > 0) else None
+
     def processor(tokens: mx.array, logits: mx.array) -> mx.array:
         if penalty <= 0.0 or len(tokens) == 0:
             return logits
+        if window is not None:
+            tokens = tokens[-window:]
         return _apply_presence_penalty(logits, tokens, penalty)
 
     processor._heylook_mtp_safe = True
@@ -607,16 +621,17 @@ def build(
     # (`inputs.tolist()`) before the next forward, a GPU sync that breaks its
     # double buffering, and it cost decode rate on every MLX request
     # (measured: internal/claude/perf/throughput_2026-09-24/).
+    rep_ctx = int(params.get("repetition_context_size") or DEFAULT_REPETITION_CONTEXT_SIZE)
     repetition_penalty = params.get("repetition_penalty", GLOBAL_SAMPLER_FLOOR["repetition_penalty"])
     processors = make_logits_processors(
         repetition_penalty=None if repetition_penalty == 1.0 else repetition_penalty,
-        repetition_context_size=params.get("repetition_context_size", 20),
+        repetition_context_size=rep_ctx,
     )
 
     # Add presence penalty processor if specified
     presence_penalty = params.get("presence_penalty", GLOBAL_SAMPLER_FLOOR["presence_penalty"])
     if presence_penalty > 0.0:
-        processors.append(make_presence_penalty_processor(presence_penalty))
+        processors.append(make_presence_penalty_processor(presence_penalty, context_size=rep_ctx))
 
     for proc in processors:
         proc._heylook_mtp_safe = True

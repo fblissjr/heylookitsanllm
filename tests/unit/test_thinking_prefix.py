@@ -337,3 +337,14 @@ class TestThinkingPrefixStoredSetting:
         trace = resolve_effective_sampling_trace(req, {}, thinking_capable=True)
         assert "thinking_prefix" not in trace.values and "thinking_prefix" not in trace.sources
         assert trace.values["seed"] == 7
+
+    def test_template_info_ignores_jinja_comments(self):
+        tmpl = (
+            "{# Direct-only variant: omits <think>...</think> and ignores enable_thinking #}\n"
+            "{% for m in messages %}{{ m.role }}: {{ m.content }}{% endfor %}"
+        )
+        info = template_info_from_body(tmpl)
+        assert info.has_thinking_markers is False
+        assert info.supports_enable_thinking is False
+        assert info.prefills_thinking is False
+        assert info.chat_template == tmpl

@@ -521,3 +521,35 @@ def test_presence_penalty_seen_ids_drop_by_exactly_penalty(token_lists, penalty)
         assert mx.max(mx.abs(result[seen] - logits[seen] + penalty)).item() < 1e-5
         unseen = max(toks) + 1
         assert abs((result[unseen] - logits[unseen]).item()) < 1e-6
+
+
+@pytest.mark.unit
+def test_presence_penalty_respects_repetition_context_size():
+    """MLX single-request presence_penalty honors repetition_context_size and defaults to 64."""
+    from heylook_llm.providers.common.samplers import (
+        DEFAULT_REPETITION_CONTEXT_SIZE,
+        build,
+        make_presence_penalty_processor,
+    )
+    from heylook_llm.samplers import GLOBAL_SAMPLER_FLOOR
+
+    assert DEFAULT_REPETITION_CONTEXT_SIZE == 64
+
+    proc = make_presence_penalty_processor(1.0, context_size=2)
+    out = proc(mx.array([1, 2, 3, 4], dtype=mx.int32), mx.zeros((1, 10))).tolist()[0]
+    assert out[1] == pytest.approx(0.0) and out[2] == pytest.approx(0.0)
+    assert out[3] == pytest.approx(-1.0) and out[4] == pytest.approx(-1.0)
+
+    _, procs = build({**GLOBAL_SAMPLER_FLOOR, "presence_penalty": 1.0, "repetition_context_size": 3})
+    assert len(procs) == 1
+    out_build = procs[0](mx.array([1, 2, 3, 4, 5], dtype=mx.int32), mx.zeros((1, 10))).tolist()[0]
+    assert out_build[1] == pytest.approx(0.0) and out_build[2] == pytest.approx(0.0)
+    assert out_build[3] == pytest.approx(-1.0) and out_build[4] == pytest.approx(-1.0) and out_build[5] == pytest.approx(-1.0)
+
+    _, default_procs = build({**GLOBAL_SAMPLER_FLOOR, "presence_penalty": 1.0})
+    assert len(default_procs) == 1
+    toks_70 = mx.arange(70, dtype=mx.int32)
+    out_default = default_procs[0](toks_70, mx.zeros((1, 80))).tolist()[0]
+    # Tokens 0..5 fell outside the 64-token default window; 6..69 are penalized.
+    assert out_default[0] == pytest.approx(0.0) and out_default[5] == pytest.approx(0.0)
+    assert out_default[6] == pytest.approx(-1.0) and out_default[69] == pytest.approx(-1.0)

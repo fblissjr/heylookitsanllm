@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.566] - 2026-12-21
+
+MLX penalty-window parity, Tier 1 `thinking_loop_guard` tuning, and Jinja comment-stripping in `template_info_from_body` (`src/heylook_llm/providers/common/{samplers,branch_runner,thinking_budget,template_info}.py`, `src/heylook_llm/data/presets/creative-storyteller-capped.md`).
+
+- **`presence_penalty` + `repetition_context_size` parity (`samplers.py`, `branch_runner.py`):** MLX single-request `make_presence_penalty_processor` now accepts and honors `context_size` (matching GGUF and `branch_runner`), and `DEFAULT_REPETITION_CONTEXT_SIZE` moves from `20` to `64` across both `samplers.py` and `branch_runner.py` to match GGUF and the field's own help text.
+- **Tier 1 `thinking_loop_guard` (`thinking_budget.py`, `creative-storyteller-capped.md`):** lowered `warmup_tokens` from `512`/`256` to `192`/`128` (`standard` was unreachable inside the 384-token bundled presets `reasoned-concise` and `creative-storyteller-capped`), and widened `window_tokens` from `512`/`384` to `1536`/`1024` (raising the max catchable verbatim cycle to ~512 tokens). Removed the stale `"avoiding Qwen thinking loops"` note from `creative-storyteller-capped.md`.
+- **Template comment stripping (`template_info.py`):** `template_info_from_body()` strips `{# ... #}` Jinja comments before scanning structure/control regexes so notes mentioning `<think>` or `enable_thinking` cannot trigger phantom capabilities or prefill detection; the raw template body stays stored untouched.
+- Tests: `tests/unit/test_samplers.py`, `tests/unit/test_thinking_budget.py`, `tests/unit/test_thinking_prefix.py`.
+
 ## [2.0.565] - 2026-12-21
 
 Thinking-opener follow-ups from a review of 2.0.563-2.0.564: one "does this reply think" rule on the server, the opener streamed and saved in Chat, the off-depth refusal on `/v1/messages`, text-setting fixes in the page, the applied template variant named in the picker, and the `loop_contrast` 422 restored (`src/heylook_llm/thinking_controls.py`, `samplers.py`, `conversation_generate_api.py`, `preset_api.py`, `messages_api.py`, `schema/messages.py`, `providers/common/mlx_strategies.py`, `providers/llama_server_provider.py`, `config.py`, `frontend/js/settings.js`, `frontend/js/model-template-editor.js`, `frontend/core/ui/settings-panel.js`, `frontend/applets/presets/editor.js`).

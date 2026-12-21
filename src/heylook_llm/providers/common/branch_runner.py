@@ -52,6 +52,7 @@ from .fast_sampling import (
 )
 from .prefix_cache import PrefixCacheStore, cache_has_recurrent, cache_layout_supported
 from .samplers import (
+    DEFAULT_REPETITION_CONTEXT_SIZE,
     apply_presence_penalty_batch,
     apply_repetition_penalty_batch,
     clamp_temperature,
@@ -75,7 +76,7 @@ class BranchArmConfig:
     xtc_probability: float = float(GLOBAL_SAMPLER_FLOOR["xtc_probability"])
     xtc_threshold: float = float(GLOBAL_SAMPLER_FLOOR["xtc_threshold"])
     repetition_penalty: float = float(GLOBAL_SAMPLER_FLOOR["repetition_penalty"])
-    repetition_context_size: int = 20
+    repetition_context_size: int = DEFAULT_REPETITION_CONTEXT_SIZE
     presence_penalty: float = float(GLOBAL_SAMPLER_FLOOR["presence_penalty"])
     seed: Optional[int] = None
     stop_sequences: tuple[str, ...] = ()
@@ -116,7 +117,9 @@ def build_branch_arm_configs(
                 repetition_penalty=float(
                     merged.get("repetition_penalty", GLOBAL_SAMPLER_FLOOR["repetition_penalty"])
                 ),
-                repetition_context_size=int(merged.get("repetition_context_size") or 20),
+                repetition_context_size=int(
+                    merged.get("repetition_context_size") or DEFAULT_REPETITION_CONTEXT_SIZE
+                ),
                 presence_penalty=float(
                     merged.get("presence_penalty", GLOBAL_SAMPLER_FLOOR["presence_penalty"])
                 ),
@@ -270,7 +273,10 @@ def _sample_branch_batch(
     hist = [s.generated_tokens for s in states]
     rep_pens = [s.cfg.repetition_penalty for s in states]
     pres_pens = [s.cfg.presence_penalty for s in states]
-    ctx_sizes = [max(1, int(s.cfg.repetition_context_size or 20)) for s in states]
+    ctx_sizes = [
+        max(1, int(s.cfg.repetition_context_size or DEFAULT_REPETITION_CONTEXT_SIZE))
+        for s in states
+    ]
 
     work = logits.astype(mx.float32)
     work = apply_repetition_penalty_batch(work, hist, rep_pens, ctx_sizes)
