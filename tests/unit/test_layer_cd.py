@@ -194,17 +194,6 @@ class TestLayerContrastCapabilitiesAndGuards:
         )
         assert "layer_contrast" not in infer_model_capabilities(gguf_mc)
 
-    def test_retired_loop_contrast_is_rejected_with_422(self):
-        from pydantic import ValidationError
-
-        with pytest.raises(ValidationError, match="loop_contrast"):
-            MessageCreateRequest(
-                model="qwen4",
-                max_tokens=32,
-                messages=[{"role": "user", "content": "hi"}],
-                loop_contrast=0.5,
-            )
-
     def test_thinking_phase_clone_and_reply_mask_for_draft(self):
         from heylook_llm.providers.common.thinking_phase import ThinkingPhaseSession
 

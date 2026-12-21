@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.563] - 2026-12-21
+
+Remove the last `loop_contrast` remnant (`src/heylook_llm/schema/messages.py`, `tests/unit/test_layer_cd.py`, `docs/api_contract/messages_and_inference.md`, `docs/sampling_and_steering_recipes.md`).
+
+- **`/v1/messages` no longer rejects `loop_contrast`:** the 422 guard added when LoopCD was retired in v2.0.551 is gone, so the key is now ignored like any other unknown field on `MessageCreateRequest`. A client that still sends it (h3-image-studio lists it in its settings fields) gets a normal reply instead of an error. `thinking_loop_guard`, the live breaker for repeating thinking, is unrelated and unchanged.
+
 ## [2.0.562] - 2026-12-21
 
 Claim-audit follow-up to the 2026-12-20 template and sampling work: correct the Qwen `presence_penalty` guidance and the research doc's citations, bring the integration guide back in step with the `heylook-provider` skill, fix stale Loom docs, and record three items lost when the plan closed (`src/heylook_llm/config.py`, `src/heylook_llm/data/presets/reasoned-concise.md`, `docs/research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md`, `docs/sampling_and_steering_recipes.md`, `docs/api_integration/{messages_call,routes_and_differences}.md`, `docs/loom.md`, `docs/project/BACKLOG.md`).

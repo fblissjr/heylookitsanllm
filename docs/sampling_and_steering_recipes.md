@@ -84,7 +84,7 @@ Heylook derives thinking controls straight from the active model's Jinja chat te
 
 ## 5. Contrastive Decoding (`DoLa`), Prefix Snapshots & TTS Prosody
 
-*(Note: `loop_contrast` / `loop_cd.py` was retired in `v2.0.551` and now returns `422` on `/v1/messages`.)*
+*(Note: `loop_contrast` / `loop_cd.py` was retired in `v2.0.551`; `/v1/messages` ignores the field.)*
 
 | Mechanism | Scope | Runtime Cost & Drafting | Prefix Cache | Best Used For |
 | :--- | :--- | :--- | :--- | :--- |

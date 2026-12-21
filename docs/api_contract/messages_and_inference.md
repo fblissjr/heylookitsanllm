@@ -120,7 +120,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   gracefully on a natural line break or sentence boundary inside the final 15%
   of the budget before falling back to a hard close once the count passes the
   budget: the token that crosses it is still emitted, so a hard close follows
-  `budget_tokens + 1` thinking tokens), `prefix` (optional string up to 4096 chars) pre-injects text inside the model's opening thinking/thought block (`<|channel>thought\n`, ` to=self<|message|>`, `<think>\n`) so generation begins mid-thought (implicitly enables thinking when `type` is omitted; `422` with `type="disabled"`, `400` on non-thinking models, trailing assistant continuations, or `/v1/cache/warm` with `open_final_user_turn=true`; `loop_contrast` was retired in v2.0.551 and now returns `422`), and an absent `type` keeps the model's default; `thinking_loop_guard`
+  `budget_tokens + 1` thinking tokens), `prefix` (optional string up to 4096 chars) pre-injects text inside the model's opening thinking/thought block (`<|channel>thought\n`, ` to=self<|message|>`, `<think>\n`) so generation begins mid-thought (implicitly enables thinking when `type` is omitted; `422` with `type="disabled"`, `400` on non-thinking models, trailing assistant continuations, or `/v1/cache/warm` with `open_final_user_turn=true`; `loop_contrast` was retired in v2.0.551 and is ignored like any unknown field), and an absent `type` keeps the model's default; `thinking_loop_guard`
   (`"off" | "standard" | "strict"`, v2.0.472, MLX-only, gated on the `thinking_loop_guard`
   capability; active values on GGUF or unsupported models return `400`) runs a zero-GPU-sync
   rolling token-ID repetition detector inside `<think>` blocks and triggers the same clean
