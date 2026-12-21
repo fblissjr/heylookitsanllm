@@ -257,8 +257,9 @@ Clear prompt caches for a specific model or all models.
 
 **Busy:** a model that is generating, or whose generation gate is still held
 after a short wait (`CLEAR_CACHE_WAIT_S`), is not cleared; the route then
-answers 503 `MODEL_BUSY` with the reason. A 200 with `deleted_count: 0` means
-no loaded model had a cache to clear.
+answers 503 with `error.code: "model_overloaded"`, `Retry-After`, and the
+reason in `error.message`. A 200 with `deleted_count: 0` means no loaded model
+had a cache to clear.
     """,
     response_model=CacheClearResponse,
     response_description="Number of caches cleared",

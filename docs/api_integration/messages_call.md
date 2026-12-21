@@ -377,7 +377,7 @@ llama-server's random XTC), `repetition_penalty`,
 isolated via stateless per-request `mx.random.key` with no global MLX RNG
 mutation),
 `thinking` (bool or object, see below), `reasoning_effort`, `preserve_thinking` (below), `thinking_loop_guard` (`"off" | "standard" | "strict"`, MLX-only rolling `<think>` loop breaker gated on the `"thinking_loop_guard"` capability; active value on GGUF or unsupported MLX models answers `400`, while stored model defaults drop with a `performance.sampling.dropped` receipt), `stop_sequences`,
-`tools`, `tool_choice`, `cache_prompt` (`false` bypasses prompt/vision cache lookup and store on both MLX and GGUF without clearing cached entries, v2.0.498), `stream`, `metadata`. (`stream_options` was removed in
+`tools`, `tool_choice`, `cache_prompt` (`false` forces a cold prefill, v2.0.498; on MLX it skips `PrefixCacheStore` and `VisionFeatureCache` lookup/store and leaves cached entries alone, while on gguf the request still takes the single slot, replaces the live prompt, and can discard a saved one), `stream`, `metadata`. (`stream_options` was removed in
 v2.0.148: a stream always carries usage in `message_delta`, so a client that
 still sends `include_usage` gets what it asked for and the field is ignored.)
 
@@ -484,10 +484,12 @@ mid-thought. Omitting `type` with a `prefix` turns thinking on; `prefix` with
 `type: "disabled"` is a 422, and it is a 400 on models without thinking, on a
 trailing assistant continuation, with a `reasoning_effort` that turns the
 model's thinking off (v2.0.565), and on `/v1/cache/warm` with
-`open_final_user_turn: true`. The stream does not repeat the prefix: the first
+`open_final_user_turn: true` or unless `messages` ends with a `user` turn (so
+also for `messages: []`). The stream does not repeat the prefix: the first
 `thinking_delta` is the model's continuation of it. To warm the cache for a
 request that carries a prefix, send the same `thinking.prefix` to
-`/v1/cache/warm`, so the warmed prompt already ends inside the opener. Presets
+`/v1/cache/warm` with a trailing `user` message (omit it for system-only
+`messages: []` warms), so the warmed prompt already ends inside the opener. Presets
 and conversations can store it as `thinking_prefix` (v2.0.564);
 `/v1/presets/resolve` returns it in `messages_payload.thinking.prefix`, or drops
 it when thinking resolves off for that model (switch off, or an off depth).
