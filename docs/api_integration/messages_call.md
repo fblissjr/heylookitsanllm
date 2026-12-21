@@ -483,7 +483,11 @@ placed inside the model's opening thinking block so generation starts
 mid-thought. Omitting `type` with a `prefix` turns thinking on; `prefix` with
 `type: "disabled"` is a 422, and it is a 400 on models without thinking, on a
 trailing assistant continuation, and on `/v1/cache/warm` with
-`open_final_user_turn: true`.
+`open_final_user_turn: true`. The stream does not repeat the prefix: the first
+`thinking_delta` is the model's continuation of it. Presets and conversations
+can store it as `thinking_prefix` (v2.0.564); `/v1/presets/resolve` returns it
+in `messages_payload.thinking.prefix`, or drops it with `thinking is disabled`
+when thinking resolves off for that model.
 
 `preserve_thinking` (v2.0.541, bool) says whether earlier assistant turns'
 thinking is replayed into the prompt. Absent follows the model's template

@@ -433,13 +433,29 @@ class ChatRequest(BaseModel):
                     "trailing user turn so recurrent caches checkpoint right "
                     "after the user's media or prefix text.",
     )
+    # A stored setting like `seed` (request_only: presets and documents carry
+    # it, a model's config never does), but its value is prompt TEXT, not a
+    # sampling number: `content` keeps it out of the effective-sampling
+    # receipt, which is content-free by contract (SamplingReport).
     thinking_prefix: Optional[str] = Field(
         default=None,
         max_length=4096,
         description="Optional text pre-injected inside the model's opening "
                     "thinking/thought block so generation starts mid-thought "
                     "(sourced from `thinking.prefix` on /v1/messages and "
-                    "/v1/cache/warm).",
+                    "/v1/cache/warm, and from a preset's or conversation's "
+                    "stored params).",
+        json_schema_extra={"sampler": {
+            "capability": "thinking", "providers": None, "wire_target": "thinking.prefix",
+            "depends_on": {"enable_thinking": True}, "request_only": True, "content": True,
+            "help": {
+                "summary": "Writes the first words of the model's thinking; it carries on from there.",
+                "when_to_use": "To steer how the model plans, e.g. 'Skip the first obvious idea. Start from one odd physical detail:'.",
+                "watch_out": "Needs thinking on; not sent on Continue. Phrasing far from the model's own thinking style can derail it.",
+                "sweet_spot": {"code": "unset", "general": "unset", "creative": "one short directive"},
+                "badges": ["drafting_lossless", "cache_preserved"],
+            },
+        }},
     )
 
     @field_validator('messages', mode='before')

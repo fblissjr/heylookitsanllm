@@ -199,6 +199,7 @@ function buildSamplersPanel(current) {
     samplerSources: current?.samplerSources?.() ?? null,
     thinking: current?.thinking?.() ?? null,
     requestFields: current?.requestFields?.() ?? null,
+    omit: current?.omitKeys ?? null,
     presets: current?.presets?.() ?? null,
     onApplyPreset: current?.onApplyPreset ?? null,
     disabled: samplers === 'disabled',

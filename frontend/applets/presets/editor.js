@@ -209,19 +209,24 @@ export function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = fa
   ]);
 
   const readers = {};
+  const newRowByKey = {};
+  const newControlByKey = {};
   const knobRows = Object.entries(PARAM_META).map(([key, meta]) => {
     const id = `new-preset-knob-${key}`;
     const control = knobControl(key, meta, null, id);
     readers[key] = control.read;
+    newControlByKey[key] = control;
     const helpBtn = createKnobHelpTrigger(meta, { key });
     const labelEl = helpBtn
       ? createEl('span', { class: 'settings-row__label-line' }, [createEl('label', { for: id }, [meta.label]), helpBtn])
       : createEl('label', { for: id }, [meta.label]);
-    return createEl('div', { class: 'preset-edit__row' }, [
+    newRowByKey[key] = createEl('div', { class: knobRowClass(meta) }, [
       labelEl,
       control.el,
     ]);
+    return newRowByKey[key];
   });
+  gateOnThinking(newRowByKey, newControlByKey);
   const readParams = () => {
     const out = {};
     for (const [k, read] of Object.entries(readers)) {
@@ -440,6 +445,27 @@ export function toggleNewRecipeForm(ctx) {
 // edit (prompt + knobs), the one overwrite
 // ---------------------------------------------------------------------------
 
+const knobRowClass = (meta) => `preset-edit__row${meta.type === 'text' ? ' preset-edit__row--text' : ''}`;
+
+// Settings that act only while thinking runs and are shown only while this
+// preset turns thinking on (or still holds a value, so nothing it stores is
+// out of sight). Re-checked when Thinking changes, not on every keystroke,
+// so clearing the text never pulls the field away mid-edit.
+const THINKING_GATED_KEYS = ['thinking_prefix'];
+
+function gateOnThinking(rowByKey, controlByKey) {
+  const sw = controlByKey.enable_thinking;
+  const keys = THINKING_GATED_KEYS.filter((k) => rowByKey[k] && controlByKey[k]);
+  if (!sw || !keys.length) return;
+  const sync = () => {
+    for (const k of keys) {
+      rowByKey[k].hidden = sw.el.value !== 'true' && !controlByKey[k].el.value.trim();
+    }
+  };
+  sw.el.addEventListener('change', sync);
+  sync();
+}
+
 export function knobControl(key, meta, value, id) {
   if (meta.type === 'thinking' || meta.type === 'checkbox' || meta.type === 'tristate') {
     const sel = createEl('select', { id, class: 'input' }, [
@@ -457,6 +483,13 @@ export function knobControl(key, meta, value, id) {
     ]);
     sel.value = value ?? '';
     return { el: sel, read: () => sel.value || null };
+  }
+  if (meta.type === 'text') {
+    const area = createEl('textarea', {
+      id, class: 'input preset-edit__text', rows: 2, maxLength: meta.maxLength,
+      placeholder: 'not set', value: value ?? '',
+    });
+    return { el: area, read: () => (area.value.trim() ? area.value : null) };
   }
   if (meta.type === 'number') {
     const input = createEl('input', {
@@ -574,20 +607,25 @@ export function buildEditor(ctx, preset) {
 
   const readers = {};
   const touched = new Set();
+  const rowByKey = {};
+  const controlByKey = {};
   const rows = Object.entries(PARAM_META).map(([key, meta]) => {
     const id = `preset-${preset.id}-${key}`;
     const control = knobControl(key, meta, preset.params?.[key] ?? null, id);
     readers[key] = control.read;
+    controlByKey[key] = control;
     for (const ev of ['input', 'change']) control.el.addEventListener(ev, () => touched.add(key));
     const helpBtn = createKnobHelpTrigger(meta, { key });
     const labelEl = helpBtn
       ? createEl('span', { class: 'settings-row__label-line' }, [createEl('label', { for: id }, [meta.label]), helpBtn])
       : createEl('label', { for: id }, [meta.label]);
-    return createEl('div', { class: 'preset-edit__row' }, [
+    rowByKey[key] = createEl('div', { class: knobRowClass(meta) }, [
       labelEl,
       control.el,
     ]);
+    return rowByKey[key];
   });
+  gateOnThinking(rowByKey, controlByKey);
   // The bag the editor would store. It STARTS as what the preset stores and
   // changes only for a control the user actually touched, so an editor opened
   // and saved untouched writes the stored bag back by construction: nothing a

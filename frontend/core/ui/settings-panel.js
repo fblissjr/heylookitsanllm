@@ -182,6 +182,20 @@ function bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix)
     sel.addEventListener('change', () => bag.set(key, sel.value || null));
     return sel;
   }
+  if (meta.type === 'text') {
+    // Stored as typed (a trailing newline can matter to the model); blank = unset.
+    const area = createEl('textarea', {
+      id: `${idPrefix}-${key}`, class: 'input settings-row__text', rows: 2,
+      maxLength: meta.maxLength, placeholder: meta.placeholder, value: bag.get(key) ?? '',
+    });
+    const commit = () => {
+      const next = area.value.trim() ? area.value : null;
+      if (next !== bag.get(key)) bag.set(key, next);
+    };
+    area.addEventListener('input', commit);
+    area.addEventListener('change', commit);
+    return area;
+  }
   if (meta.type === 'checkbox') {
     const box = createEl('input', {
       id: `${idPrefix}-${key}`, type: 'checkbox', checked: bag.get(key) === true,
@@ -216,6 +230,8 @@ export function createSettingsPanel({
   onApplyPreset = null,
   disabled = false,
   idPrefix = 'set',
+  // Keys this surface does not send (Loom has no thinking-opener wiring).
+  omit = null,
 } = {}) {
   const rows = { thinking: [], core: [], advanced: [] };
   const controls = [];
@@ -231,6 +247,7 @@ export function createSettingsPanel({
 
   for (const [key, meta] of Object.entries(PARAM_META)) {
     if (meta.foldedInto) continue;
+    if (Array.isArray(omit) && omit.includes(key)) continue;
     const keys = [key, ...Object.entries(PARAM_META)
       .filter(([, m]) => m.foldedInto === key).map(([k]) => k)];
     if (!keys.some((k) => keyOffered(k, model))) continue;
@@ -253,7 +270,8 @@ export function createSettingsPanel({
     const labelContent = helpBtn
       ? createEl('span', { class: 'settings-row__label-line' }, [meta.label, helpBtn])
       : meta.label;
-    const row = createEl('div', { class: `settings-row${meta.sub ? ' settings-row--sub' : ''}` }, [
+    const rowClass = `settings-row${meta.sub ? ' settings-row--sub' : ''}${meta.type === 'text' ? ' settings-row--text' : ''}`;
+    const row = createEl('div', { class: rowClass }, [
       createEl('label', { for: control.id || `${idPrefix}-${key}` }, [labelContent, sourceEl, noteEl]),
       createEl('div', { class: 'settings-row__control' }, [control, control.suggestions ?? null, reset]),
     ]);
@@ -273,7 +291,7 @@ export function createSettingsPanel({
       return overridden;
     };
     control.addEventListener('change', () => { syncAll(); if (key === 'enable_thinking') syncDefaults(); });
-    if (control.tagName === 'INPUT' && control.type !== 'checkbox') {
+    if ((control.tagName === 'INPUT' && control.type !== 'checkbox') || control.tagName === 'TEXTAREA') {
       control.addEventListener('input', syncAll);
     }
     reset.addEventListener('click', () => {

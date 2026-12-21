@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.564] - 2026-12-21
+
+`thinking.prefix` as a stored setting: the Thinking opener in Chat settings and the Presets editor (`src/heylook_llm/config.py`, `samplers.py`, `preset_api.py`, `conversation_generate_api.py`, `frontend/js/settings.js`, `frontend/core/ui/settings-panel.js`, `frontend/core/drawer.js`, `frontend/applets/presets/`, `frontend/applets/loom/index.js`, `frontend/css/app.css`).
+
+- **One declaration:** `ChatRequest.thinking_prefix` gained a sampler block (`request_only`, capability `thinking`, `depends_on: {enable_thinking: true}`, `wire_target: thinking.prefix`), so presets and conversations store it, `/v1/presets/schema` serves it (with `max_length`), and the page's `PARAM_META` hydrates from it. The block is also marked `content`: the registry derives `CONTENT_SAMPLER_FIELDS` and the sampling cascade skips it, so the opener's text never lands in `performance.sampling`, the per-message receipt, or `message_stats`.
+- **Presets:** resolve drops it with `thinking is disabled` when thinking resolves off, and otherwise sends it inside `messages_payload.thinking.prefix`. A flat `thinking_prefix` would have been ignored by `/v1/messages` without an error.
+- **Chat's generate route** sends a stored opener only on a fresh reply that thinks. It is left off on Continue, on a prompt ending in an assistant turn, and when thinking resolves off (explicit off, an off depth such as `none`, or the model's default), mirroring the page's `isThinkingOff`. The value stays on the document.
+- **UI:** a text sub-row under the thinking controls, hidden while thinking is off (Chat), and shown in the Presets editor only while the preset's Thinking is on or the field already holds text. Loom omits it (new `omitKeys` drawer option): its forks continue partial replies, which the server refuses with an opener. Preset cards and carried-settings summaries quote only the start of the text.
+- **Live check (isolated server, Gemma 4 26B and Qwen 4 35B, MLX):** the stored opener reached the prompt directly after each family's thinking opener (`<|channel>thought`, `<think>`), the model continued it, thinking closed cleanly, and no markers leaked. A fixed-seed A/B through Chat's route (3 prompts, 2 seeds, with and without the opener) showed the opener changing how thinking starts, from a task checklist to the concrete detail it asks for, and mostly shorter thinking; reply variety did not move beyond noise at this size. Records: `data/perf/prefix_ab_gemma4_26b_20261221.json`, `data/perf/prefix_ab_qwen4_35b_20261221.json`, harness `data/perf/prefix_ab_check_20261221.py` (local, gitignored).
+- Tests: `tests/unit/test_thinking_prefix.py` (generate-route send rules, receipt exclusion), `test_preset_api.py` (nesting and drop), `test_request_schema_parity.py`, `tests/e2e/settings-bag.test.mjs` (text control; Loom's declared exception).
+
 ## [2.0.563] - 2026-12-21
 
 Remove the last `loop_contrast` remnant (`src/heylook_llm/schema/messages.py`, `tests/unit/test_layer_cd.py`, `docs/api_contract/messages_and_inference.md`, `docs/sampling_and_steering_recipes.md`).

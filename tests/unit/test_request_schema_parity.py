@@ -28,7 +28,8 @@ from heylook_llm.schema.messages import MessageCreateRequest
 # renames deliberately: `thinking` carries the switch (a bool, or Anthropic's
 # object form) and the budget (`thinking.budget_tokens`, plan W7); v3 derives
 # the rename in messagesParams() rather than keeping a second bag.
-WIRE_ALIASES = {"enable_thinking": "thinking", "thinking_budget_tokens": "thinking"}
+WIRE_ALIASES = {"enable_thinking": "thinking", "thinking_budget_tokens": "thinking",
+                "thinking_prefix": "thinking"}
 
 # Fields that live on ONE side ON PURPOSE, each with the reason. A field that
 # shows up here without being added deliberately is the bug this file exists to
@@ -186,7 +187,7 @@ class TestRequestSchemaParity:
             "thinking_loop_guard", "layer_contrast",
         }
         assert set(EFFECTIVE_SAMPLER_KEYS) == expected_effective
-        assert set(REQUEST_SAMPLER_FIELDS) == expected_effective | {"seed"}
+        assert set(REQUEST_SAMPLER_FIELDS) == expected_effective | {"seed", "thinking_prefix"}
 
         node = shutil.which("node")
         if not node:
@@ -271,6 +272,7 @@ class TestRequestSchemaParity:
             "preserve_thinking",
             "thinking_budget_tokens",
             "thinking_loop_guard",
+            "thinking_prefix",
             "layer_contrast",
         }
         expected = (set(REQUEST_SAMPLER_FIELDS) - thinking_and_contrast) | {"stop_sequences"}

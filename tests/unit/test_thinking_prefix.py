@@ -255,3 +255,49 @@ class TestThinkingPrefixGGUF:
         )
         with pytest.raises(InvalidGenerationRequest, match="thinking.prefix"):
             p_plain._build_payload(req)
+
+
+@pytest.mark.unit
+class TestThinkingPrefixStoredSetting:
+    """thinking_prefix as a stored setting (presets, conversation params): Chat's
+    generate route sends it only on a fresh reply that thinks, and its text
+    never enters the content-free sampling receipt."""
+
+    _OFF_DEPTH = {"depth": {"variable": "reasoning_effort", "values": ["none", "high"],
+                            "aliases": {}, "off": ["none"], "unknown": "refuse"}}
+
+    @pytest.mark.parametrize("params, rows_end, continuing, default_on, caps, sent", [
+        ({}, "user", False, True, ["chat", "thinking"], True),                         # model default on
+        ({"enable_thinking": True}, "user", False, False, ["chat", "thinking"], True),  # explicit on beats default off
+        ({}, "user", False, False, ["chat", "thinking"], False),                       # model default off
+        ({"enable_thinking": False}, "user", False, True, ["chat", "thinking"], False),
+        ({"reasoning_effort": "none"}, "user", False, True,
+         ["chat", "thinking", "reasoning_effort"], False),                              # off depth
+        ({}, "assistant", True, True, ["chat", "thinking"], False),                   # continue
+        ({}, "assistant", False, True, ["chat", "thinking"], False),                  # trailing assistant
+        ({}, "user", False, True, ["chat"], False),                                    # no thinking capability
+    ])
+    def test_generate_route_sends_a_stored_prefix_only_on_fresh_thinking_replies(
+            self, params, rows_end, continuing, default_on, caps, sent):
+        from heylook_llm.conversation_generate_api import _build_chat_request
+
+        rows = [{"role": "user", "content_blocks": [{"type": "text", "text": "hi"}]}]
+        if rows_end == "assistant":
+            rows.append({"role": "assistant", "content_blocks": [{"type": "text", "text": "Once"}]})
+        conv = {"system_prompt": None, "params": {**params, "thinking_prefix": "Plan:\n"}}
+        req = _build_chat_request(
+            conv, rows, caps=caps, model_id="m", overrides={}, continuing=continuing,
+            dropped={"images": 0, "audio": 0}, media={}, thinking=self._OFF_DEPTH,
+            thinking_default_on=default_on,
+        )
+        assert req.thinking_prefix == ("Plan:\n" if sent else None)
+
+    def test_prefix_text_stays_out_of_the_sampling_receipt(self):
+        from heylook_llm.samplers import CONTENT_SAMPLER_FIELDS, resolve_effective_sampling_trace
+
+        assert CONTENT_SAMPLER_FIELDS == {"thinking_prefix"}
+        req = ChatRequest(model="m", messages=[{"role": "user", "content": "hi"}],
+                          enable_thinking=True, thinking_prefix="Plan:", seed=7)
+        trace = resolve_effective_sampling_trace(req, {}, thinking_capable=True)
+        assert "thinking_prefix" not in trace.values and "thinking_prefix" not in trace.sources
+        assert trace.values["seed"] == 7

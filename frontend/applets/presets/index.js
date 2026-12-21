@@ -34,7 +34,7 @@ import { openModalDialog } from '../../core/ui/dialog.js';
 import { api } from '../../js/api.js';
 import { createEl, debounce, setStatus, armedConfirm, createUnloadGuard, formatBytes } from '../../js/utils.js';
 import { readFact } from '../../js/engine.js';
-import { PARAM_META, derivePresetDraftingPill } from '../../js/settings.js';
+import { PARAM_META, derivePresetDraftingPill, shortText } from '../../js/settings.js';
 import { registerPageHotkeys } from '../../js/hotkeys.js';
 import { systemMediaPreviewSrc } from '../../js/prompt-section.js';
 import { wireElementDropFiles } from '../../js/clipboard-media.js';
@@ -462,6 +462,7 @@ function knobText(key, value) {
   const meta = PARAM_META[key];
   const label = (meta?.label ?? key).toLowerCase();
   if (meta?.type === 'thinking') return `${label} ${value ? 'on' : 'off'}`;
+  if (meta?.type === 'text') return `${label} "${shortText(value)}"`;
   return `${label} ${value}`;
 }
 

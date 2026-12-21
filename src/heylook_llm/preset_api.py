@@ -603,6 +603,7 @@ class FittedPresets:
     param_sources: dict[str, str]
     shadowed: list[ShadowedItem]
     dropped: list[DroppedResolutionItem] = dc_field(default_factory=list)
+    wire_prefix: str | None = None
 
 
 def compose_preset_layers(
@@ -807,6 +808,7 @@ def fit_composed_to_model(
     # (providers, capability, depends_on) with bespoke check_depth & wire capture.
     wire_budget: int | None = None
     wire_depth: str | None = None
+    wire_prefix: str | None = None
     for key in REQUEST_SAMPLER_FIELDS:
         if key == "enable_thinking" or key not in merged:
             continue
@@ -856,6 +858,8 @@ def fit_composed_to_model(
         elif key == "thinking_budget_tokens":
             val = int(val)
             wire_budget = val
+        elif key == "thinking_prefix":
+            wire_prefix = str(val)
         resolved_params[key] = val
         if key in composed.param_sources:
             filtered_sources[key] = composed.param_sources[key]
@@ -877,6 +881,7 @@ def fit_composed_to_model(
         wire_thinking_type=wire_thinking_type,
         wire_budget=wire_budget,
         wire_depth=wire_depth,
+        wire_prefix=wire_prefix,
         tags=composed.tags,
         param_sources=filtered_sources,
         shadowed=composed.shadowed,
@@ -901,19 +906,22 @@ def to_messages_payload(
     elif fitted.system_prompt is not None:
         payload["system"] = fitted.system_prompt
 
-    if fitted.wire_thinking_type is not None or fitted.wire_budget is not None:
+    if (fitted.wire_thinking_type is not None or fitted.wire_budget is not None
+            or fitted.wire_prefix is not None):
         thinking_obj: dict[str, Any] = {}
         if fitted.wire_thinking_type is not None:
             thinking_obj["type"] = fitted.wire_thinking_type
         if fitted.wire_budget is not None:
             thinking_obj["budget_tokens"] = fitted.wire_budget
+        if fitted.wire_prefix is not None:
+            thinking_obj["prefix"] = fitted.wire_prefix
         payload["thinking"] = thinking_obj
 
     if fitted.wire_depth is not None:
         payload["reasoning_effort"] = fitted.wire_depth
 
     for key, val in fitted.resolved_params.items():
-        if key in ("enable_thinking", "thinking_budget_tokens", "reasoning_effort"):
+        if key in ("enable_thinking", "thinking_budget_tokens", "thinking_prefix", "reasoning_effort"):
             continue
         payload[key] = val
 

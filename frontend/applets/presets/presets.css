@@ -463,6 +463,9 @@
     .preset-edit__row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
     .preset-edit__row .input { width: 7.5rem; flex: 0 0 auto; text-align: right; }
     .preset-edit__row select.input { text-align: left; }
+    /* A text setting (the thinking opener) spans the knob grid, its box under its name. */
+    .preset-edit__row--text { grid-column: 1 / -1; flex-wrap: wrap; }
+    .preset-edit__row--text .preset-edit__text { flex: 1 1 100%; width: 100%; text-align: left; resize: vertical; }
     .preset-edit__buttons { display: flex; gap: 0.4rem; margin-top: 0.4rem; }
 
     @supports (field-sizing: content) {

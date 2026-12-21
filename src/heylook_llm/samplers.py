@@ -114,6 +114,7 @@ def _derive_sampler_registry() -> tuple[
     tuple[str, ...],
     dict[str, dict[str, Any]],
     frozenset[str],
+    frozenset[str],
 ]:
     """Derive all sampler key lists and declarative rules directly from
     ``ChatRequest.model_fields`` ``json_schema_extra["sampler"]`` (single source
@@ -124,6 +125,7 @@ def _derive_sampler_registry() -> tuple[
     request_only: list[str] = []
     specs: dict[str, dict[str, Any]] = {}
     mlx_only: list[str] = []
+    content: list[str] = []
 
     for name, field_info in ChatRequest.model_fields.items():
         extra = field_info.json_schema_extra
@@ -154,15 +156,21 @@ def _derive_sampler_registry() -> tuple[
             effective.append(name)
         if providers == ('mlx',):
             mlx_only.append(name)
+        if raw.get('content'):
+            content.append(name)
 
     eff_tuple = tuple(effective)
     req_tuple = eff_tuple + tuple(request_only)
-    return eff_tuple, req_tuple, specs, frozenset(mlx_only)
+    return eff_tuple, req_tuple, specs, frozenset(mlx_only), frozenset(content)
 
 
-EFFECTIVE_SAMPLER_KEYS, REQUEST_SAMPLER_FIELDS, SAMPLER_FIELD_SPECS, MLX_ONLY_SAMPLER_KEYS = (
-    _derive_sampler_registry()
-)
+# CONTENT_SAMPLER_FIELDS: stored and sent like any setting, but the value is
+# prompt text (thinking_prefix), so it never enters the effective-sampling
+# values that `performance.sampling` reports and message_stats persists.
+(
+    EFFECTIVE_SAMPLER_KEYS, REQUEST_SAMPLER_FIELDS, SAMPLER_FIELD_SPECS,
+    MLX_ONLY_SAMPLER_KEYS, CONTENT_SAMPLER_FIELDS,
+) = _derive_sampler_registry()
 
 
 def _annotation_type_name(annotation: Any) -> str:
@@ -209,6 +217,7 @@ def build_sampler_schema() -> dict[str, dict[str, Any]]:
                 ('gt', 'exclusive_min'),
                 ('le', 'max'),
                 ('lt', 'exclusive_max'),
+                ('max_length', 'max_length'),
             ):
                 val = getattr(meta, attr, None)
                 if val is not None:
@@ -288,6 +297,8 @@ def resolve_effective_sampling_trace(
             sources[k] = "model"
 
     for field in REQUEST_SAMPLER_FIELDS:
+        if field in CONTENT_SAMPLER_FIELDS:
+            continue
         value = getattr(request, field, None)
         if value is not None:
             merged[field] = value

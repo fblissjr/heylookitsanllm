@@ -293,7 +293,10 @@ the document loads, the model switches or a preset is applied, and names it. The
 Since v2.0.172 `on` is offered only when `depth.default` is null or folded into `off` (a
 stored bare `enable_thinking: true` otherwise shows as `level:<default>`), and
 `thinking_budget_tokens` is an indented sub-row of that control, hidden while thinking is
-off and absent when `engine.thinking.budget.enforced` is false.
+off and absent when `engine.thinking.budget.enforced` is false. Since v2.0.564
+`thinking_prefix` ("Thinking opener", `#set-thinking_prefix`) is a text sub-row under the
+same rule; Loom leaves it out of its panel (`omitKeys`) because its forks continue partial
+replies, and the Presets editor shows it only while the preset's Thinking is on.
 Off keeps the stored level. A verbatim template with no switch keeps a text box with
 suggestions (`#set-reasoning_effort`). `changes_prefix` adds the note that changing it
 mid-conversation re-processes the conversation.

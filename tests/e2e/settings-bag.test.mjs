@@ -355,7 +355,11 @@ test('createServerStore skips re-emitting models/admin when forced refreshes ret
 test('PARAM_META contract: Settings panel, Presets knobControl, and Loom sanitizeParamsForModel stay in sync', async () => {
   const { knobControl } = await import('../../frontend/applets/presets/index.js');
   const { sanitizeParamsForModel } = await import('../../frontend/applets/loom/substrates.js');
-  const allowedTypes = new Set(['number', 'thinking', 'depth', 'tristate', 'select', 'checkbox']);
+  const allowedTypes = new Set(['number', 'thinking', 'depth', 'tristate', 'select', 'checkbox', 'text']);
+  // Keys Loom deliberately never sends, each with why: a new entry needs a reason.
+  const LOOM_UNSENT = {
+    thinking_prefix: 'forks continue partial replies, which a thinking opener cannot join (server 400)',
+  };
   const allCaps = ['chat', ...new Set(Object.values(PARAM_META).map((m) => m.requiresCap).filter(Boolean))];
   const fullModel = {
     id: 'full-model',
@@ -387,7 +391,9 @@ test('PARAM_META contract: Settings panel, Presets knobControl, and Loom sanitiz
         ? meta.options[0]
         : meta.type === 'depth'
           ? 'high'
-          : String(meta.min ?? 1);
+          : meta.type === 'text'
+            ? 'Plan:\n'
+            : String(meta.min ?? 1);
     const ctrl = knobControl(key, meta, initial, `preset-${key}`);
     if (meta.type === 'thinking' || meta.type === 'checkbox' || meta.type === 'tristate') {
       assert.equal(ctrl.el.tagName, 'SELECT', `Presets knobControl must render <select> for ${key} (${meta.type})`);
@@ -399,6 +405,11 @@ test('PARAM_META contract: Settings panel, Presets knobControl, and Loom sanitiz
     } else if (meta.type === 'select') {
       assert.equal(ctrl.el.tagName, 'SELECT', `Presets knobControl must render <select> for ${key}`);
       assert.equal(ctrl.read(), meta.options[0]);
+    } else if (meta.type === 'text') {
+      assert.equal(ctrl.el.tagName, 'TEXTAREA', `Presets knobControl must render <textarea> for ${key}`);
+      assert.equal(ctrl.read(), 'Plan:\n', 'a text setting is stored as typed');
+      ctrl.el.value = '  \n ';
+      assert.equal(ctrl.read(), null, 'whitespace-only text is unset');
     } else if (meta.type === 'number') {
       assert.equal(ctrl.el.type, 'number', `Presets knobControl must render number input for ${key}`);
       assert.equal(ctrl.read(), meta.min ?? 1);
@@ -428,6 +439,7 @@ test('PARAM_META contract: Settings panel, Presets knobControl, and Loom sanitiz
     presence_penalty: 0.2,
     layer_contrast: 0.6,
     seed: 42,
+    thinking_prefix: 'Plan:',
   };
   for (const key of Object.keys(PARAM_META)) {
     assert.ok(key in sample, `contract sample missing PARAM_META key "${key}"`);
@@ -437,6 +449,8 @@ test('PARAM_META contract: Settings panel, Presets knobControl, and Loom sanitiz
   for (const key of Object.keys(PARAM_META)) {
     if (key === 'enable_thinking' || key === 'thinking_budget_tokens') {
       assert.deepEqual(params.thinking, { type: 'enabled', budget_tokens: 256 });
+    } else if (key in LOOM_UNSENT) {
+      assert.equal(key in params, false, `Loom must not send ${key}: ${LOOM_UNSENT[key]}`);
     } else {
       assert.equal(params[key], sample[key], `Loom sanitizeParamsForModel dropped ${key}`);
     }

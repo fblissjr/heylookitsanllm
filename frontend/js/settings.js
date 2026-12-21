@@ -35,6 +35,13 @@ export const PARAM_META = {
   thinking_loop_guard:     { label: 'Thinking loop guard', type: 'select', options: ['off', 'standard', 'strict'],
                              section: 'thinking', requiresCap: 'thinking_loop_guard', sub: true,
                              note: 'Detects repeating loops inside thinking and closes cleanly so the answer continues (MLX only).' },
+  // Text the model's thinking starts with (`thinking.prefix` on the wire).
+  // Stored like seed; the server leaves it off on Continue and whenever
+  // thinking resolves off, the same cases that hide this row.
+  thinking_prefix:         { label: 'Thinking opener', type: 'text', section: 'thinking', requiresCap: 'thinking',
+                             sub: true, dependsOn: { enable_thinking: true }, maxLength: 4096,
+                             placeholder: 'e.g. Skip the obvious first idea. Start from one odd detail:',
+                             note: 'The model\'s thinking starts with these words. Not used on Continue.' },
   temperature:             { label: 'Temperature', type: 'number', min: 0, max: 2, step: 0.05, section: 'core' },
   max_tokens:              { label: 'Max tokens', type: 'number', min: 1, max: 65536, step: 1, section: 'core' },
   top_p:                   { label: 'Top-p', type: 'number', min: 0, max: 1, step: 0.01, section: 'core' },
@@ -130,6 +137,9 @@ export function hydratePresetSchema(schema) {
       } else if (spec.help === null) {
         delete meta.help;
       }
+    }
+    if (meta.type === 'text' && typeof spec.max_length === 'number' && Number.isFinite(spec.max_length)) {
+      meta.maxLength = spec.max_length;
     }
     if (meta.type === 'number') {
       if (typeof spec.min === 'number' && Number.isFinite(spec.min)) {
@@ -326,10 +336,17 @@ export function documentScopeNote(noun, hasActive) {
     : `The next ${noun} you start is created with these. Not saved until then.`;
 }
 
+// A text setting can run to thousands of characters: a summary quotes its start.
+export function shortText(value, max = 32) {
+  const flat = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}\u2026` : flat;
+}
+
 function formatCarriedItem(key, value) {
   if (key === 'enable_thinking') return value ? 'Thinking on' : 'Thinking off';
   if (key === 'reasoning_effort') return `Depth ${value}`;
   if (key === 'preserve_thinking') return value ? 'Keep thinking on' : 'Keep thinking off';
+  if (PARAM_META[key]?.type === 'text') return `${PARAM_META[key].label} "${shortText(value)}"`;
   if (typeof value === 'boolean') return `${PARAM_META[key]?.label ?? key} ${value ? 'on' : 'off'}`;
   return `${PARAM_META[key]?.label ?? key} ${value}`;
 }

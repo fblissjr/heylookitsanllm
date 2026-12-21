@@ -61,6 +61,10 @@
 
 /* A sampler row's control side: the input plus its reset. */
 
+/* A text setting (the thinking opener) takes the full row under its name. */
+.settings-row--text .settings-row__control { flex: 1 1 100%; }
+.settings-row .settings-row__text { width: 100%; text-align: left; resize: vertical; }
+
 .settings-row__control {
   display: flex;
   align-items: center;

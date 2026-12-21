@@ -879,6 +879,7 @@ class TestPresetResolveEndpoints:
                     "reasoning_effort": "high",
                     "layer_contrast": 0.6,
                     "temperature": 0.7,
+                    "thinking_prefix": "Plan:",
                     "legacy_unknown": 123,
                 },
                 "tags": ["t1"],
@@ -905,6 +906,7 @@ class TestPresetResolveEndpoints:
         )
         dropped_keys = {d.key: d.reason for d in fitted_off.dropped}
         assert dropped_keys["thinking_budget_tokens"] == "thinking is disabled"
+        assert dropped_keys["thinking_prefix"] == "thinking is disabled"
         assert "reasoning_effort" in dropped_keys
         assert "layer_contrast" in dropped_keys
         assert "legacy_unknown" in dropped_keys
@@ -918,7 +920,7 @@ class TestPresetResolveEndpoints:
                 "name": "Uncap",
                 "system_prompt": "Sys.",
                 "system_media": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}],
-                "params": {"thinking_budget_tokens": 0, "reasoning_effort": "high"},
+                "params": {"thinking_budget_tokens": 0, "reasoning_effort": "high", "thinking_prefix": "Plan:"},
             }
         ])
         fitted_on = fit_composed_to_model(
@@ -931,13 +933,17 @@ class TestPresetResolveEndpoints:
         )
         assert fitted_on.dropped == []
         assert fitted_on.system_media_placement == "native"
-        assert fitted_on.resolved_params == {"thinking_budget_tokens": 0, "reasoning_effort": "high"}
+        assert fitted_on.resolved_params == {
+            "thinking_budget_tokens": 0, "reasoning_effort": "high", "thinking_prefix": "Plan:"}
         payload = to_messages_payload(
             fitted_on,
             model_id="test-mlx",
             resolved_media_blocks=[{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}],
         )
-        assert payload["thinking"] == {"budget_tokens": 0}
+        # The prefix rides INSIDE the thinking object (/v1/messages ignores an
+        # unknown top-level key, so a flat `thinking_prefix` would be lost).
+        assert payload["thinking"] == {"budget_tokens": 0, "prefix": "Plan:"}
+        assert "thinking_prefix" not in payload
         assert payload["reasoning_effort"] == "high"
         assert isinstance(payload["system"], list) and len(payload["system"]) == 2
 

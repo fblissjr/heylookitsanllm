@@ -128,6 +128,9 @@ export default createApplet({
       bag: s.settingsBag,
       ...s.docSettings.drawerProps(),
       samplers: 'enabled',
+      // Forks continue partial replies, which a thinking opener cannot join
+      // (the server refuses it), and sanitizeParamsForModel never sends it.
+      omitKeys: ['thinking_prefix'],
       scope: () => 'Applies to Fork 1 and any Arm without an override.',
       sections: () => [s.presetBar.buildSection(), s.promptSection.element],
       onOpen: s.presetBar.onDrawerOpen,
