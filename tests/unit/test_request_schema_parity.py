@@ -301,7 +301,8 @@ class TestRequestSchemaParity:
         assert proc.returncode == 0, f"failed to import PARAM_META: {proc.stderr}"
         param_meta = json.loads(proc.stdout)
         js_arm_keys = {
-            k for k, m in param_meta.items() if m.get("section") != "thinking" and k != "layer_contrast"
+            k for k, m in param_meta.items()
+            if m.get("section") != "thinking" and k not in {"layer_contrast", "thinking_loop_guard"}
         } | {"stop_sequences"}
         assert js_arm_keys == set(BranchArmParams.model_fields), (
             f"loom/runner.js _BRANCH_ARM_KEYS derivation drifted from BranchArmParams: "

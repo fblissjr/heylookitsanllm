@@ -214,7 +214,7 @@ export async function runSequentialForks({
 
 const _BRANCH_ARM_KEYS = Object.freeze([
   ...Object.entries(PARAM_META)
-    .filter(([k, m]) => m.section !== 'thinking' && k !== 'layer_contrast')
+    .filter(([k, m]) => m.section !== 'thinking' && k !== 'layer_contrast' && k !== 'thinking_loop_guard')
     .map(([k]) => k),
   'stop_sequences',
 ]);

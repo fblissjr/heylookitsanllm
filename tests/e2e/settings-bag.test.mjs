@@ -551,11 +551,11 @@ test('Wave 2B: hydratePresetSchema preserves help/description, formatHelpBadges 
     assert.equal(mapped[0].label, 'Drafting: Lossless');
     assert.equal(mapped[9].label, 'custom flag');
 
-    // Drafting pill derivation.
-    assert.deepEqual(derivePresetDraftingPill({ params: { temperature: 0.7 } }), { kind: 'fast', label: 'Fast draft' });
+    // Drafting pill derivation: only surface "Drafting off" when drafting is disabled.
+    assert.equal(derivePresetDraftingPill({ params: { temperature: 0.7 } }), null);
     assert.deepEqual(derivePresetDraftingPill({ params: { layer_contrast: 0.8 } }), { kind: 'off', label: 'Drafting off' });
     assert.deepEqual(derivePresetDraftingPill({ params: { adaptive_target: 0.5 } }), { kind: 'off', label: 'Drafting off' });
-    assert.deepEqual(derivePresetDraftingPill({ params: { layer_contrast: 0 } }), { kind: 'fast', label: 'Fast draft' });
+    assert.equal(derivePresetDraftingPill({ params: { layer_contrast: 0 } }), null);
     assert.equal(derivePresetDraftingPill({ kind: 'base', params: {} }), null);
   } finally {
     Object.keys(PARAM_META.temperature).forEach((k) => delete PARAM_META.temperature[k]);

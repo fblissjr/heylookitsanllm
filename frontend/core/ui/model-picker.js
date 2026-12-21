@@ -21,6 +21,11 @@ export function drawerModelProps(getRow, { getAdminRow = null } = {}) {
     modelDefaults: () => ({ enable_thinking: row()?.thinking_default ?? null }),
     samplerDefaults: () => row()?.sampler_defaults ?? null,
     samplerSources: () => row()?.sampler_sources ?? null,
+    provider: () => row()?.provider ?? null,
+    hasDrafter: () => {
+      const spec = adminRow()?.engine?.speculative ?? row()?.engine?.speculative;
+      return Boolean(readFact(spec?.drafter)) && readFact(spec?.in_force) !== false;
+    },
   };
 }
 

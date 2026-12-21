@@ -90,11 +90,21 @@ function commitAsTyped(bag, input, key, parse) {
   input.addEventListener('change', commit);
 }
 
+function formatUnsetLabel(shown) {
+  return shown ? `Default (${shown})` : 'Default';
+}
+
+function tristateDefaultText(rawFallback, meta) {
+  if (rawFallback === true) return meta?.defaultTrueLabel ?? defaultText(true);
+  if (rawFallback === false) return meta?.defaultFalseLabel ?? defaultText(false);
+  return defaultText(rawFallback);
+}
+
 function bindDepthControl(bag, key, lookup, thinking, idPrefix) {
   const depth = thinking?.depth ?? null;
   const values = depth?.values ?? [];
   const fallback = lookup(key) ?? depth?.default ?? null;
-  const autoLabel = fallback ? `auto (${fallback})` : 'auto (template default)';
+  const autoLabel = formatUnsetLabel(fallback);
   const stored = bag.get(key) ?? null;
   if (depth?.unknown === 'verbatim') {
     const listId = `${idPrefix}-${key}-values`;
@@ -159,11 +169,11 @@ function bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix)
   if (meta.type === 'depth') return bindDepthControl(bag, key, lookup, thinking, idPrefix);
   if (meta.type === 'tristate') {
     const rawFallback = lookup(key) ?? (key === 'preserve_thinking' ? thinking?.preserve_thinking?.default ?? null : null);
-    const shown = defaultText(rawFallback);
+    const shown = tristateDefaultText(rawFallback, meta);
     const sel = createEl('select', { id: `${idPrefix}-${key}`, class: 'input' }, [
-      createEl('option', { value: '' }, [shown ? `auto (${shown})` : 'auto']),
-      createEl('option', { value: 'true' }, ['on']),
-      createEl('option', { value: 'false' }, ['off']),
+      createEl('option', { value: '' }, [formatUnsetLabel(shown)]),
+      createEl('option', { value: 'true' }, [meta.trueLabel ?? 'On']),
+      createEl('option', { value: 'false' }, [meta.falseLabel ?? 'Off']),
     ]);
     const stored = bag.get(key);
     sel.value = stored === true ? 'true' : (stored === false ? 'false' : '');
@@ -173,9 +183,9 @@ function bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix)
     return sel;
   }
   if (meta.type === 'select') {
-    const shown = describe(key);
+    const shown = describe(key) ?? (key === 'thinking_loop_guard' ? 'off' : null);
     const sel = createEl('select', { id: `${idPrefix}-${key}`, class: 'input' }, [
-      createEl('option', { value: '' }, [shown ? `auto (${shown})` : 'auto']),
+      createEl('option', { value: '' }, [formatUnsetLabel(shown)]),
       ...meta.options.map((o) => createEl('option', { value: o }, [o])),
     ]);
     sel.value = bag.get(key) ?? '';
@@ -230,6 +240,8 @@ export function createSettingsPanel({
   onApplyPreset = null,
   disabled = false,
   idPrefix = 'set',
+  provider = null,
+  hasDrafter = false,
   // Keys this surface does not send (Loom has no thinking-opener wiring).
   omit = null,
 } = {}) {
@@ -244,6 +256,40 @@ export function createSettingsPanel({
   };
   const describe = (key) => defaultText(lookup(key));
   const sourceOf = (key) => (describe(key) !== null ? SOURCE_LABEL[samplerSources?.[key]] ?? null : null);
+  const effective = (key) => {
+    const raw = bag.get(key);
+    return raw !== null && raw !== undefined ? raw : lookup(key);
+  };
+  const warnText = (key) => {
+    if (key === 'min_p' || key === 'top_n_sigma') {
+      const val = effective(key);
+      const topK = effective('top_k');
+      const topP = effective('top_p');
+      if (val != null && Number(val) > 0 && (
+        (topK != null && Number(topK) > 0)
+        || (topP != null && Number(topP) < 1)
+      )) {
+        return 'Also clipped by Top-p / Top-k; set Top-p 1 and Top-k 0 to use this alone.';
+      }
+      return null;
+    }
+    if (key === 'layer_contrast') {
+      const val = effective('layer_contrast');
+      if (hasDrafter && val != null && Number(val) > 0) {
+        return 'Disables speculative drafting on this model (slower decode).';
+      }
+      return null;
+    }
+    if (key === 'max_tokens') {
+      const maxTok = effective('max_tokens');
+      const budget = effective('thinking_budget_tokens');
+      if (!thinkingOff() && maxTok != null && Number(maxTok) <= 2048 && !(budget != null && Number(budget) > 0)) {
+        return 'Thinking shares Max tokens — set a Thinking token cap so thinking cannot use the whole reply.';
+      }
+      return null;
+    }
+    return null;
+  };
 
   for (const [key, meta] of Object.entries(PARAM_META)) {
     if (meta.foldedInto) continue;
@@ -255,10 +301,13 @@ export function createSettingsPanel({
     const control = bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix);
     const noteText = meta.type === 'thinking' ? () => thinkingNote(thinking)
       : key === 'thinking_budget_tokens' ? () => budgetNote(thinking, bag.get(key), lookup(key))
+      : key === 'xtc_probability' && provider === 'gguf'
+        ? () => 'GGUF uses coin-flip XTC and applies it inside thinking too (unlike MLX).'
       : key === 'preserve_thinking' && thinking?.preserve_thinking?.scope === 'tool_calls'
         ? () => `${meta.note} This template only toggles replay on tool-call turns.`
       : () => meta.note ?? null;
     const noteEl = createEl('span', { class: 'settings-row__note muted small' });
+    const warnEl = createEl('span', { class: 'settings-row__warn small', hidden: true });
     const sourceEl = createEl('span', { class: 'settings-row__note muted small' });
     const reset = createEl('button', {
       class: 'settings-row__reset',
@@ -272,7 +321,7 @@ export function createSettingsPanel({
       : meta.label;
     const rowClass = `settings-row${meta.sub ? ' settings-row--sub' : ''}${meta.type === 'text' ? ' settings-row--text' : ''}`;
     const row = createEl('div', { class: rowClass }, [
-      createEl('label', { for: control.id || `${idPrefix}-${key}` }, [labelContent, sourceEl, noteEl]),
+      createEl('label', { for: control.id || `${idPrefix}-${key}` }, [labelContent, sourceEl, noteEl, warnEl]),
       createEl('div', { class: 'settings-row__control' }, [control, control.suggestions ?? null, reset]),
     ]);
     const sync = () => {
@@ -286,6 +335,9 @@ export function createSettingsPanel({
       const text = noteText();
       noteEl.hidden = !text;
       if (noteEl.textContent !== (text ?? '')) noteEl.textContent = text ?? '';
+      const warn = warnText(key);
+      warnEl.hidden = !warn;
+      if (warnEl.textContent !== (warn ?? '')) warnEl.textContent = warn ?? '';
       if (key === 'thinking_budget_tokens') noteEl.title = budgetReason(thinking) ?? '';
       row.hidden = dependencyHidden(meta);
       return overridden;
@@ -353,9 +405,11 @@ export function createSettingsPanel({
       if (meta.type === 'number') control.placeholder = describe(key) ?? meta.blank ?? 'auto';
       else if (meta.type === 'select' || meta.type === 'tristate') {
         const rawFallback = lookup(key) ?? (key === 'preserve_thinking' ? thinking?.preserve_thinking?.default ?? null : null);
-        const shown = defaultText(rawFallback);
+        const shown = meta.type === 'tristate'
+          ? tristateDefaultText(rawFallback, meta)
+          : (defaultText(rawFallback) ?? (key === 'thinking_loop_guard' ? 'off' : null));
         const blank = control.querySelector('option[value=""]');
-        if (blank) blank.textContent = shown ? `auto (${shown})` : 'auto';
+        if (blank) blank.textContent = formatUnsetLabel(shown);
       }
     }
   }

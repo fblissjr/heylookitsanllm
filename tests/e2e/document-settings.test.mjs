@@ -183,9 +183,10 @@ test('createDocumentSettings carries sampler overrides only, resets non-silently
   assert.equal(ctx.badges.at(-1).active, false);
 });
 
-test('drawerModelProps derives all 6 drawer getters from one model row with admin overlay', () => {
+test('drawerModelProps derives drawer getters from one model row with admin overlay', () => {
   const row = {
     id: 'gemma4',
+    provider: 'mlx',
     capabilities: ['thinking', 'vision'],
     thinking_default: true,
     sampler_defaults: { temperature: 1.0 },
@@ -193,6 +194,7 @@ test('drawerModelProps derives all 6 drawer getters from one model row with admi
     engine: {
       thinking: { switch: { variable: 'enable_thinking', default: true } },
       decoding: { request_fields: { value: ['temperature', 'enable_thinking'] } },
+      speculative: { drafter: { value: 'gemma4-mtp' }, in_force: { value: true } },
     },
   };
   const adminRow = {
@@ -207,6 +209,8 @@ test('drawerModelProps derives all 6 drawer getters from one model row with admi
   assert.deepEqual(props.samplerDefaults(), { temperature: 1.0 });
   assert.deepEqual(props.samplerSources(), { temperature: 'vendor' });
   assert.deepEqual(props.requestFields(), ['temperature', 'enable_thinking', 'layer_contrast']);
+  assert.equal(props.provider(), 'mlx');
+  assert.equal(props.hasDrafter(), true);
   assert.ok(props.thinking()?.switch);
 });
 

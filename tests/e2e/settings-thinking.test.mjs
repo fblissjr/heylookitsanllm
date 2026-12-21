@@ -350,6 +350,7 @@ test('thinking_loop_guard is capability-gated, hides when thinking off, and flow
   );
   assert.ok(guardRow, 'expected .settings-row wrapping #set-thinking_loop_guard');
   assert.equal(guardRow.hidden, false, 'guard row should be visible while thinking is enabled');
+  assert.equal(sel.children[0].children[0].textContent, 'Default (off)');
 
   // Turning thinking off must hide the thinking_loop_guard sub-row.
   bag.set('enable_thinking', false);
@@ -563,7 +564,9 @@ test('preserve_thinking is capability-gated, stays visible when thinking is off,
     (n) => n.className.includes('settings-row') && n.find?.((c) => c.id === 'set-preserve_thinking'),
   );
   assert.equal(row.hidden, false, 'preserve_thinking stays visible even when thinking is off');
-  assert.equal(sel.children[0].children[0].textContent, 'auto (off)');
+  assert.equal(sel.children[0].children[0].textContent, 'Default (dropped)');
+  assert.equal(sel.children[1].children[0].textContent, 'Include');
+  assert.equal(sel.children[2].children[0].textContent, 'Drop');
   const rowText = JSON.stringify(row);
   assert.ok(rowText.includes('tool-call turns'), 'expected tool-call scope note');
 
@@ -581,4 +584,64 @@ test('preserve_thinking is capability-gated, stays visible when thinking is off,
   const dropped = bag.reconcile({ caps: ['chat', 'thinking'], thinking: null });
   assert.equal(dropped.length, 1);
   assert.equal(dropped[0].key, 'preserve_thinking');
+});
+
+test('createSettingsPanel shows live contextual warnings and provider-aware XTC note', () => {
+  const rowOf = (panel, id) => panel.find(
+    (n) => n.className.includes('settings-row') && !n.className.includes('settings-row__')
+      && n.find?.((c) => c.id === id),
+  );
+  const warnOf = (panel, id) => rowOf(panel, id)?.find?.((n) => n.className.includes('settings-row__warn'));
+  const noteOf = (panel, id) => rowOf(panel, id)?.findAll?.((n) => n.className.includes('settings-row__note'))?.at(-1);
+
+  const bag = createSettingsBag();
+  bag.setMany({ min_p: 0.05, layer_contrast: 0.7, max_tokens: 1024 });
+  const panel = createSettingsPanel({
+    bag,
+    caps: ['chat', 'thinking', 'thinking_budget', 'layer_contrast'],
+    modelDefaults: { enable_thinking: true },
+    samplerDefaults: { top_p: 0.95, top_k: 64 },
+    provider: 'gguf',
+    hasDrafter: true,
+  });
+
+  // 1. Stacked truncation warning on min_p
+  const minPWarn = warnOf(panel, 'set-min_p');
+  assert.equal(minPWarn.hidden, false);
+  assert.match(minPWarn.textContent, /Top-p \/ Top-k/);
+
+  // Setting Top-p = 1 and Top-k = 0 clears the warning
+  bag.setMany({ top_p: 1, top_k: 0 });
+  const minPInput = panel.find((n) => n.id === 'set-min_p');
+  minPInput.value = '0.05';
+  for (const fn of minPInput.listeners.input || []) fn({ target: minPInput });
+  assert.equal(minPWarn.hidden, true);
+
+  // 2. Layer contrast drafting warning when model has drafter
+  const lcWarn = warnOf(panel, 'set-layer_contrast');
+  assert.equal(lcWarn.hidden, false);
+  assert.match(lcWarn.textContent, /Disables speculative drafting/);
+
+  // 3. Low max_tokens + uncapped thinking warning
+  const maxWarn = warnOf(panel, 'set-max_tokens');
+  assert.equal(maxWarn.hidden, false);
+  assert.match(maxWarn.textContent, /Thinking token cap/);
+
+  // Setting a thinking cap clears the warning
+  bag.set('thinking_budget_tokens', 256);
+  const maxInput = panel.find((n) => n.id === 'set-max_tokens');
+  maxInput.value = '1024';
+  for (const fn of maxInput.listeners.input || []) fn({ target: maxInput });
+  assert.equal(maxWarn.hidden, true);
+
+  // 4. Provider-aware XTC note on GGUF vs MLX
+  const xtcNoteGguf = noteOf(panel, 'set-xtc_probability');
+  assert.match(xtcNoteGguf.textContent, /GGUF uses coin-flip XTC/);
+  const mlxPanel = createSettingsPanel({
+    bag: createSettingsBag(),
+    caps: ['chat'],
+    provider: 'mlx',
+  });
+  const xtcNoteMlx = noteOf(mlxPanel, 'set-xtc_probability');
+  assert.match(xtcNoteMlx.textContent, /SS_XTC on MLX/);
 });

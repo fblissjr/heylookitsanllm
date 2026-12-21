@@ -23,7 +23,7 @@ Companion docs: [docs/rules/frontend.md](../docs/rules/frontend.md), [docs/wiki/
 | Reactive model `<select>` & single-callback drawer model props | `createModelPicker`, `drawerModelProps` | `core/ui/model-picker.js` |
 | Shared document settings orchestration (bag, preset bar, prompt section, carried bar, drawer) | `createDocumentSettings` | `core/ui/document-settings.js` |
 | Schema-driven `?` contextual sampler help (desktop popover + compact `--vvh` sheet) | `createKnobHelpTrigger`, `buildKnobHelpBody`, `hasKnobHelp` | `core/ui/knob-help.js` |
-| Isolated per-applet sampler state, `PARAM_META`, schema help badges, drafting pills, new-doc carry & reset bar | `createSettingsBag`, `PARAM_META`, `HELP_BADGE_LABELS`, `formatHelpBadges`, `derivePresetDraftingPill`, `carrySamplerParamsForNewDoc`, `createCarriedBar`, `droppedNote`, `rowModel`, `rowThinking` | `js/settings.js` |
+| Isolated per-applet sampler state, `PARAM_META`, schema help badges, `Drafting off` pills, new-doc carry & reset bar | `createSettingsBag`, `PARAM_META`, `HELP_BADGE_LABELS`, `formatHelpBadges`, `derivePresetDraftingPill`, `carrySamplerParamsForNewDoc`, `createCarriedBar`, `droppedNote`, `rowModel`, `rowThinking` | `js/settings.js` |
 | Settings panel controls bound to a `SettingsBag` | `createSettingsPanel` | `core/ui/settings-panel.js` |
 | Model config form, RAM fit meter, prefix snapshots, & mobile chat-template editor | `createModelConfigEditor`, `buildPrefixSnapshotPanel`, `buildChatTemplatePanel`, `hasUnsavedTemplate` | `js/model-config.js`, `js/model-template-editor.js` |
 | Preset Recipe Card, provenance, Save/Overwrite sheet | `createPresetBar`, `paintPresetChip` (pure helpers in `js/preset-bar-logic.js`) | `js/preset-bar.js`, `js/preset-bar-logic.js` |

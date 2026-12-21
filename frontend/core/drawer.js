@@ -197,6 +197,8 @@ function buildSamplersPanel(current) {
     modelDefaults: current?.modelDefaults?.() ?? {},
     samplerDefaults: current?.samplerDefaults?.() ?? null,
     samplerSources: current?.samplerSources?.() ?? null,
+    provider: current?.provider?.() ?? null,
+    hasDrafter: current?.hasDrafter?.() ?? false,
     thinking: current?.thinking?.() ?? null,
     requestFields: current?.requestFields?.() ?? null,
     omit: current?.omitKeys ?? null,

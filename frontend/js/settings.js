@@ -26,14 +26,17 @@ export const PARAM_META = {
   // off the model row (`engine.thinking.depth`), in the template's spelling.
   reasoning_effort:        { label: 'Thinking depth', type: 'depth', section: 'thinking', requiresCap: 'reasoning_effort',
                              foldedInto: 'enable_thinking' },
-  preserve_thinking:       { label: 'Keep prior thinking', type: 'tristate', section: 'thinking',
+  preserve_thinking:       { label: "Prior turns' thinking", type: 'tristate', section: 'thinking',
                              requiresCap: 'preserve_thinking',
-                             note: 'Replays earlier turns\' reasoning blocks in multi-turn prompts (auto follows the template).' },
+                             trueLabel: 'Include', falseLabel: 'Drop',
+                             defaultTrueLabel: 'included', defaultFalseLabel: 'dropped',
+                             note: 'Whether Turn 2+ sees earlier thinking blocks, or only visible replies. History is always saved.' },
   // Hard cap on thinking tokens (plan W7), enforced by the engine (0 = uncap).
   thinking_budget_tokens:  { label: 'Thinking token cap', type: 'number', min: 0, max: 65536, step: 1, section: 'thinking',
                              requiresCap: 'thinking_budget', sub: true, blank: 'no cap' },
   thinking_loop_guard:     { label: 'Thinking loop guard', type: 'select', options: ['off', 'standard', 'strict'],
-                             section: 'thinking', requiresCap: 'thinking_loop_guard', sub: true,
+                             section: 'advanced', requiresCap: 'thinking_loop_guard',
+                             dependsOn: { enable_thinking: true },
                              note: 'Detects repeating loops inside thinking and closes cleanly so the answer continues (MLX only).' },
   // Text the model's thinking starts with (`thinking.prefix` on the wire).
   // Stored like seed; the server leaves it off on Continue and whenever
@@ -44,8 +47,8 @@ export const PARAM_META = {
                              note: 'The model\'s thinking starts with these words. Not used on Continue.' },
   temperature:             { label: 'Temperature', type: 'number', min: 0, max: 2, step: 0.05, section: 'core' },
   max_tokens:              { label: 'Max tokens', type: 'number', min: 1, max: 65536, step: 1, section: 'core' },
-  top_p:                   { label: 'Top-p', type: 'number', min: 0, max: 1, step: 0.01, section: 'core' },
-  top_k:                   { label: 'Top-k', type: 'number', min: 0, max: 500, step: 1, section: 'core' },
+  top_p:                   { label: 'Top-p', type: 'number', min: 0, max: 1, step: 0.01, section: 'advanced' },
+  top_k:                   { label: 'Top-k', type: 'number', min: 0, max: 500, step: 1, section: 'advanced' },
   min_p:                   { label: 'Min-p', type: 'number', min: 0, max: 1, step: 0.01, section: 'advanced' },
   top_n_sigma:             { label: 'Top-n sigma', type: 'number', min: -1, max: 10, step: 0.1, section: 'advanced', blank: 'off',
                              note: 'Drops outlier tail logits more than n standard deviations below the top logit (<= 0 off).' },
@@ -94,7 +97,6 @@ export function formatHelpBadges(badges) {
 
 export function derivePresetDraftingPill(preset) {
   const params = preset?.params;
-  const hasParams = Boolean(params && typeof params === 'object' && Object.keys(params).length > 0);
   const lc = params?.layer_contrast;
   if (lc !== null && lc !== undefined && lc !== '' && Number(lc) > 0) {
     return { kind: 'off', label: 'Drafting off' };
@@ -102,9 +104,6 @@ export function derivePresetDraftingPill(preset) {
   const at = params?.adaptive_target;
   if (at !== null && at !== undefined && at !== '' && Number.isFinite(Number(at)) && Number(at) >= 0) {
     return { kind: 'off', label: 'Drafting off' };
-  }
-  if (hasParams || preset?.kind === 'knobs' || preset?.kind === 'both' || preset?.kind === 'sampler') {
-    return { kind: 'fast', label: 'Fast draft' };
   }
   return null;
 }
@@ -349,7 +348,7 @@ export function shortText(value, max = 32) {
 function formatCarriedItem(key, value) {
   if (key === 'enable_thinking') return value ? 'Thinking on' : 'Thinking off';
   if (key === 'reasoning_effort') return `Depth ${value}`;
-  if (key === 'preserve_thinking') return value ? 'Keep thinking on' : 'Keep thinking off';
+  if (key === 'preserve_thinking') return value ? 'Prior thinking included' : 'Prior thinking dropped';
   if (PARAM_META[key]?.type === 'text') return `${PARAM_META[key].label} "${shortText(value)}"`;
   if (typeof value === 'boolean') return `${PARAM_META[key]?.label ?? key} ${value ? 'on' : 'off'}`;
   return `${PARAM_META[key]?.label ?? key} ${value}`;

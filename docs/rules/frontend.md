@@ -34,7 +34,7 @@ Maps: [frontend_core.md](../wiki/frontend_core.md), [wiki/frontend/README.md](..
 - Drawer Recipe Card resolves via `POST /v1/presets/resolve`. "Overwrite X" targets only a single stamped preset in `applied_preset_ids`, sits below "Save as a new preset", refuses stale `updated_at`, and uses `armedConfirm` (`target()` checked inside). `provenance()` in `preset-bar.js` is stamp-only.
 - All `localStorage`/`indexedDB` access goes through `frontend/js/storage.js` + `STORAGE_REGISTRY` + `sweepRetiredStorage()`.
 - New documents start from `presetForNewDoc()` (or blank) for prompt/media, carrying reconciled sampler overrides via `carrySamplerParamsForNewDoc()` + `createCarriedBar()` (`frontend/js/settings.js`). No-document state clears panel, stamp, and carried bar.
-- Thinking offers `on` only when the template has no default level; hide `thinking_budget_tokens` and `thinking_loop_guard` while thinking is off.
-- `hydratePresetSchema()` preserves optional `spec.help` and `spec.description` defensively; `core/ui/knob-help.js` renders inline `?` popovers on desktop and `--vvh` bottom-sheets on compact viewports, while `#/presets` and `preset-bar.js` render `preset.description` and derived `Fast draft` / `Drafting off` pills (`derivePresetDraftingPill`).
+- Thinking offers `on` only when the template has no default level; hide `thinking_budget_tokens` and `thinking_loop_guard` while thinking is off (`thinking_loop_guard`, `top_p`, and `top_k` live in Advanced).
+- `hydratePresetSchema()` preserves optional `spec.help` and `spec.description` defensively; `core/ui/knob-help.js` renders inline `?` popovers on desktop and `--vvh` bottom-sheets on compact viewports, while `#/presets` and `preset-bar.js` render `preset.description` and derived `Drafting off` pills only when drafting is disabled (`derivePresetDraftingPill`).
 
 Why and history: [sharp_edges/frontend.md](../architecture/sharp_edges/frontend.md).

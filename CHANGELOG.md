@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.567] - 2026-12-21
+
+Samplers drawer UX clarity, live footgun warnings, and preset badge declutter (`frontend/js/settings.js`, `frontend/core/ui/{settings-panel,model-picker}.js`, `frontend/core/drawer.js`, `frontend/applets/loom/runner.js`, `frontend/css/app.css`, `docs/rules/frontend.md`, `frontend/PRIMITIVES.md`).
+
+- **Clearer naming & unset labels:** renamed `preserve_thinking` from "Keep prior thinking" to **"Prior turns' thinking"** (`Include` / `Drop`, `Default (included)` / `Default (dropped)`) with a note clarifying history is always saved. Unified all unset dropdown options across `settings-panel.js` to `Default (<value>)` (or `Default`), including `thinking_loop_guard` (`Default (off)`).
+- **Decluttered drawer:** moved `top_p`, `top_k`, and `thinking_loop_guard` into `Advanced` (keeping `thinking_loop_guard` hidden while thinking is off via `dependsOn` and excluded from Loom's `_BRANCH_ARM_KEYS`), leaving the top block focused on Thinking, Temperature, and Max tokens while grouping all truncation filters together.
+- **Live contextual warnings & provider-aware XTC note:** `drawerModelProps()` now forwards `provider` and `hasDrafter` into `createSettingsPanel()`. Inline `.settings-row__warn` messages appear only when triggered: stacked `Top-p`/`Top-k` clipping `Min-p`/`Top-n sigma`, `Layer contrast` disabling drafting on a drafted model, and low `Max tokens` (`<= 2048`) with uncapped thinking. `xtc_probability` shows GGUF's coin-flip/in-thinking behavior when `provider === 'gguf'`.
+- **Presets badge declutter:** `derivePresetDraftingPill()` returns only `Drafting off` (when `layer_contrast > 0` or `adaptive_target >= 0`) and drops the noisy `Fast draft` badge.
+- Tests: `tests/e2e/{settings-bag,settings-thinking,document-settings}.test.mjs`, `tests/unit/test_request_schema_parity.py`.
+
 ## [2.0.566] - 2026-12-21
 
 MLX penalty-window parity, Tier 1 `thinking_loop_guard` tuning, and Jinja comment-stripping in `template_info_from_body` (`src/heylook_llm/providers/common/{samplers,branch_runner,thinking_budget,template_info}.py`, `src/heylook_llm/data/presets/creative-storyteller-capped.md`).
