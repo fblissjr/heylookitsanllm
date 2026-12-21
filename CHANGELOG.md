@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.568] - 2026-12-21
+
+Fix Muse direct-prefill parser regression from `2e69e5d0` and polish Phase 3 review findings (`scripts/chat_templates.py`, `src/heylook_llm/data/chat_templates/muse_glimmer_{1_0/03,1_5/06}-direct-prefill.jinja`, `src/heylook_llm/providers/common/template_info.py`, `src/heylook_llm/chat_template_files.py`, `frontend/core/ui/settings-panel.js`, `frontend/js/model-template-editor.js`, `frontend/css/app.css`).
+
+- **Muse direct-prefill templates:** moved `to=self<|message|>` from header comments into a zero-output `{%- set _muse_self_channel = 'to=self<|message|>' -%}` statement via `scripts/chat_templates.py` so stripping `{# ... #}` comments keeps `has_recipient_channel_structure` armed on `muse_glimmer_1_0/03-direct-prefill` and `muse_glimmer_1_5/06-direct-prefill`.
+- **Shared comment stripping:** exported `strip_jinja_comments()` from `template_info.py` and used it inside `chat_template_files.template_handles_media()` so comment text can never falsely pass the GGUF media guard.
+- **Bundled template invariance test:** added `test_all_bundled_templates_are_comment_invariant_and_muse_keeps_parser` in `tests/unit/test_thinking_prefix.py` verifying every bundled variant produces identical `template_info_from_body` flags with and without comments.
+- **Warnings & polish:** `min_p`/`top_n_sigma` stacking warning now checks user `bag` overrides instead of vendor defaults; `max_tokens` warning only suggests a Thinking token cap when `thinking_budget` is enforced; aligned template editor preview wording to **"Prior thinking: Default (included/dropped) / Include / Drop"** and `"prior turns' thinking"`; removed dead `.preset-draft-pill--fast` CSS.
+
 ## [2.0.567] - 2026-12-21
 
 Samplers drawer UX clarity, live footgun warnings, and preset badge declutter (`frontend/js/settings.js`, `frontend/core/ui/{settings-panel,model-picker}.js`, `frontend/core/drawer.js`, `frontend/applets/loom/runner.js`, `frontend/css/app.css`, `docs/rules/frontend.md`, `frontend/PRIMITIVES.md`).

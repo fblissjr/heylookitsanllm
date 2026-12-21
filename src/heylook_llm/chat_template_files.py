@@ -983,8 +983,11 @@ def template_handles_media(text: str) -> bool:
     which nothing downstream flags and which surfaces only as a model
     confidently answering about a picture it never received.
     """
-    return bool(_MEDIA_BRANCH.search(text)) or any(
-        marker in text.lower() for marker in _MEDIA_MARKERS
+    from .providers.common.template_info import strip_jinja_comments
+
+    code = strip_jinja_comments(text)
+    return bool(_MEDIA_BRANCH.search(code)) or any(
+        marker in code.lower() for marker in _MEDIA_MARKERS
     )
 
 

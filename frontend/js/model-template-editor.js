@@ -108,7 +108,7 @@ function thinkingParts(thinking) {
   if (pt) {
     const dLabel = pt.default === true ? 'on' : (pt.default === false ? 'off' : 'auto');
     const scope = pt.scope === 'tool_calls' ? ', tool turns only' : '';
-    parts.push(`keep prior thinking (default ${dLabel}${scope})`);
+    parts.push(`prior turns' thinking (default ${dLabel}${scope})`);
   }
   return parts;
 }
@@ -227,9 +227,9 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
     'aria-label': 'Preview preserve_thinking setting',
     hidden: true,
   }, [
-    createEl('option', { value: '' }, ['Keep thinking: auto']),
-    createEl('option', { value: 'true' }, ['Keep thinking: on']),
-    createEl('option', { value: 'false' }, ['Keep thinking: off']),
+    createEl('option', { value: '' }, ['Prior thinking: Default']),
+    createEl('option', { value: 'true' }, ['Prior thinking: Include']),
+    createEl('option', { value: 'false' }, ['Prior thinking: Drop']),
   ]);
   const previewDepthSel = createEl('select', {
     class: 'input cfg-tmpl__preview-depth',
@@ -393,8 +393,8 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
     if (autoOpt) {
       const def = previewData.preserve_thinking_default;
       autoOpt.textContent = def === true
-        ? 'Keep thinking: auto (on)'
-        : (def === false ? 'Keep thinking: auto (off)' : 'Keep thinking: auto');
+        ? 'Prior thinking: Default (included)'
+        : (def === false ? 'Prior thinking: Default (dropped)' : 'Prior thinking: Default');
     }
     syncDepthSelect(previewData);
     previewBadgesEl.replaceChildren(...(previewData.badges ?? []).map((b) =>

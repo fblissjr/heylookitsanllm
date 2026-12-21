@@ -1,6 +1,6 @@
 {#- Muse Glimmer 1.0 -- 03: Always-direct completion (no thinking UI, no reasoning history).
     Emits a system turn only if provided and always prefills <|start|>assistant to=user<|message|>.
-    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed. -#}
+    to=self<|message|> is declared in template code so heylook keeps RecipientChannelParser armed. -#}
 {%- set add_generation_prompt = add_generation_prompt | default(false) -%}
 
 {%- macro esc(value) -%}
@@ -28,6 +28,7 @@
 {%- endmacro -%}
 
 {{- bos_token -}}
+{%- set _muse_self_channel = 'to=self<|message|>' -%}
 {%- for message in messages -%}
     {%- set role = message['role'] -%}
     {%- if role in ['system', 'developer', 'user'] -%}

@@ -2,7 +2,7 @@
     Emits a system turn only if you provide one, never adds Reasoning strength or recipient prose,
     and always ends generation prompts with <|start|>assistant to=user<|message|> so every turn
     goes straight into prose (good for Loom branching and Continue).
-    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed
+    to=self<|message|> is declared in template code so heylook keeps RecipientChannelParser armed
     if the model ever emits a stray thinking channel. -#}
 {%- set add_generation_prompt = add_generation_prompt | default(false) -%}
 
@@ -31,6 +31,7 @@
 {%- endmacro -%}
 
 {{- bos_token -}}
+{%- set _muse_self_channel = 'to=self<|message|>' -%}
 {%- for message in messages -%}
     {%- set role = message['role'] -%}
     {%- if role in ['system', 'developer', 'user'] -%}

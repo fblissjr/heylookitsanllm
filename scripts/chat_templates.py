@@ -174,7 +174,7 @@ MUSE_GLIMMER_1_5_SPECS: tuple[MuseSpec, ...] = (
             "    Emits a system turn only if you provide one, never adds Reasoning strength or recipient prose,\n"
             "    and always ends generation prompts with <|start|>assistant to=user<|message|> so every turn\n"
             "    goes straight into prose (good for Loom branching and Continue).\n"
-            "    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed\n"
+            "    to=self<|message|> is declared in template code so heylook keeps RecipientChannelParser armed\n"
             "    if the model ever emits a stray thinking channel."
         ),
         summary="Always-direct prose: no thinking controls, no reasoning history, always prefills to=user<|message|>.",
@@ -216,7 +216,7 @@ MUSE_GLIMMER_1_0_SPECS: tuple[MuseSpec, ...] = (
         header=(
             "Muse Glimmer 1.0 -- 03: Always-direct completion (no thinking UI, no reasoning history).\n"
             "    Emits a system turn only if provided and always prefills <|start|>assistant to=user<|message|>.\n"
-            "    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed."
+            "    to=self<|message|> is declared in template code so heylook keeps RecipientChannelParser armed."
         ),
         summary="Always-direct prose: no thinking controls, no reasoning history, always prefills to=user<|message|>.",
         mode="direct",
@@ -287,6 +287,7 @@ def build_muse_template(spec: MuseSpec) -> str:
 
     if spec.mode == "direct":
         lines.extend([
+            "{%- set _muse_self_channel = 'to=self<|message|>' -%}",
             "{%- for message in messages -%}",
             "    {%- set role = message['role'] -%}",
             "    {%- if role in ['system', 'developer', 'user'] -%}",

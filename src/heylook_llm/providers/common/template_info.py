@@ -194,6 +194,11 @@ _PREFILL_THINK_PATTERN = re.compile(r"<think>(?![\s\S]{0,24}</think>)")
 _JINJA_COMMENT_RE = re.compile(r"\{#[\s\S]*?#\}")
 
 
+def strip_jinja_comments(text: str) -> str:
+    """Remove Jinja ``{# ... #}`` comments before structural regex scans."""
+    return _JINJA_COMMENT_RE.sub("", text or "")
+
+
 def _input_stamp(model_dir: Path, source: Optional[str]) -> tuple:
     """File identity for every input read_template_info can open. A missing
     file counts, so writing or deleting the operator override is a change."""
@@ -366,7 +371,7 @@ def template_info_from_body(
 ) -> ModelTemplateInfo:
     """Build a ``ModelTemplateInfo`` purely from a template string (no disk I/O)."""
     template = template or ""
-    code = _JINJA_COMMENT_RE.sub("", template)
+    code = strip_jinja_comments(template)
     has_harmony = bool(
         _HARMONY_CHANNEL_PATTERN.search(code)
         and _HARMONY_MESSAGE_PATTERN.search(code)

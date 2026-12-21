@@ -605,15 +605,20 @@ test('createSettingsPanel shows live contextual warnings and provider-aware XTC 
     hasDrafter: true,
   });
 
-  // 1. Stacked truncation warning on min_p
+  // 1. Stacked truncation warning stays quiet on vendor defaults alone.
   const minPWarn = warnOf(panel, 'set-min_p');
+  assert.equal(minPWarn.hidden, true);
+
+  // Explicit user Top-p override triggers the warning.
+  bag.set('top_p', 0.9);
+  const minPInput = panel.find((n) => n.id === 'set-min_p');
+  minPInput.value = '0.05';
+  for (const fn of minPInput.listeners.input || []) fn({ target: minPInput });
   assert.equal(minPWarn.hidden, false);
-  assert.match(minPWarn.textContent, /Top-p \/ Top-k/);
+  assert.match(minPWarn.textContent, /your Top-p \/ Top-k overrides/);
 
   // Setting Top-p = 1 and Top-k = 0 clears the warning
   bag.setMany({ top_p: 1, top_k: 0 });
-  const minPInput = panel.find((n) => n.id === 'set-min_p');
-  minPInput.value = '0.05';
   for (const fn of minPInput.listeners.input || []) fn({ target: minPInput });
   assert.equal(minPWarn.hidden, true);
 
@@ -622,7 +627,7 @@ test('createSettingsPanel shows live contextual warnings and provider-aware XTC 
   assert.equal(lcWarn.hidden, false);
   assert.match(lcWarn.textContent, /Disables speculative drafting/);
 
-  // 3. Low max_tokens + uncapped thinking warning
+  // 3. Low max_tokens + uncapped thinking warning (with thinking_budget capability)
   const maxWarn = warnOf(panel, 'set-max_tokens');
   assert.equal(maxWarn.hidden, false);
   assert.match(maxWarn.textContent, /Thinking token cap/);
@@ -633,6 +638,19 @@ test('createSettingsPanel shows live contextual warnings and provider-aware XTC 
   maxInput.value = '1024';
   for (const fn of maxInput.listeners.input || []) fn({ target: maxInput });
   assert.equal(maxWarn.hidden, true);
+
+  // Without thinking_budget capability, warning does not suggest Thinking token cap.
+  const noCapBag = createSettingsBag();
+  noCapBag.set('max_tokens', 1024);
+  const noCapPanel = createSettingsPanel({
+    bag: noCapBag,
+    caps: ['chat', 'thinking'],
+    modelDefaults: { enable_thinking: true },
+  });
+  const noCapWarn = warnOf(noCapPanel, 'set-max_tokens');
+  assert.equal(noCapWarn.hidden, false);
+  assert.doesNotMatch(noCapWarn.textContent, /Thinking token cap/);
+  assert.match(noCapWarn.textContent, /raise Max tokens or lower thinking depth/);
 
   // 4. Provider-aware XTC note on GGUF vs MLX
   const xtcNoteGguf = noteOf(panel, 'set-xtc_probability');

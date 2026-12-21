@@ -712,10 +712,6 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
   font-family: var(--mono);
   font-size: var(--text-xs);
 }
-.preset-draft-pill--fast {
-  background: var(--brand-tint);
-  color: var(--accent);
-}
 .preset-draft-pill--off {
   background: var(--warn-tint);
   color: var(--warn);

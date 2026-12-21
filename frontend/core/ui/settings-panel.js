@@ -263,13 +263,13 @@ export function createSettingsPanel({
   const warnText = (key) => {
     if (key === 'min_p' || key === 'top_n_sigma') {
       const val = effective(key);
-      const topK = effective('top_k');
-      const topP = effective('top_p');
+      const userTopK = bag.get('top_k');
+      const userTopP = bag.get('top_p');
       if (val != null && Number(val) > 0 && (
-        (topK != null && Number(topK) > 0)
-        || (topP != null && Number(topP) < 1)
+        (userTopK != null && Number(userTopK) > 0)
+        || (userTopP != null && Number(userTopP) < 1)
       )) {
-        return 'Also clipped by Top-p / Top-k; set Top-p 1 and Top-k 0 to use this alone.';
+        return 'Also clipped by your Top-p / Top-k overrides; reset them or set Top-p 1 and Top-k 0 to use this alone.';
       }
       return null;
     }
@@ -284,7 +284,10 @@ export function createSettingsPanel({
       const maxTok = effective('max_tokens');
       const budget = effective('thinking_budget_tokens');
       if (!thinkingOff() && maxTok != null && Number(maxTok) <= 2048 && !(budget != null && Number(budget) > 0)) {
-        return 'Thinking shares Max tokens — set a Thinking token cap so thinking cannot use the whole reply.';
+        const canCapBudget = caps.includes('thinking_budget') && thinking?.budget?.enforced !== false;
+        return canCapBudget
+          ? 'Thinking shares Max tokens — set a Thinking token cap so thinking cannot use the whole reply.'
+          : 'Thinking shares Max tokens — raise Max tokens or lower thinking depth so thinking cannot use the whole reply.';
       }
       return null;
     }

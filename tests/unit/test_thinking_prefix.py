@@ -348,3 +348,32 @@ class TestThinkingPrefixStoredSetting:
         assert info.supports_enable_thinking is False
         assert info.prefills_thinking is False
         assert info.chat_template == tmpl
+
+    def test_all_bundled_templates_are_comment_invariant_and_muse_keeps_parser(self):
+        from dataclasses import replace
+
+        from heylook_llm.chat_template_files import template_handles_media
+        from heylook_llm.data.chat_templates import list_bundled_variants, list_families
+        from heylook_llm.providers.common.template_info import strip_jinja_comments
+
+        checked = 0
+        seen_muse_direct = set()
+        for family in list_families():
+            for name, path in list_bundled_variants(family):
+                body = path.read_text(encoding="utf-8")
+                with_comments = template_info_from_body(body)
+                without_comments = template_info_from_body(strip_jinja_comments(body))
+                assert replace(with_comments, chat_template="") == replace(
+                    without_comments, chat_template=""
+                ), f"{family}/{name} changed template_info flags when comments were stripped"
+                key = f"{family}/{name}"
+                if key in ("muse_glimmer_1_0/03-direct-prefill", "muse_glimmer_1_5/06-direct-prefill"):
+                    assert with_comments.has_recipient_channel_structure is True
+                    seen_muse_direct.add(key)
+                checked += 1
+        assert checked >= 17
+        assert seen_muse_direct == {
+            "muse_glimmer_1_0/03-direct-prefill",
+            "muse_glimmer_1_5/06-direct-prefill",
+        }
+        assert template_handles_media("{# omits <|image_pad|> #}{{ messages[0].content }}") is False
