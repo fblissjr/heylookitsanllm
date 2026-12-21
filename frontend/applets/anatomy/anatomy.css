@@ -121,7 +121,11 @@
       color: var(--ink-muted);
       font-family: var(--mono);
       font-size: var(--text-xs);
-      white-space: nowrap;
+      /* One line while it fits; wraps instead of overflowing when it holds
+         server text (error status, model id, PLE layer list, run ids), which
+         under nowrap panned the whole pane sideways on a phone. */
+      max-width: 100%;
+      overflow-wrap: anywhere;
     }
     .anatomy-pill--good {
       border-color: color-mix(in oklch, var(--good) 45%, var(--line));

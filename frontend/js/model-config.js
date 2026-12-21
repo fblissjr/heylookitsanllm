@@ -725,7 +725,12 @@ export function createModelConfigEditor({ model, fields: allFields, draft, initi
   // option" in the schema sense, and counting it would suppress the
   // no-options message for every provider that has none.
   if (prefixSnapEl) children.push(prefixSnapEl);
-  children.push(chatTemplate.el);
+  // Second, right under the fit meter: last in the card it sat below every
+  // knob section, collapsed, a full screen down, and was hard to find. It
+  // commits through its own Apply/Revert, so it also stays clear of the
+  // field Save/Reset row at the foot. After the emptiness check for the same
+  // reason as the snapshot panel.
+  children.splice(1, 0, chatTemplate.el);
 
   children.push(createEl('div', { class: 'cfg-actions' }, [saveBtn, resetBtn, reloadBtn, noteEl]));
 

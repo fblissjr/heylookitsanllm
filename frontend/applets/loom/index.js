@@ -283,7 +283,7 @@ function applyHandoffIntent(ctx, intent) {
 
 function isPhoneViewport(ctx = null) {
   const w = ctx?.el?.clientWidth ?? 0;
-  if (w > 0) return w <= 768;
+  if (w > 0) return w <= 767; // = loom.css companion query and COMPACT_LAYOUT_QUERY
   return Boolean(ctx?.shell?.isCompact?.());
 }
 
@@ -552,7 +552,7 @@ function buildShell(ctx) {
   s.monoBtn.addEventListener('click', () => toggleMono(ctx));
   headerActions?.replaceChildren(s.monoBtn, s.importInput, s.imageInput);
 
-  // Phone companion switcher (<= 768px)
+  // Phone companion switcher (<= 767px)
   s.phoneWriteBtn = createEl('button', {
     type: 'button',
     class: 'loom-seg__btn loom-seg__btn--active',

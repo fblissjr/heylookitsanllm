@@ -294,6 +294,10 @@
       border-radius: var(--r-ctl);
       padding: 0 0.35rem;
       white-space: nowrap;
+      /* User tags carry no server length cap. */
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .preset-card__tag--mode {
       background: var(--brand-tint);

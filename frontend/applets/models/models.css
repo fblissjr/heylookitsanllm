@@ -194,22 +194,6 @@
     .cfg-tmpl__source--in-force { border-color: var(--accent); }
     .cfg-tmpl__source-name { font-family: var(--mono); }
     .cfg-tmpl__source--in-force .cfg-tmpl__source-name { font-weight: 600; }
-    .cfg-tmpl__label { font-size: var(--text-sm); color: var(--ink-muted); }
-    .cfg-tmpl__body {
-      width: 100%;
-      font-family: var(--mono);
-      font-size: var(--text-sm);
-      line-height: 1.45;
-      white-space: pre;
-      overflow: auto;
-      resize: vertical;
-      padding: var(--space-2);
-      border: 1px solid var(--line);
-      border-radius: var(--r-ctl);
-      background: var(--surface);
-      color: var(--ink);
-    }
-    .cfg-tmpl__body:disabled { opacity: 0.6; }
     .cfg-tmpl__status { min-height: 1.2rem; font-size: var(--text-sm); color: var(--ink-muted); }
     .cfg-tmpl__status--warn {
       color: var(--warn);

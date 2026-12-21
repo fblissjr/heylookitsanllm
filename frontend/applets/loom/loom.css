@@ -1612,7 +1612,7 @@
       }
     }
 
-    /* ================= phone companion mode (<= 768px) ================= */
+    /* ================= phone companion mode (<= 767px, the shell's compact width) ================= */
 
     @media (max-height: 500px) and (pointer: coarse) {
       .loom-header__actions { display: none; }
@@ -1638,7 +1638,7 @@
       .loom-footer__telemetry { display: none; }
     }
 
-    @container applet (max-width: 768px) {
+    @container applet (max-width: 767px) {
       .loom-header {
         flex-wrap: wrap;
         gap: var(--space-1) var(--space-2);

@@ -159,7 +159,7 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
   // knows whether this model's template is writable -- or what it currently
   // says.
   const area = createEl('textarea', {
-    class: 'cfg-tmpl__body cfg-tmpl-sheet__input', id: areaId, spellcheck: 'false',
+    class: 'cfg-tmpl-sheet__input', id: areaId, spellcheck: 'false',
     disabled: true, 'aria-label': 'Chat template Jinja body',
   });
   const saveBtn = createEl('button', { class: 'btn btn--sm btn--primary', type: 'button', disabled: true }, ['Save template']);

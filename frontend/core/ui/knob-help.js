@@ -165,6 +165,14 @@ export function createKnobHelpTrigger(meta, { key = 'knob', compact = isCompact 
     // Ensure Escape dismisses ONLY this help popover (leaving Settings Drawer open).
     const onKey = (e) => {
       if (e.key !== 'Escape') return;
+      // Removing a showing popover hides it without a `toggle` event, so a
+      // forced drawer rebuild can strand this listener: drop it and let the
+      // Escape through instead of swallowing it.
+      if (!btn.isConnected) {
+        cleanupInline?.();
+        cleanupInline = null;
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       closePopover();

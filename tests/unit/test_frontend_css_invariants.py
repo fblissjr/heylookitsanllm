@@ -36,7 +36,6 @@ ALLOWED_VERTICAL_SCROLLERS = frozenset({
     ".loom-tree-view",
     ".loom-compare-view",
     ".loom-doc",
-    ".cfg-tmpl__body",  # <textarea> (overflow-anchor: none set globally in app.css)
     ".cfg-tmpl-sheet__input",  # <textarea>
     ".preset-import__body",
     ".preset-picker-dialog__list",
@@ -50,7 +49,6 @@ ALLOWED_VERTICAL_SCROLLERS = frozenset({
 # Allowlisted vertical scrollers that are <textarea> elements (covered by the
 # global `#main, textarea { overflow-anchor: none; }` rule in app.css).
 TEXTAREA_SCROLLERS = frozenset({
-    ".cfg-tmpl__body",
     ".cfg-tmpl-sheet__input",
     ".sysprompt-sheet__input",
 })

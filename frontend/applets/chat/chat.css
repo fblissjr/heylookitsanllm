@@ -7,6 +7,9 @@
     /* ================= chat ================= */
 
     .chat {
+      /* One measure for the thread and the composer under it. Wide enough for
+         a ~100-column code block without a horizontal scrollbar. */
+      --thread-measure: 50rem;
       position: relative;
       display: grid;
       grid-template-columns: 240px minmax(0, 1fr);
@@ -172,7 +175,7 @@
        its height cap is a scroller of its own, and #main and the document sit
        above the list. Safari 27 anchors all of them by default (docs/architecture/sharp_edges/frontend.md,
        "Scroll anchoring"). */
-    .chat__messages-inner { max-width: 44rem; margin: 0 auto; }
+    .chat__messages-inner { max-width: var(--thread-measure); margin: 0 auto; }
 
     .message {
       margin-bottom: 1.1rem;
@@ -234,6 +237,15 @@
        pretty wrapping takes over. */
     .message-content :is(p, li) { text-wrap: pretty; }
     .message--streaming .message-content :is(p, li) { text-wrap: wrap; }
+    /* Reply headings need a document scale. The reset in primitives.css sizes
+       h1-h3 for UI chrome with no margin, which put a reply's ### below its
+       own body text (text-ui < text-body) and ran every heading into the
+       paragraph above it. */
+    .message-content :is(h1, h2, h3, h4, h5, h6) { margin: 1.3em 0 0.45em; line-height: 1.3; }
+    .message-content h1 { font-size: calc(var(--text-lg) * 1.15); }
+    .message-content h2 { font-size: var(--text-lg); }
+    .message-content :is(h3, h4, h5, h6) { font-size: var(--text-body); }
+    .message-content :is(h5, h6) { color: var(--ink-muted); }
     .message-content > :first-child { margin-top: 0; }
     .message-content > :last-child { margin-bottom: 0; }
     .message-content pre {
@@ -731,7 +743,7 @@
       flex-direction: column;
       gap: var(--space-1);
       padding: var(--space-2) var(--space-3);
-      max-width: 44rem;
+      max-width: var(--thread-measure);
       width: calc(100% - 2 * var(--space-4));
       margin: 0 auto var(--space-4);
       background: var(--bg);

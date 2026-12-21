@@ -23,7 +23,6 @@
     }
     .embeddings__tab[aria-pressed="true"] { background: var(--brand-tint); color: var(--ink); border-color: var(--line-strong); }
     .embeddings__pane { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
-    .embeddings__pane[hidden], .embeddings__results[hidden] { display: none; }
     .embeddings__items, .embeddings__blocks { display: grid; gap: var(--space-3); margin: var(--space-3) 0; }
     .embeddings__item { border: 1px solid var(--line); border-radius: var(--r-card); padding: var(--space-3); min-width: 0; }
     .embeddings__block { display: grid; gap: var(--space-2); overflow-wrap: anywhere; }

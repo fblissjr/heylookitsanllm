@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.561] - 2026-12-21
+
+Frontend end-to-end pass: chat reply headings and width, a findable chat-template editor, phone overflow guards, a breakpoint fix and dead CSS removal (`frontend/applets/{chat,anatomy,presets,embeddings,loom,models}/*`, `frontend/js/{model-config,model-template-editor}.js`, `frontend/core/ui/knob-help.js`, `tests/unit/test_frontend_css_invariants.py`).
+- **Chat (`chat.css`):** reply headings get a document scale (`.message-content` h1 at 1.15 x `--text-lg`, h2 at `--text-lg`, h3-h6 at body size, spaced from the text above). The UI reset sized h3 below body text with no margin, so a reply's `###` read smaller than its own paragraphs. The thread and composer share `--thread-measure`, raised from 44rem to 50rem (a ~100-column code block fits without a horizontal scrollbar).
+- **Chat template editor (`model-config.js`):** the collapsed "Chat template" section moves from the foot of the Models config card (below every knob section) to second place, under Memory fit. It commits through its own Apply/Revert, so it also no longer sits directly above the field Save/Reset row.
+- **Phone overflow:** `.anatomy-pill` (server text: error status, model id, PLE layer list, run ids) wraps instead of `nowrap`, which panned the Anatomy pane sideways; `.preset-card__tag` (user tags, no length cap) ends in an ellipsis.
+- **Loom breakpoint (`loom.css`, `loom/index.js`):** the phone companion mode switched at `<= 768px` while the shell's `COMPACT_LAYOUT_QUERY` and every other applet use 767px, so a 768px-wide pane put Loom alone in phone layout; both now use 767px.
+- **Knob help (`knob-help.js`):** the inline popover's capture-phase Escape handler drops itself and lets the key through when its trigger is detached. Removing a showing popover hides it without a `toggle` event, so a forced drawer rebuild (stream end) could strand the handler and swallow the next Escape.
+- **Dead CSS:** removed `.cfg-tmpl__body` (the template textarea is mounted only in the body-level sheet, outside the Models `@scope`, so the rule never applied; `.cfg-tmpl-sheet__input` styles it), `.cfg-tmpl__label` (no element uses it) and a duplicate `[hidden]` rule in `embeddings.css`; dropped `.cfg-tmpl__body` from the scroller allowlists.
+- **Checks:** `node --test tests/e2e/*.test.mjs` (123/123); every `tests/unit` + `tests/contract` file that reads `frontend/` or the version (344 passed); live layout check on an isolated no-auth server at desktop width and in 402px frames (phone layout, not real touch or iOS Safari).
+
 ## [2.0.560] - 2026-12-21
 
 Page applets scroll from the window edge and use desktop width; Models rows and the Audio form stop wasting space (`frontend/css/app.css`, `frontend/applets/{models,presets,perf,audio,embeddings}/{index.js,*.css}`, `tests/unit/test_frontend_css_invariants.py`, `tests/e2e/run.mjs`, `frontend/PRIMITIVES.md`, `docs/rules/frontend.md`).
