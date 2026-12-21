@@ -212,9 +212,12 @@ def test_gguf_clear_cache_erases_slot_and_witness(monkeypatch, tmp_path: Path):
 
     monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
 
-    # Refuses while a generation is active.
+    # Refuses while a generation is active: busy (503), not a quiet False.
+    from heylook_llm.providers.common.generation_gate import ModelBusyError
+
     with prov.generation_active():
-        assert prov.clear_cache() is False
+        with pytest.raises(ModelBusyError, match="while it is generating"):
+            prov.clear_cache()
     assert seen == []
 
     # Succeeds when idle and clears witness.

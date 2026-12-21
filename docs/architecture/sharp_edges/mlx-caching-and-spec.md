@@ -43,6 +43,13 @@ and [postmortems](../postmortems/).
     past `sliding_window`. Hybrid `ArraysCache` layers cannot trim backward, so
     `_plan_chunk_stops` routes `has_recurrent` requests through
     `vlm_engine.capture_lengths` alongside splitting `N - 1` + `1`.
+    The slack only covers a rewrite near the END of the stored turn. A
+    template that replays past thinking differently from how it was generated
+    (Gemma 4's stock `'\n<channel|>'` adds a newline the parser never saw)
+    diverges before the reply, so with `preserve_thinking` a turn longer than
+    `sliding_window` fails `rotating_min_match_len` and re-reads all its
+    thinking. Variants replay `thinking_text` verbatim (v2.0.570); check with
+    `data/perf/preserve_cache_ab_20261221.py`, not by reading the template.
   - **Media suffix skip & `MetalKeepAlive`:** warm prompts whose media spans
     end inside the restored prefix skip full-sequence `get_input_embeddings`
     and `get_rope_index`. Per-request `mx.clear_cache()` stays enabled;

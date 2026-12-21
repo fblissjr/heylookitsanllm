@@ -62,7 +62,12 @@ from ..chat_template_files import (
 from ..config import ChatRequest, GGUFModelConfig
 from ..samplers import GLOBAL_SAMPLER_FLOOR, resolve_effective_sampling_trace
 from ..thinking_controls import depth_variable, detect as detect_thinking, thinking_prefix_refusal
-from .common.generation_gate import GenerationCancelled, get_process_gate
+from .common.generation_gate import (
+    CLEAR_CACHE_WAIT_S,
+    GenerationCancelled,
+    ModelBusyError,
+    get_process_gate,
+)
 # ONE filename for both engines, imported rather than re-spelled -- a second
 # copy of a literal filename is a second place for the editor to write
 # somewhere the loader does not look. template_info is stdlib only, so
@@ -1311,15 +1316,25 @@ class LlamaServerProvider(BaseProvider):
     def clear_cache(self) -> bool:
         """Erase llama-server's in-slot KV cache via ``POST /slots/{id}?action=erase``.
 
-        Refuses while a generation is active (matching MLXProvider.clear_cache),
-        clears the process CacheWitness on success, and returns False if the
-        subprocess is unloaded or slot erase is unavailable.
+        Same busy contract as the MLX clear: raises ModelBusyError while this
+        model is generating or when the process gate stays held for
+        CLEAR_CACHE_WAIT_S, and holds the gate during the erase so no
+        generation starts halfway. Clears the process CacheWitness on success;
+        returns False if the subprocess is unloaded or slot erase fails.
         """
         proc = getattr(self, "_proc", None)
         if self._base_url is None or proc is None or proc.poll() is not None:
             return False
-        if self.active_generations > 0 or self._gen_gate.snapshot().get("active", 0) > 0:
-            return False
+        if self.active_generations > 0:
+            raise ModelBusyError(
+                f"MODEL_BUSY: cannot clear the prompt cache of '{self.model_id}' while it "
+                f"is generating. Retry when the generation finishes."
+            )
+        if not self._gen_gate.acquire_within(CLEAR_CACHE_WAIT_S):
+            raise ModelBusyError(
+                f"MODEL_BUSY: cannot clear the prompt cache of '{self.model_id}': the "
+                f"generation gate stayed busy for {CLEAR_CACHE_WAIT_S:g}s. Retry shortly."
+            )
         url = f"{self._base_url}/slots/0?action=erase"
         req = urllib.request.Request(url, data=b"", method="POST")
         try:
@@ -1332,6 +1347,8 @@ class LlamaServerProvider(BaseProvider):
                 self.model_id, exc,
             )
             return False
+        finally:
+            self._gen_gate.release()
         witness = getattr(self, "_cache_witness", None)
         if witness is not None and hasattr(witness, "clear"):
             witness.clear()

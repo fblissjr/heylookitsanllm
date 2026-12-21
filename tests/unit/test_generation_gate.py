@@ -112,6 +112,20 @@ class TestGenerationGateCancel:
         assert gate.busy is True
         gate.release()
 
+    def test_acquire_within_takes_a_freed_slot_and_gives_up_cleanly(self):
+        # Idle gate: taken at once.
+        gate = GenerationGate(max_waiting=8)
+        assert gate.acquire_within(0.5) is True
+        # Held past the wait: False, and the timed-out caller left the queue.
+        t0 = time.monotonic()
+        assert gate.acquire_within(0.3) is False
+        assert time.monotonic() - t0 >= 0.3 and gate.waiting == 0 and gate.busy is True
+        # Released partway through the wait (a keep-alive pulse ending): taken.
+        threading.Timer(0.1, gate.release).start()
+        assert gate.acquire_within(2.0) is True
+        gate.release()
+        assert gate.busy is False
+
 
 @pytest.mark.unit
 class TestGenerationGateSnapshot:

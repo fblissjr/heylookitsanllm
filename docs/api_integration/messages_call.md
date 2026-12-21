@@ -500,6 +500,17 @@ default; `/v1/cache/warm` accepts it so a warm matches the request that
 follows. Rows on `/v1/models` that can honour it carry the
 `"preserve_thinking"` capability.
 
+Its cost on the next turn depends on the template. With `false`, turn 2
+re-reads the previous reply. With `true`, turn 2 reuses all of turn 1 only if
+the template replays the earlier thinking exactly as the model wrote it; one
+extra token is enough to lose that on Gemma 4 once a turn passes its sliding
+window, and then turn 2 re-reads turn 1's thinking. Gemma 4's stock template
+adds such a token (a newline before `<channel|>`); the bundled
+`gemma4/01-clean-creative` replays verbatim since v2.0.570. Two-turn records
+for Qwen 4 35B and Gemma 4 26B are in `data/perf/preserve_cache_*_20261221.json`.
+Leaving the field unset follows each template's default, which is the cheaper
+setting on both of those models (Gemma 4 `false`, Qwen 4 `true`).
+
 `reasoning_effort` values are **the model's own**. Read them off the model's
 row on `/v1/models`: `engine.thinking.depth.values` (and `aliases`), with
 `default` for what "unset" means. A value the model does not offer is a 400

@@ -30,6 +30,28 @@ class TestMonitoringRoutesAnswer:
         assert client.get("/v1/performance/profile/1h").status_code == 200
         assert client.get("/v1/performance/profile/2h").status_code == 400
 
+    def test_cache_clear_answers_busy_not_an_empty_success(self, client):
+        """A model that could not be cleared used to come back 200
+        {"deleted_count": 0} with its cache intact."""
+        from heylook_llm.providers.common.generation_gate import ModelBusyError
+
+        class _Busy:
+            def clear_cache(self):
+                raise ModelBusyError("MODEL_BUSY: cannot clear the prompt cache of 'busy-m' "
+                                     "while it is generating.")
+
+        class _Idle:
+            def clear_cache(self):
+                return True
+
+        client.app.state.router_instance.providers.update({"busy-m": _Busy(), "idle-m": _Idle()})
+        one = client.post("/v1/cache/clear", json={"model": "busy-m"})
+        assert one.status_code == 503 and "busy-m" in one.text
+        every = client.post("/v1/cache/clear", json={})
+        assert every.status_code == 503 and "1 other cache(s) were cleared" in every.text
+        idle = client.post("/v1/cache/clear", json={"model": "idle-m"})
+        assert idle.status_code == 200 and idle.json() == {"deleted_count": 1}
+
     def test_each_route_carries_its_tag_once(self, client):
         paths = client.get("/openapi.json").json()["paths"]
         for path in ("/v1/system/metrics", "/v1/capabilities", "/v1/cache/clear", "/v1/models"):

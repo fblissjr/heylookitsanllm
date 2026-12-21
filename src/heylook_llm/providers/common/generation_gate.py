@@ -19,8 +19,17 @@ thread. The implementation therefore does not rely on lock ownership.
 """
 import collections
 import threading
+import time
 
-__all__ = ["GenerationGate", "ModelBusyError", "GenerationCancelled", "get_process_gate"]
+__all__ = ["GenerationGate", "ModelBusyError", "GenerationCancelled", "get_process_gate",
+           "CLEAR_CACHE_WAIT_S"]
+
+# How long a prompt-cache clear waits for the gate before answering busy.
+# Between requests the gate is held only for moments (a Metal keep-alive
+# pulse, a snapshot export); a clear that arrived in such a gap used to answer
+# 200 with nothing cleared (2026-12-21). A running generation is not waited
+# for: it answers busy at once.
+CLEAR_CACHE_WAIT_S = 2.0
 
 # ONE gate for the process -- one GPU. Every provider that generates shares
 # it, so MLX chat and a llama-server subprocess never run
@@ -183,6 +192,20 @@ class GenerationGate:
             self._queue.popleft()
             self._busy = True
             self._waiting -= 1
+
+    def acquire_within(self, timeout_s: float) -> bool:
+        """Blocking FIFO acquire that gives up after ``timeout_s`` seconds.
+
+        Returns True when the slot was taken (the caller must ``release()``),
+        False when the wait ran out; a timed-out caller leaves the queue the
+        same way a cancelled one does.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        try:
+            self.acquire(cancel_check=lambda: time.monotonic() >= deadline)
+        except GenerationCancelled:
+            return False
+        return True
 
     def release(self) -> None:
         """Release the slot and wake the next waiter. Safe from any thread."""

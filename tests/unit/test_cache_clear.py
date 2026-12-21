@@ -37,3 +37,39 @@ def test_clearing_the_cache_empties_prefix_cache_and_vision_features():
     assert provider.clear_cache() is True
     assert vision_cache.get("k") is None
     assert provider._apc.lookup_full([1, 2, 3, 4, 5]).matched_tokens == 0
+
+
+@pytest.mark.unit
+def test_clear_waits_out_a_brief_gate_hold_and_refuses_a_long_one():
+    """A clear arriving while something briefly holds the generation gate (a
+    Metal keep-alive pulse after a request) used to return False, which the
+    route answered as 200 {"deleted_count": 0} with the cache intact
+    (2026-12-21). It now waits briefly, and past the wait raises busy."""
+    pytest.importorskip("mlx.core")
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from heylook_llm.providers.common.generation_gate import GenerationGate, ModelBusyError
+    from heylook_llm.providers.common.mlx_loader import clear_mlx_cache
+
+    cleared = []
+    gate = GenerationGate(max_waiting=8)
+    provider = SimpleNamespace(
+        model_id="m", active_generations=0, acquire_lease=lambda: nullcontext(),
+        _gen_gate=gate, _apc=SimpleNamespace(clear=lambda: cleared.append(True)),
+        _prefix_snapshot_report=None, _strategies={},
+    )
+    kw = {"gc_collect_fn": lambda: None, "clear_cache_fn": lambda: None}
+
+    gate.acquire()  # a pulse holds the gate and ends partway through the wait
+    threading.Timer(0.1, gate.release).start()
+    assert clear_mlx_cache(provider, wait_s=2.0, **kw) is True
+    assert cleared == [True] and gate.busy is False
+
+    gate.acquire()  # held past the wait: busy, cache untouched
+    provider._apc = SimpleNamespace(clear=lambda: cleared.append("again"))
+    with pytest.raises(ModelBusyError, match="stayed busy"):
+        clear_mlx_cache(provider, wait_s=0.2, **kw)
+    assert cleared == [True] and gate.waiting == 0
+    gate.release()

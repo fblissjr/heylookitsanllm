@@ -26,6 +26,7 @@ from ...models.registry import (
 from ...tool_calling import infer_tool_parser_name
 from ..base import GenerationFailed
 from . import vlm_engine
+from .generation_gate import CLEAR_CACHE_WAIT_S, ModelBusyError
 from .generation_core import detokenizer_source
 from .prefix_snapshots import preload_configured_snapshot
 from .samplers import build as build_sampler
@@ -386,19 +387,29 @@ def clear_mlx_cache(
     *,
     gc_collect_fn: Callable = gc.collect,
     clear_cache_fn: Callable = mx.clear_cache,
+    wait_s: float = CLEAR_CACHE_WAIT_S,
 ) -> bool:
-    """Reset the prefix cache store, vision feature cache, and Metal buffer cache."""
+    """Reset the prefix cache store, vision feature cache, and Metal buffer cache.
+
+    Raises ModelBusyError (503) while this model is generating, or when the
+    generation gate stays held for ``wait_s``. Busy used to come back as False,
+    which the route reported as 200 with nothing cleared and the cache intact.
+    """
     if getattr(provider, "active_generations", 0) > 0:
-        logging.warning(f"Skipping clear_cache for {provider.model_id}: generation active")
-        return False
+        raise ModelBusyError(
+            f"MODEL_BUSY: cannot clear the prompt cache of '{provider.model_id}' while it "
+            f"is generating. Retry when the generation finishes."
+        )
     try:
         with provider.acquire_lease():
             gate = getattr(provider, "_gen_gate", None)
             acquired = False
             if gate is not None:
-                if not gate.try_acquire():
-                    logging.warning(f"Skipping clear_cache for {provider.model_id}: generation gate busy")
-                    return False
+                if not gate.acquire_within(wait_s):
+                    raise ModelBusyError(
+                        f"MODEL_BUSY: cannot clear the prompt cache of '{provider.model_id}': "
+                        f"the generation gate stayed busy for {wait_s:g}s. Retry shortly."
+                    )
                 acquired = True
             try:
                 old_apc = provider._apc

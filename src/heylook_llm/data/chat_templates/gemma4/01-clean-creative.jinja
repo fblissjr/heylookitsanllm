@@ -56,7 +56,7 @@
     {%- endif -%}
     {%- set thinking_text = message.get('reasoning') or message.get('reasoning_content') -%}
     {%- if thinking_text and (preserve_thinking or loop.index0 > ns_turn.last_user_idx) -%}
-        {{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}
+        {{- '<|channel>thought\n' + thinking_text + '<channel|>' -}}
     {%- endif -%}
     {%- if message.get('content') is string -%}
         {%- if role == 'model' -%}

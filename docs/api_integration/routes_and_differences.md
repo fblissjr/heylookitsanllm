@@ -120,7 +120,7 @@ retired in v2.0.364.)
 |---|---|
 | `GET/HEAD /health` | Unauthenticated liveness check returning `200 {"status": "ok"}`, or HTTP `503 {"status": "stalled"}` (v2.0.422) if an active generation worker stalls past `HEYLOOK_WORKER_STALL_SECONDS` (`300s` default; idle never stalls; `<= 0` disables; exempt from the access gate with zero extra fields disclosed) |
 | `GET/HEAD/POST /login`, `POST /logout` | Browser session sign-in (`heylook_session` cookie) and logout (`include_in_schema=False`; API clients use `x-api-key` or `Authorization: Bearer`) |
-| `POST /v1/cache/clear` (admin) | Clear prompt and vision caches for one model or all |
+| `POST /v1/cache/clear` (admin) | Clear prompt and vision caches for one model or all; 503 `MODEL_BUSY` while a model is generating (v2.0.570), so retry rather than treat it as cleared |
 | `POST /v1/data/clear` (admin) | Delete every conversation and message (presets survive) |
 | `GET /v1/system/metrics` | RAM, loaded models, per-model memory (unknown readings are null) |
 | `GET /v1/performance/profile/{1h\|6h\|24h\|7d}` | Aggregated timing by phase (§3 says what it cannot tell you) |

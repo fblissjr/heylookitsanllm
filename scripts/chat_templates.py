@@ -514,10 +514,16 @@ def build_gemma4_template(spec: Gemma4Spec) -> str:
     ])
 
     if spec.mode == "toggle":
+        # Replay past thinking exactly as generated: the Gemma parser keeps the
+        # thought text verbatim, so any newline the model wrote before
+        # <channel|> is already in thinking_text. The vendor template's extra
+        # '\n' made the re-render differ from turn 1, and turn 2 with
+        # preserve_thinking could not reuse turn 1's cache (2026-12-21,
+        # data/perf/preserve_cache_gemma4_26b_20261221.json).
         lines.extend([
             "    {%- set thinking_text = message.get('reasoning') or message.get('reasoning_content') -%}",
             "    {%- if thinking_text and (preserve_thinking or loop.index0 > ns_turn.last_user_idx) -%}",
-            "        {{- '<|channel>thought\\n' + thinking_text + '\\n<channel|>' -}}",
+            "        {{- '<|channel>thought\\n' + thinking_text + '<channel|>' -}}",
             "    {%- endif -%}",
         ])
 

@@ -16,6 +16,7 @@ from heylook_llm.config import (
     SystemMetricsResponse,
 )
 from heylook_llm.perf_collector import VALID_TIME_RANGES, get_perf_collector
+from heylook_llm.providers.common.generation_gate import ModelBusyError
 from heylook_llm.router import ModelRouter
 from heylook_llm.streaming_utils import is_worker_stalled, run_on_pinned_worker
 from heylook_llm.system_metrics import SystemMetricsCollector
@@ -253,6 +254,11 @@ Clear prompt caches for a specific model or all models.
 - Troubleshooting cache-related issues
 
 **Note:** This clears in-memory caches. The next request will rebuild the cache.
+
+**Busy:** a model that is generating, or whose generation gate is still held
+after a short wait (`CLEAR_CACHE_WAIT_S`), is not cleared; the route then
+answers 503 `MODEL_BUSY` with the reason. A 200 with `deleted_count: 0` means
+no loaded model had a cache to clear.
     """,
     response_model=CacheClearResponse,
     response_description="Number of caches cleared",
@@ -266,15 +272,23 @@ async def clear_caches(request: Request, body: CacheClearRequest | None = Body(d
     target_model = body.model if body is not None else None
     targets = [target_model] if target_model else list(loaded)
     count = 0
+    busy: list[str] = []  # each busy model's own reason
     for model_id in targets:
         provider = loaded.get(model_id)
         clear = getattr(provider, "clear_cache", None)
         if clear is None:
             continue
-        if hasattr(provider, "_apc"):
-            cleared = await run_on_pinned_worker(clear)
-        else:
-            cleared = await asyncio.to_thread(clear)
+        try:
+            if hasattr(provider, "_apc"):
+                cleared = await run_on_pinned_worker(clear)
+            else:
+                cleared = await asyncio.to_thread(clear)
+        except ModelBusyError as exc:
+            busy.append(str(exc).removeprefix("MODEL_BUSY:").strip())
+            continue
         if cleared:
             count += 1
+    if busy:
+        cleared_note = f" {count} other cache(s) were cleared." if count else ""
+        raise ModelBusyError("MODEL_BUSY: " + " ".join(busy) + cleared_note)
     return CacheClearResponse(deleted_count=count)

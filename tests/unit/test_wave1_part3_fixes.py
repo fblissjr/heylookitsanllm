@@ -123,8 +123,11 @@ def test_mlx_provider_import_snapshot_after_unload_and_clear_cache_busy():
     with pytest.raises(KeyError, match="not initialized"):
         p.import_prefix_snapshot("/tmp/snap.safetensors")
 
+    from heylook_llm.providers.common.generation_gate import ModelBusyError
+
     with p.generation_active():
-        assert p.clear_cache() is False
+        with pytest.raises(ModelBusyError, match="while it is generating"):
+            p.clear_cache()
 
 
 @pytest.mark.unit
