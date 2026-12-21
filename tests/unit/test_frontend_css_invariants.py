@@ -245,3 +245,53 @@ def test_body_mounted_dialogs_not_trapped_in_applet_scope():
         "(move them to `frontend/css/app.css` or `frontend/css/shell.css`):\n"
         + "\n".join(trapped)
     )
+
+
+def test_no_malformed_css_comments():
+    """Guard against split/nested `/*` or stray `*/` comments that drop rules."""
+    problems: list[str] = []
+    for path in _css_files():
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8")
+        i = 0
+        line = 1
+        in_comment = False
+        open_line = 0
+        while i < len(text):
+            if text[i] == "\n":
+                line += 1
+                i += 1
+            elif not in_comment and text[i : i + 2] == "/*":
+                in_comment = True
+                open_line = line
+                i += 2
+            elif in_comment and text[i : i + 2] == "/*":
+                problems.append(f"{rel}:{line}: nested `/*` inside comment opened at line {open_line}")
+                i += 2
+            elif in_comment and text[i : i + 2] == "*/":
+                in_comment = False
+                i += 2
+            elif not in_comment and text[i : i + 2] == "*/":
+                problems.append(f"{rel}:{line}: stray `*/` outside comment")
+                i += 2
+            else:
+                i += 1
+        if in_comment:
+            problems.append(f"{rel}:{open_line}: unclosed `/*` comment")
+    assert not problems, "Malformed CSS comments found:\n" + "\n".join(problems)
+
+
+def test_compact_chat_bubble_rule_does_not_clobber_assistant():
+    """`:scope[data-compact] .message-bubble` has specificity (0,3,0) and beats
+    `.message--assistant .message-bubble` (0,2,0), shrinking assistant replies on phones."""
+    chat_css = (ROOT / "frontend" / "applets" / "chat" / "chat.css").read_text(encoding="utf-8")
+    bad: list[str] = []
+    for _stack, selector, _body in _iter_rules(chat_css):
+        for raw_sel in selector.split(","):
+            sel = " ".join(raw_sel.split())
+            if "[data-compact]" in sel and ".message-bubble" in sel and ".message--user" not in sel:
+                bad.append(sel)
+    assert not bad, (
+        "Compact `.message-bubble` rule must scope to `.message--user` so assistant bubbles keep 100% width:\n"
+        + "\n".join(bad)
+    )

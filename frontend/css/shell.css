@@ -571,6 +571,7 @@
     box-shadow: -4px 0 24px var(--shadow-ink);
     display: flex;
     flex-direction: column;
+    overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
     overflow-anchor: none;
@@ -593,7 +594,10 @@
     transition-behavior: allow-discrete;
   }
   @media (max-width: 26rem) {
-    dialog.drawer { box-shadow: none; }
+    dialog.drawer {
+      box-shadow: none;
+      border-inline-start: 0;
+    }
   }
   @starting-style {
     dialog.drawer[open] { transform: translateX(100%); }
@@ -619,6 +623,7 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
+    min-width: 0;
   }
 
   .drawer__tabs {
@@ -630,8 +635,10 @@
     background: var(--surface-2);
     border: 1px solid var(--line);
     border-radius: var(--r-card);
+    min-width: 0;
   }
   .drawer__tab {
+    min-width: 0;
     min-height: var(--ctrl-h-sm);
     padding: 0 var(--space-2);
     border: 0;
@@ -655,6 +662,7 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
+    min-width: 0;
   }
   .drawer__logout { margin-top: var(--space-2); }
 }

@@ -9,7 +9,7 @@
     .chat {
       position: relative;
       display: grid;
-      grid-template-columns: 240px 1fr;
+      grid-template-columns: 240px minmax(0, 1fr);
       height: 100%;
       min-height: 0;
     }
@@ -812,7 +812,7 @@
       .chat__composer textarea { max-height: min(200px, calc(var(--vvh, 100dvh) * 0.32)); }
     }
 
-    :scope[data-compact] .chat { grid-template-columns: 1fr; }
+    :scope[data-compact] .chat { grid-template-columns: minmax(0, 1fr); }
     /* Positioned inside .chat (below #shell-bar) so #main's view-transition
        stacking context never lets #shell-bar cover .chat__convs-head / New. */
     :scope[data-compact] .chat__convs {
@@ -839,7 +839,7 @@
     :scope[data-compact] .chat__convs-head {
       padding: var(--space-2) var(--space-3);
     }
-    :scope[data-compact] .message-bubble { max-width: 92%; }
+    :scope[data-compact] .message--user .message-bubble { max-width: 92%; }
     /* §7 touch floor padding for the bar's Load button + switch-warning actions. */
     :scope[data-compact] .chat__load-btn,
     :scope[data-compact] .chat__switch-actions .btn {
