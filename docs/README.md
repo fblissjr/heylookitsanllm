@@ -71,7 +71,7 @@ on, and both of these found checks that could not.
 - [../PRODUCT.md](../PRODUCT.md) & [wiki/frontend/README.md](./wiki/frontend/README.md) -- v4 web UI surfaces and frontend subsystem invariants
 
 ## Guides
-- [sampling_and_steering_recipes.md](./sampling_and_steering_recipes.md) -- practical scenario recipes (mapped to `--bundled` starter presets), every core sampler, penalty, thinking, contrastive-decoding (`layer_contrast`, `loop_contrast`), and TTS `prosody` knob explained, and known per-model behavior & gotchas
+- [sampling_and_steering_recipes.md](./sampling_and_steering_recipes.md) -- practical scenario recipes (mapped to `--bundled` starter presets), every core sampler, penalty, thinking, contrastive-decoding (`layer_contrast`), and TTS `prosody` knob explained, and known per-model behavior & gotchas
 - [api_integration.md](./api_integration.md) -- wiring an EXTERNAL app to this server
   (which wire to pick, capability discovery, media block spellings, SSE, errors, and the
   deliberate differences from Anthropic's Messages spec). A scoped view of
