@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.569] - 2026-12-21
+
+Replace tautological comment-invariance check in `tests/unit/test_thinking_prefix.py` and polish bundled presets (`src/heylook_llm/data/presets/{precise-code-json,ideation-brainstorm,creative-anti-cliche-xtc,creative-storyteller-capped}.md`).
+
+- **Non-tautological template comment-invariance test:** updated `test_all_bundled_templates_are_comment_invariant_and_muse_keeps_parser` to compare real comment-stripped `template_info_from_body()` against unstripped raw detection, assert a negative comment-only Muse meta-check (`has_recipient_channel_structure` drops when stripped), and enforce family-level parser flags across all 17 bundled variants.
+- **Bundled preset polish:** added `thinking_loop_guard: standard` to `precise-code-json` and `ideation-brainstorm`, and added `(MLX)` clarity to the deterministic/reply-only `SS_XTC` descriptions in `creative-anti-cliche-xtc` and `creative-storyteller-capped` (numeric XTC parameters unchanged).
+
 ## [2.0.568] - 2026-12-21
 
 Fix Muse direct-prefill parser regression from `2e69e5d0` and polish Phase 3 review findings (`scripts/chat_templates.py`, `src/heylook_llm/data/chat_templates/muse_glimmer_{1_0/03,1_5/06}-direct-prefill.jinja`, `src/heylook_llm/providers/common/template_info.py`, `src/heylook_llm/chat_template_files.py`, `frontend/core/ui/settings-panel.js`, `frontend/js/model-template-editor.js`, `frontend/css/app.css`).

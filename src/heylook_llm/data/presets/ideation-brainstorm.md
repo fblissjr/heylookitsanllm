@@ -10,6 +10,7 @@ params:
   min_p: 0.04
   temperature: 1.15
   thinking_budget_tokens: 384
+  thinking_loop_guard: standard
   top_k: 0
   top_n_sigma: 2.2
   top_p: 1.0

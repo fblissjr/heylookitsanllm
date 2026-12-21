@@ -1,7 +1,7 @@
 ---
 name: creative-anti-cliche-xtc
 external_key: bundled:creative-anti-cliche-xtc
-description: "Everyday anti-slop preset without DoLa's speed hit. Deterministic SS_XTC softly pushes past cliche #1 phrasing and top_n_sigma 2.0 catches tail glitches, lossless under speculative drafting."
+description: "Everyday anti-slop preset without DoLa's speed hit. Deterministic SS_XTC (MLX) softly pushes past cliche #1 phrasing and top_n_sigma 2.0 catches tail glitches, lossless under speculative drafting."
 tags:
   - creative
   - anti-slop

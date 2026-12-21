@@ -349,26 +349,45 @@ class TestThinkingPrefixStoredSetting:
         assert info.prefills_thinking is False
         assert info.chat_template == tmpl
 
-    def test_all_bundled_templates_are_comment_invariant_and_muse_keeps_parser(self):
+    def test_all_bundled_templates_are_comment_invariant_and_muse_keeps_parser(self, monkeypatch):
         from dataclasses import replace
 
         from heylook_llm.chat_template_files import template_handles_media
         from heylook_llm.data.chat_templates import list_bundled_variants, list_families
-        from heylook_llm.providers.common.template_info import strip_jinja_comments
+        from heylook_llm.providers.common import template_info as ti
+
+        def raw_info(body: str):
+            with monkeypatch.context() as mp:
+                mp.setattr(ti, "strip_jinja_comments", lambda s: s)
+                return ti.template_info_from_body(body)
+
+        # Negative meta-check: prove stripped vs raw comparison catches comment-only markers
+        # (the exact Muse direct-prefill regression from 2e69e5d0).
+        broken_muse = "{# to=self<|message|> #}{{ messages[0].content }}"
+        assert ti.template_info_from_body(broken_muse).has_recipient_channel_structure is False
+        assert raw_info(broken_muse).has_recipient_channel_structure is True
 
         checked = 0
         seen_muse_direct = set()
         for family in list_families():
             for name, path in list_bundled_variants(family):
                 body = path.read_text(encoding="utf-8")
-                with_comments = template_info_from_body(body)
-                without_comments = template_info_from_body(strip_jinja_comments(body))
-                assert replace(with_comments, chat_template="") == replace(
-                    without_comments, chat_template=""
-                ), f"{family}/{name} changed template_info flags when comments were stripped"
+                stripped = ti.template_info_from_body(body)
+                raw = raw_info(body)
+                assert replace(stripped, chat_template="") == replace(
+                    raw, chat_template=""
+                ), (
+                    f"{family}/{name} had a detection pattern match only in comments "
+                    "(or differ when comments are stripped)"
+                )
+                if family == "gemma4":
+                    assert stripped.has_gemma_channel_structure is True, f"{family}/{name}"
+                elif family.startswith("muse_glimmer_"):
+                    assert stripped.has_recipient_channel_structure is True, f"{family}/{name}"
+                elif family.startswith("qwen"):
+                    assert stripped.has_thinking_markers is True, f"{family}/{name}"
                 key = f"{family}/{name}"
                 if key in ("muse_glimmer_1_0/03-direct-prefill", "muse_glimmer_1_5/06-direct-prefill"):
-                    assert with_comments.has_recipient_channel_structure is True
                     seen_muse_direct.add(key)
                 checked += 1
         assert checked >= 17
