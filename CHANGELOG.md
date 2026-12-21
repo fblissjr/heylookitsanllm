@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.574] - 2026-12-21
+
+The "tied embed_tokens/lm_head quantized at 4-bit" health warning no longer fires on Gemma 4 builds whose embedding was packed from Google's QAT checkpoint, the case behind the "1 warning" on both local QAT 4-bit builds.
+
+- **QAT-grid exemption (`model_importer.py`):** `_embeddings_on_q4_0_grid` reads the shard header and a block of rows from the middle of the embedding's scales and biases (`_GRID_SAMPLE_ROWS`), never the weights, and requires `biases == -8 * scales` in every sampled group, the layout `convert_mlx.py --mode qat` writes for the Q4_0 grid. Plain 4-bit rounding meets that only in near-symmetric groups, so the check demands every group; anything missing or unreadable keeps the warning. Google's QAT embeddings sit on that grid, so these builds store them as trained, with no rounding loss; both local Gemma 4 QAT 4-bit builds pass the check.
+- **Shared header reading (`model_importer.py`):** `_safetensors_header` and `_tensor_files` now back both this check and `_vision_tower_unquantized_on_disk`, which read headers inline before.
+- **Test (`test_stage2_gemma4_accuracy_and_importer.py`):** a QAT table packed by the converter's own `q4_0_grid` stays quiet and a rounded one warns, under both index and single-file layouts; the fixture asserts that rounding puts some groups on the grid, which is why one matching group is not enough. Breaking the check to accept any one group, or removing the exemption, turns it red.
+- **Docs:** `docs/api_contract/models_and_engine.md` and `docs/wiki/providers/contract_and_providers.md` no longer call these warnings metadata-only.
+
 ## [2.0.573] - 2026-12-21
 
 A template check for "Prior turns' thinking: Include": earlier thinking must render back byte for byte after the server parses it out, or every Include turn re-reads it.

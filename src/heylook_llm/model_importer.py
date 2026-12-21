@@ -51,38 +51,133 @@ _HIGH_EFFORT_RE = re.compile(
 
 _VIS_PREFIXES = ("vision_tower.", "model.vision_tower.", "visual.", "model.visual.")
 
+# Google's QAT checkpoints hold 4-bit weights on the Q4_0 grid: codes -8..7
+# around a fixed zero point of 8. ``scripts/convert_mlx.py --mode qat`` packs
+# them as MLX affine with ``biases == -8 * scales`` in every group. Plain 4-bit
+# rounding gives that only in near-symmetric groups, so a table where every
+# sampled group has it was packed from a QAT checkpoint, not rounded.
+_Q4_0_ZERO_POINT = 8.0
+# Rows of the scales and biases read for that check (a few hundred KB at most).
+_GRID_SAMPLE_ROWS = 64
+_SCALE_DTYPES = {"BF16": "<u2", "F16": "<f2", "F32": "<f4"}
 
-def _vision_tower_unquantized_on_disk(path: Path) -> bool:
-    """Return True when shard metadata shows vision tower weights with zero ``.scales``."""
+
+def _safetensors_header(f: Path) -> Optional[tuple[dict, int]]:
+    """Return ``(header, data_start)`` for a safetensors file, or None if unreadable."""
     import json
     import struct
 
-    keys: list[str] = []
+    try:
+        with f.open("rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) != 8:
+                return None
+            hdr_len = struct.unpack("<Q", raw_len)[0]
+            if hdr_len <= 0 or hdr_len > 32 * 1024 * 1024:
+                return None
+            hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+    except (OSError, ValueError, TypeError, struct.error):
+        return None
+    if not isinstance(hdr, dict):
+        return None
+    return hdr, 8 + hdr_len
+
+
+def _tensor_files(path: Path) -> Optional[dict[str, Path]]:
+    """Map each stored tensor name to its shard, from the index or a single file."""
+    import json
+
     idx_file = path / "model.safetensors.index.json"
     if idx_file.is_file():
         try:
-            idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
-            wmap = idx_data.get("weight_map")
-            if isinstance(wmap, dict):
-                keys = list(wmap.keys())
-        except (OSError, ValueError, TypeError):
+            wmap = json.loads(idx_file.read_text(encoding="utf-8")).get("weight_map")
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+        if not isinstance(wmap, dict):
+            return None
+        return {k: path / v for k, v in wmap.items() if isinstance(v, str)}
+    single = path / "model.safetensors"
+    got = _safetensors_header(single) if single.is_file() else None
+    if got is None:
+        return None
+    return {k: single for k in got[0] if k != "__metadata__"}
+
+
+def _read_rows(f: Path, name: str, start: int, count: int):
+    """Read ``count`` rows of a 2-D float tensor as float32, or None."""
+    import numpy as np
+
+    got = _safetensors_header(f)
+    if got is None:
+        return None
+    hdr, data_start = got
+    entry = hdr.get(name)
+    if not isinstance(entry, dict) or entry.get("dtype") not in _SCALE_DTYPES:
+        return None
+    shape, offsets = entry.get("shape"), entry.get("data_offsets")
+    if not (isinstance(shape, list) and len(shape) == 2 and isinstance(offsets, list) and len(offsets) == 2):
+        return None
+    np_dtype = np.dtype(_SCALE_DTYPES[entry["dtype"]])
+    row_bytes = int(shape[1]) * np_dtype.itemsize
+    count = min(count, int(shape[0]) - start)
+    if count <= 0:
+        return None
+    try:
+        with f.open("rb") as fh:
+            fh.seek(data_start + int(offsets[0]) + start * row_bytes)
+            raw = fh.read(count * row_bytes)
+    except OSError:
+        return None
+    if len(raw) != count * row_bytes:
+        return None
+    values = np.frombuffer(raw, dtype=np_dtype)
+    if entry["dtype"] == "BF16":
+        return (values.astype(np.uint32) << 16).view(np.float32)
+    return values.astype(np.float32)
+
+
+def _embeddings_on_q4_0_grid(path: Path) -> bool:
+    """True when every sampled group of the stored embed_tokens / lm_head is on the Q4_0 grid.
+
+    Reads shard headers and ``_GRID_SAMPLE_ROWS`` rows from the middle of each
+    table's scales and biases, never the weights. Anything missing or
+    unreadable answers False, so the caller keeps its warning.
+    """
+    import numpy as np
+
+    files = _tensor_files(path)
+    if not files:
+        return False
+    tables = [
+        k[: -len(".scales")]
+        for k in files
+        if k.endswith(".scales") and k.rsplit(".", 2)[-2] in ("embed_tokens", "lm_head")
+    ]
+    if not tables:
+        return False
+    for table in tables:
+        s_name, b_name = f"{table}.scales", f"{table}.biases"
+        if b_name not in files:
             return False
-    else:
-        single = path / "model.safetensors"
-        if single.is_file():
-            try:
-                with single.open("rb") as f:
-                    raw_len = f.read(8)
-                    if len(raw_len) != 8:
-                        return False
-                    hdr_len = struct.unpack("<Q", raw_len)[0]
-                    if hdr_len <= 0 or hdr_len > 32 * 1024 * 1024:
-                        return False
-                    hdr = json.loads(f.read(hdr_len).decode("utf-8"))
-                    if isinstance(hdr, dict):
-                        keys = [k for k in hdr.keys() if k != "__metadata__"]
-            except (OSError, ValueError, TypeError, struct.error):
-                return False
+        got = _safetensors_header(files[s_name])
+        entry = got[0].get(s_name) if got else None
+        rows = entry.get("shape", [0])[0] if isinstance(entry, dict) else 0
+        if not isinstance(rows, int) or rows <= 0:
+            return False
+        start = max(0, rows // 2 - _GRID_SAMPLE_ROWS // 2)
+        scales = _read_rows(files[s_name], s_name, start, _GRID_SAMPLE_ROWS)
+        biases = _read_rows(files[b_name], b_name, start, _GRID_SAMPLE_ROWS)
+        if scales is None or biases is None or scales.shape != biases.shape:
+            return False
+        used = scales != 0
+        if not used.any() or not np.array_equal(biases[used], -_Q4_0_ZERO_POINT * scales[used]):
+            return False
+    return True
+
+
+def _vision_tower_unquantized_on_disk(path: Path) -> bool:
+    """Return True when shard metadata shows vision tower weights with zero ``.scales``."""
+    keys = list(_tensor_files(path) or ())
     if not keys:
         return False
     has_weight = False
@@ -104,7 +199,8 @@ def checkpoint_health_warnings(
     """Lightweight metadata-only health warnings for an MLX checkpoint directory.
 
     Reads only ``config.json``, optional ``model.safetensors.index.json`` / file
-    sizes, and optional chat template text (never loads model weights).
+    sizes, optional chat template text and, for a Gemma 4 build at 4 bits or
+    below, a few rows of the embedding's scales and biases (never the weights).
     Returns a list of ``{"code", "severity", "message"}`` dicts.
     """
     path = Path(model_path).expanduser()
@@ -157,7 +253,9 @@ def checkpoint_health_warnings(
             )
     elif isinstance(quant, dict) and quant:
         default_bits = quant.get("bits")
-        # 2. Gemma 4 tied embed_tokens/lm_head quantized <= 4-bit (high final-norm scale sensitivity)
+        # 2. Gemma 4 tied embed_tokens/lm_head quantized <= 4-bit (high final-norm scale sensitivity).
+        #    Not when the table was packed from a QAT checkpoint's Q4_0 grid: that is
+        #    the checkpoint's own trained values, with no rounding loss.
         if mt in ("gemma4", "gemma4_text") and isinstance(default_bits, int) and default_bits <= 4:
             embed_override = None
             for k, v in quant.items():
@@ -168,7 +266,7 @@ def checkpoint_health_warnings(
                 ):
                     embed_override = v["bits"]
                     break
-            if embed_override is None or embed_override <= 4:
+            if (embed_override is None or embed_override <= 4) and not _embeddings_on_q4_0_grid(path):
                 warnings_out.append(
                     {
                         "code": "quantized_4bit_tied_embeddings",

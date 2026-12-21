@@ -147,7 +147,7 @@ slot, was removed with LLM activation steering in v2.0.403.)
   `runner` (`b1_runner` for heylook's single-row runner), `model_backend` (`native`), observed `kernels` (active fused Metal kernel flags after load), plus optional observed `pipeline` (asymmetric distributed
   pipeline rank summary) and
   `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: autoregressive, null, `derived` / `observed`.
-- `health_warnings` (v2.0.510): optional list of lightweight metadata-only checkpoint warnings (`[{code, severity, message}]`, e.g. unquantized >35 GiB checkpoint, `<= 4-bit` tied embeddings or vision tower, or high default `reasoning_effort`). Null when none apply.
+- `health_warnings` (v2.0.510): optional list of lightweight checkpoint warnings (`[{code, severity, message}]`, e.g. unquantized >35 GiB checkpoint, `<= 4-bit` tied embeddings or vision tower, or high default `reasoning_effort`). They come from metadata, plus a few rows of embedding scales on a 4-bit Gemma 4 build: an embedding packed from a QAT checkpoint's Q4_0 grid (v2.0.574) raises no tied-embeddings warning. Null when none apply.
 - `thinking.budget` (v2.0.147): `{enforced, reason}` for a model with a thinking switch,
   else null. MLX `enforced` is heylook's own marker check (the same one behind the
   `thinking_budget` capability). gguf is `null` = unknown: llama-server finds the thinking

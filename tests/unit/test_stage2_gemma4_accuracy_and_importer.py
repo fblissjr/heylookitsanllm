@@ -294,3 +294,54 @@ def test_model_importer_skips_retired_diffusion_checkpoint(tmp_path):
     found = [e["id"] for e in importer.scan_directory(str(tmp_path))]
     assert "google_diffusiongemma-26B-A4B-it-mlx" not in found
     assert "gemma-4-test" in found
+
+
+def test_gemma4_embedding_warning_skips_embeddings_packed_from_the_qat_grid(tmp_path):
+    """A QAT-packed embedding is the checkpoint's own values, so only a rounded one warns.
+
+    The QAT fixture is packed by the converter's own ``q4_0_grid``, so a change to
+    how ``--mode qat`` stores the grid fails here instead of reviving the warning.
+    """
+    import importlib.util
+    import sys
+
+    conv = sys.modules.get("convert_mlx")
+    if conv is None:
+        spec = importlib.util.spec_from_file_location(
+            "convert_mlx", Path(__file__).resolve().parents[2] / "scripts" / "convert_mlx.py"
+        )
+        conv = importlib.util.module_from_spec(spec)
+        sys.modules["convert_mlx"] = conv
+        spec.loader.exec_module(conv)
+
+    rows, cols, gs = 256, 128, 32
+    codes = mx.random.randint(-8, 8, (rows, cols // gs, gs), key=mx.random.key(0))
+    step = mx.random.uniform(0.01, 0.05, (rows, cols // gs, 1), key=mx.random.key(1)).astype(mx.bfloat16)
+    qat = conv.q4_0_grid((codes * step).reshape(rows, cols).astype(mx.bfloat16))
+    assert qat is not None
+    rtn = mx.quantize(
+        (mx.random.normal((rows, cols), key=mx.random.key(2)) * 0.03).astype(mx.bfloat16),
+        group_size=gs,
+        bits=4,
+    )
+    # Rounding puts some groups on -8 x scale too, so the check must demand every group.
+    rtn_s, rtn_b = (np.array(t.astype(mx.float32)) for t in rtn[1:])
+    assert 0 < np.mean(rtn_b == -8.0 * rtn_s) < 1
+
+    key = "language_model.model.embed_tokens"
+    for kind, (w_q, scales, biases) in (("qat", qat), ("rtn", rtn)):
+        for layout in ("index", "single"):
+            d = tmp_path / f"{kind}-{layout}"
+            d.mkdir()
+            (d / "config.json").write_text(
+                json.dumps({"model_type": "gemma4", "quantization": {"bits": 4, "group_size": gs}})
+            )
+            shard = "model-00001-of-00001.safetensors" if layout == "index" else "model.safetensors"
+            tensors = {f"{key}.weight": w_q, f"{key}.scales": scales, f"{key}.biases": biases}
+            mx.save_safetensors(str(d / shard), tensors)
+            if layout == "index":
+                (d / "model.safetensors.index.json").write_text(
+                    json.dumps({"metadata": {}, "weight_map": {k: shard for k in tensors}})
+                )
+            codes_out = {w["code"] for w in checkpoint_health_warnings(d)}
+            assert ("quantized_4bit_tied_embeddings" in codes_out) == (kind == "rtn"), (kind, layout)
