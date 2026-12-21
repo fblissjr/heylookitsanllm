@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.562] - 2026-12-21
+
+Claim-audit follow-up to the 2026-12-20 template and sampling work: correct the Qwen `presence_penalty` guidance and the research doc's citations, bring the integration guide back in step with the `heylook-provider` skill, fix stale Loom docs, and record three items lost when the plan closed (`src/heylook_llm/config.py`, `src/heylook_llm/data/presets/reasoned-concise.md`, `docs/research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md`, `docs/sampling_and_steering_recipes.md`, `docs/api_integration/{messages_call,routes_and_differences}.md`, `docs/loom.md`, `docs/project/BACKLOG.md`).
+
+- **Qwen `presence_penalty` guidance (`config.py` help, `reasoned-concise` description, recipes doc, research doc):** the help told users that values above 0.1 "trigger loops" on Qwen thinking models. The Qwen 3.8 and Qwen 4 model cards recommend 0.0 with thinking on and 1.5 with it off, Qwen 3.5's recommends 1.5 for general thinking and 0.0 for coding, and all three suggest raising it against endless repetition and warn only of language mixing at high values. The `watch_out` text and the docs now say that; the `reasoned-concise` preset keeps its 0.0 value with the card as the stated reason.
+- **Research doc corrections:** Adaptive-P is `llama.cpp` `#17927` (`#25830` only reports its settings); applying temperature after truncation is `llama.cpp`'s default order as well as `mlx-lm`'s, not an `mlx-lm` bug; the DRY timing had no measurement behind it; *Thought Anchors* finds planning and backtracking sentences matter wherever they occur, not that the first ones decide the trace; *Verbalized Sampling* reports 1.6-2.1x; *Steering Externalities* measures jailbreak success, not reasoning. A dated note at the top lists these and the deleted plan's unresolvable PR numbers.
+- **Integration guide (`docs/api_integration/`):** the skill documented `top_n_sigma`, `xtc_probability`, `xtc_threshold`, `preserve_thinking`, `thinking.prefix`, Muse thinking budgets on MLX, `image_max_tokens` and `POST /v1/messages/branches`; the guide, its declared twin, had none of them. Each is now in Knobs, the thinking section, the image-budget paragraph or the route table, worded from the request schema.
+- **`docs/loom.md`:** the retired Loop CD arm recipe and "Loop contrast" override are gone, the Anti-cliché XTC recipe is listed, and the fork bullet says Loom batches arms through `POST /v1/messages/branches` when the model allows it instead of "strictly sequentially".
+- **Backlog:** `thinking.prefix` UI and its never-run live checks (deferred to a frontend plan that never picked it up), a keep-last-N-turns setting for `preserve_thinking`, and Loom reply-opening pre-fills.
+
 ## [2.0.561] - 2026-12-21
 
 Frontend end-to-end pass: chat reply headings and width, a findable chat-template editor, phone overflow guards, a breakpoint fix and dead CSS removal (`frontend/applets/{chat,anatomy,presets,embeddings,loom,models}/*`, `frontend/js/{model-config,model-template-editor}.js`, `frontend/core/ui/knob-help.js`, `tests/unit/test_frontend_css_invariants.py`).

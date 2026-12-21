@@ -49,15 +49,15 @@ On narrow viewports, a full-width **`Write` | `Explore (N)`** segmented bar swit
 
 ## Forking, Arm Recipes & Caching
 
-- **Sequential `Fork ×1 / ×2 / ×3`**: forks run strictly sequentially against `POST /v1/messages` so Fork 1 warms `PrefixCacheStore` and `VisionFeatureCache` for Forks 2–3 and aligns with heylook's B=1 FIFO generation gate.
+- **`Fork ×1 / ×2 / ×3`**: when the model advertises `shared_prefix_batch` and the arms share everything but their sampler settings (same model and prompt, no `layer_contrast`), Loom sends one `POST /v1/messages/branches` request that prefills once and decodes the arms together (`canBatchArms` in `runner.js`). Otherwise forks run sequentially against `POST /v1/messages`, so Fork 1 warms `PrefixCacheStore` and `VisionFeatureCache` for Forks 2–3.
 - **Arm Recipe pills (`Arm 2`, `Arm 3`)**: when Fork count is `×2` or `×3`, clickable recipe pills appear in the action strip and open native anchored popovers containing:
   - **1-click Arm profiles** (capability-gated to the arm's target model):
     - **Base**: inherits Fork 1's model and Settings drawer params.
     - **Wild**: `temperature: 1.35`, `min_p: 0.08`, `presence_penalty: 0.4` (default for Arm 2).
     - **DoLa**: `layer_contrast: 0.75` (default for Arm 3 when the model advertises `layer_contrast`; falls back to **Sharp** otherwise).
-    - **Loop CD**: `loop_contrast: 0.6` (shown when the model advertises `loop_contrast`).
+    - **Anti-cliché XTC**: `temperature: 1.05`, `top_p: 1.0`, `top_k: 0`, `min_p: 0.04`, `top_n_sigma: 2.0`, `xtc_probability: 0.65`, `xtc_threshold: 0.1` (shown on every model; speculative drafting stays on).
     - **Sharp**: `temperature: 0.65`, `min_p: 0.05`.
-  - **Per-arm overrides**: **Model** (run a second model head-to-head), saved **Preset** (applies its samplers and `system_prompt`), **Temperature**, **DoLa contrast**, and **Loop contrast**.
+  - **Per-arm overrides**: **Model** (run a second model head-to-head), saved **Preset** (applies its samplers and `system_prompt`), **Temperature**, and **DoLa contrast** (when the model advertises `layer_contrast`).
 - **Thinking & depth safety**: continuations default to `thinking: false` unless explicitly enabled in the Settings drawer (in which case model reasoning renders inside a collapsible **Model reasoning** `<details>` above the prose). Seed rolls always force `thinking: false` and strip `reasoning_effort` / `thinking_budget_tokens` to satisfy the `v2.0.316` conflict guard.
 
 ---

@@ -352,24 +352,31 @@ transport one. Dynamic-resolution towers consume what you give them and
 charge you in vision tokens and prefill; fixed-input towers discard the
 surplus. The lever is the pixels you send: on a Qwen-family tower the count
 scales linearly with area (about a thousand tokens per megapixel), so a cap
-on the client side is the direct control. There is no server-side budget
+on the client side is the direct control. There is no per-request budget
 field — `vision_tokens` existed until v2.0.64 and was removed after it was
 measured to do nothing on Qwen-family models (mlx-vlm drops the processor
 kwarg it mapped to). Sending it is a 422 since v2.0.178 (it was silently
-accepted before). `POST /v1/models/{id}/image-plan` answers what an image of a given size costs (exact on resident models, or static checkpoint/mmproj estimates with `estimated: true` on unloaded models since v2.0.528 without loading weights; `400` on text-only models and `409` only when unloaded without static patch geometry), and accepts an optional `max_tokens` (`16..16384`, v2.0.348) to solve patch-aligned target dimensions (`recommended`, `recommended_tokens`) against `engine.vision` geometry (`patch_align_px`, `min_pixels`, `max_pixels`, `temporal_patch_size`, `supports_system_media`, `supports_video`).
+accepted before). Per model, `image_max_tokens` in the MLX model config (v2.0.552) sets the default budget per image: Gemma 4 takes the largest tier at or below it from `engine.vision.supported_soft_tokens` (`[70, 140, 280, 560, 1120]`, checkpoint default `280`), and the field's schema description gives the mapping for the Qwen, Muse and Mistral towers. `POST /v1/models/{id}/image-plan` answers what an image of a given size costs (exact on resident models, or static checkpoint/mmproj estimates with `estimated: true` on unloaded models since v2.0.528 without loading weights; `400` on text-only models and `409` only when unloaded without static patch geometry), and accepts an optional `max_tokens` (`16..16384`, v2.0.348) to solve patch-aligned target dimensions (`recommended`, `recommended_tokens`) against `engine.vision` geometry (`patch_align_px`, `min_pixels`, `max_pixels`, `temporal_patch_size`, `supports_system_media`, `supports_video`).
 
 On models advertising `"system_media"` (`engine.vision.supports_system_media == true`, v2.0.347), top-level `system` also accepts an ordered list of `{type: "text", text}` and `{type: "image", source: {...}}` blocks. On MLX VLMs advertising `"video"` (`engine.vision.supports_video == true`, v2.0.349), user messages accept `{type: "video", source: {type: "frames", frames: [...], fps?: 2.0}}` (zero-MP4 frame bursts, 1..64 frames), `base64`, or SSRF-checked `url` clips (<= 64 MiB). `POST /v1/cache/warm` (v2.0.347) prefills `[system + system_media]` (`messages: []`) or an open trailing user turn (`open_final_user_turn: true`, images or videos) without generating tokens, honoring `X-Request-ID` / `DELETE /v1/requests/{id}` cancellation.
 
+`POST /v1/messages/branches` (v2.0.556) generates 2 to 8 replies from one prefill on MLX models advertising `"shared_prefix_batch"`. The body is a `/v1/messages` body plus `branches`, a list of per-arm overrides that may set only `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `top_n_sigma`, `xtc_probability`, `xtc_threshold`, `repetition_penalty`, `repetition_context_size`, `presence_penalty`, `seed` and `stop_sequences` (any other key is a 422; an arm without `stop_sequences` inherits the base request's). GGUF models and `layer_contrast > 0` answer 400. Non-streaming returns `{type: "message_branches", branches, usage, performance}`; streaming multiplexes the usual Anthropic events, each carrying `branch_index`, and ends with `event: branches_stop`. One `DELETE /v1/requests/{id}` cancels every arm. The `/openapi.json` schema is authoritative.
+
 ### Knobs
 
-`max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
+`max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `top_n_sigma` (v2.0.555: drops
+finite logits below `max - n * std`; `<= 0.0` is off), `xtc_probability` and
+`xtc_threshold` (v2.0.555, Exclude Top Choices: probability `0.0` is off and a
+threshold above `0.5` excludes nothing; on MLX it is deterministic, applies to
+reply tokens only and leaves speculative drafting lossless; on GGUF it is
+llama-server's random XTC), `repetition_penalty`,
 `repetition_context_size`, `presence_penalty`, `layer_contrast` (DoLa, MLX-only; passthrough inside
 `<think>` spans, disables speculative drafting while active), `seed`
 (an integer `0..4294967294`, the same on both engines: llama-server reserves
 `4294967295` for a random seed; on MLX since v2.0.422, seeded requests are
 isolated via stateless per-request `mx.random.key` with no global MLX RNG
 mutation),
-`thinking`, `reasoning_effort`, `thinking_loop_guard` (`"off" | "standard" | "strict"`, MLX-only rolling `<think>` loop breaker gated on the `"thinking_loop_guard"` capability; active value on GGUF or unsupported MLX models answers `400`, while stored model defaults drop with a `performance.sampling.dropped` receipt), `stop_sequences`,
+`thinking` (bool or object, see below), `reasoning_effort`, `preserve_thinking` (below), `thinking_loop_guard` (`"off" | "standard" | "strict"`, MLX-only rolling `<think>` loop breaker gated on the `"thinking_loop_guard"` capability; active value on GGUF or unsupported MLX models answers `400`, while stored model defaults drop with a `performance.sampling.dropped` receipt), `stop_sequences`,
 `tools`, `tool_choice`, `cache_prompt` (`false` bypasses prompt/vision cache lookup and store on both MLX and GGUF without clearing cached entries, v2.0.498), `stream`, `metadata`. (`stream_options` was removed in
 v2.0.148: a stream always carries usage in `message_delta`, so a client that
 still sends `include_usage` gets what it asked for and the field is ignored.)
@@ -467,7 +474,22 @@ the engine cannot close (harmony) a budget is a 400. Anywhere else it is
 accepted and may cap nothing: with thinking off, on a model with no thinking
 format, or on a gguf model without the capability (llama-server applies it
 only where it finds the template's thinking end tag). Gate on the
-capability rather than on the absence of an error.
+capability rather than on the absence of an error. Since v2.0.553 MLX also
+closes Muse's recipient-channel thinking, where the close is the multi-token
+hop to the reply channel; Muse on GGUF still lacks the capability.
+
+The object form also takes `prefix` (v2.0.551, up to 4096 characters): text
+placed inside the model's opening thinking block so generation starts
+mid-thought. Omitting `type` with a `prefix` turns thinking on; `prefix` with
+`type: "disabled"` is a 422, and it is a 400 on models without thinking, on a
+trailing assistant continuation, and on `/v1/cache/warm` with
+`open_final_user_turn: true`.
+
+`preserve_thinking` (v2.0.541, bool) says whether earlier assistant turns'
+thinking is replayed into the prompt. Absent follows the model's template
+default; `/v1/cache/warm` accepts it so a warm matches the request that
+follows. Rows on `/v1/models` that can honour it carry the
+`"preserve_thinking"` capability.
 
 `reasoning_effort` values are **the model's own**. Read them off the model's
 row on `/v1/models`: `engine.thinking.depth.values` (and `aliases`), with

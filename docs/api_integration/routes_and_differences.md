@@ -19,6 +19,7 @@ sets no token); everything else is open.
 | `GET /v1/models` | Served models, capabilities, the `engine` object (§1) |
 | `GET /v1/capabilities` | Server version, features, Metal info (§1) |
 | `POST /v1/models/{id}/load[?warm=true&warm_vision=true]` | Pay a model load up front; works for chat, embedding, and isolated audio models (§3) |
+| `POST /v1/messages/branches` | 2 to 8 replies from one shared prefill on MLX models with `shared_prefix_batch` (§3) |
 | `POST /v1/cache/warm` | Prefill-only prefix cache warm (system-only or `open_final_user_turn: true` media overlap; honors `X-Request-ID` cancel) |
 | `POST /v1/models/{id}/image-plan` | Tokens, resize target, and optional `max_tokens` patch-aligned budget solver per image size — exact when resident, static `estimated: true` when unloaded with patch geometry (409 otherwise, 400 text-only; §3, `api_contract.md` "Image plan") |
 | `DELETE /v1/requests/{request_id}` | Cancel by `X-Request-ID` across `/v1/messages`, `/v1/cache/warm`, `/v1/embeddings`, and `/v1/audio/*` (§6) |
@@ -198,9 +199,10 @@ rather than a guarantee, for reasons the closing note gives:
   ignored before). It never matches inside thinking. `message_start.message`
   omits `stop_reason` and `stop_sequence`.
 - **Extensions**: some request fields have no Anthropic equivalent —
-  the sampling and decoding knobs (`min_p`, `repetition_penalty`,
+  the sampling and decoding knobs (`min_p`, `top_n_sigma`,
+  `xtc_probability`, `xtc_threshold`, `repetition_penalty`,
   `repetition_context_size`, `presence_penalty`, `layer_contrast`,
-  `seed`), plus `thinking.prefix` and `reasoning_effort`. All are listed
+  `seed`), plus `thinking.prefix`, `preserve_thinking` and `reasoning_effort`. All are listed
   under [Knobs](./messages_call.md#knobs) and enumerated authoritatively in `/openapi.json`,
   which is the only list that cannot go stale — this bullet carried a COUNT
   and was wrong twice (v1.79.41, then v1.79.49 dropping

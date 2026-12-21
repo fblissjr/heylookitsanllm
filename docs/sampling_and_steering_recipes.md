@@ -24,7 +24,7 @@ uv run heylook presets sync --bundled --apply
 | **Exact Code, SQL, Proofs, Schemas** | `precise-code-json` | `temp 0.2`, `top_p 0.9`, `top_k 20`, `presence 0.0`, `thinking on` | Tightens tail probability so syntax, types, and identifiers stay crisp while keeping thinking on. `presence_penalty = 0.0` avoids penalizing repeated keywords and identifiers. | Active |
 | **Vision Extraction & OCR** | `vision-extract-direct` | `temp 0.2`, `top_p 0.9`, `top_k 20`, `presence 0.0`, `thinking off` | Skips thinking for direct labels, tables, and JSON extraction with zero preamble. Pair with higher `image_max_tokens` / soft-token budgets on dense text. | Active |
 | **Fast Direct Q&A / Everyday Chat** | `fast-direct-chat` | `temp 0.75`, `top_p 1.0`, `min_p 0.05`, `top_k 0`, `presence 0.35`, `thinking off` | Skips thinking completely and uses adaptive `min_p` + mild `presence_penalty` to stay crisp without filler echoes. | Active |
-| **Short, Guarded Reasoning** | `reasoned-concise` | `temp 0.8`, `presence 0.0`, `thinking: low`, `thinking_budget_tokens 384`, `thinking_loop_guard: standard` | Bounds thinking at `384` tokens with loop protection and keeps `presence_penalty = 0.0` to avoid thinking oscillation loops. | Active |
+| **Short, Guarded Reasoning** | `reasoned-concise` | `temp 0.8`, `presence 0.0`, `thinking: low`, `thinking_budget_tokens 384`, `thinking_loop_guard: standard` | Bounds thinking at `384` tokens with loop protection and keeps `presence_penalty = 0.0`, the thinking-mode value on the Qwen 3.8 and Qwen 4 model cards. | Active |
 | **Natural Polished Voice (Zero Thinking)** | `creative-polished-fast` | `temp 1.0`, `top_p 1.0`, `min_p 0.05`, `top_k 0`, `presence 0.35`, `thinking off` | Clean prose with zero thinking wait; `top_p 1.0, top_k 0` hands tail truncation cleanly to adaptive `min_p 0.05`. | Active |
 | **Capped Storyteller + Anti-Cliché** | `creative-storyteller-capped` | `temp 1.08`, `top_p 1.0`, `min_p 0.05`, `top_k 0`, `thinking: low`, `thinking_budget_tokens 384`, `thinking_loop_guard: standard`, `xtc_probability 0.5`, `xtc_threshold 0.1` | Plans scene beats briefly without draining prose warmth. Keeps `presence_penalty` unset and applies reply-only deterministic `SS_XTC` after thinking closes. | Active |
 | **Everyday Anti-Cliché (`SS_XTC` + `Top-NSigma`)** | `creative-anti-cliche-xtc` | `temp 1.05`, `top_p 1.0`, `min_p 0.04`, `top_k 0`, `top_n_sigma 2.0`, `xtc_probability 0.65`, `xtc_threshold 0.1`, `thinking off` | Deterministic `SS_XTC` softly pushes past cliché #1 phrasing while `top_n_sigma 2.0` clips tail glitches with zero DoLa speed penalty. | Active (lossless) |
@@ -61,7 +61,7 @@ Leaving a field blank in the Settings Drawer or omitting it on `POST /v1/message
 - **`max_tokens` (`1–65536`)**: Total generated token limit for the turn, **including thinking tokens** when thinking is active.
 
 ### Anti-Repetition Penalties & Engine Asymmetry
-- **`presence_penalty` (`0.0–2.0`, `0.0` = off)**: Flat additive penalty for tokens already seen inside the window. Keep `0.0` for code/math/schemas and avoid stacking high values on Qwen thinking runs.
+- **`presence_penalty` (`0.0–2.0`, `0.0` = off)**: Flat additive penalty for tokens already seen inside the window. Keep `0.0` for code/math/schemas. Qwen model cards split by mode: Qwen 3.8 and Qwen 4 recommend `0.0` with thinking on and `1.5` with it off; Qwen 3.5 recommends `1.5` for general thinking and `0.0` for coding. The cards suggest raising it against endless repetition and warn that high values can cause language mixing.
   - **Engine note**: MLX inspects **generated reply tokens only**; GGUF (`llama-server`) also inspects the **prompt tail** (`repeat_last_n`).
 - **`repetition_penalty` (`0.5–2.0`, `1.0` = off)**: Multiplicatively divides positive logits (and multiplies negative logits) of recent tokens. Keep at `1.0` for chat, thinking, and code (`> 1.05` degrades punctuation and closing tags).
 - **`repetition_context_size` (`1–8192`)**: Lookback window in tokens for `repetition_penalty` and `presence_penalty`.
@@ -98,7 +98,7 @@ Heylook derives thinking controls straight from the active model's Jinja chat te
 
 ### `Qwen4-35B-A3B` (`MLX-8bit`, `MLX-8bit-e4bit`, + MTP)
 - Trained effort tiers: `off`, `low`, `high`, `xhigh` (`medium` is not a Qwen4 keyword; default is `high`).
-- Vendor `generation_config.json` sets `top_k = 20`; set `top_k = 0, top_p = 1.0, min_p = 0.05` (and optionally `SS_XTC`) for expressive prose. Keep `presence_penalty` unset/`0.0` during thinking turns to avoid reasoning oscillation loops.
+- Vendor `generation_config.json` sets `top_k = 20`; set `top_k = 0, top_p = 1.0, min_p = 0.05` (and optionally `SS_XTC`) for expressive prose. Keep `presence_penalty` unset/`0.0` during thinking turns and use `1.5` with thinking off, as the model card recommends; it warns that high values can cause language mixing.
 
 ### `Gemma 4` (`26B-A4B` QAT MoE & `31B` QAT Dense + nested `mtp/`)
 - Boolean `enable_thinking` toggle (no named effort tiers). Bound scratchpads with `thinking_budget_tokens` (`256–512`) or `End thinking` while keeping MTP active.

@@ -5,6 +5,7 @@
 - **Primary Target Workloads:**
   1. **Single-turn multimodal / instruction apps** (e.g., `h3 image studio` sending image(s) + strict instructions over `/v1/messages` with zero harness bloat, zero preamble, and zero over-reasoning spirals).
   2. **Multi-turn creative exploration** (Chat & Loom on **Gemma 4**, **Muse Glimmer 1.0/1.5**, and **Qwen 3.5/3.8/4**).
+- **Corrected 2026-12-21:** a claim audit re-checked the external claims against the local engine checkouts, the Qwen 3.5 / 3.8 / 4 model cards and the cited papers. Fixed in place: the Qwen `presence_penalty` guidance (§1), the `mlx-lm` truncation-order wording and the Adaptive-P PR (§2), an unmeasured DRY timing, and the paper summaries in the Top 10 / Bottom 10 (*Thought Anchors*, *Verbalized Sampling*, *Steering Externalities*). The engine code facts held unchanged. The deleted plan (`template-sampling-diversity.md`, readable at `0b985c7e^`) also cited vLLM PR `#37112` (the thinking budget is `#20859`), `llama.cpp` PRs `#25961`, `#28356` and `#21551` (not in the local history), a `common/autoparser` path (the parser is `common/chat-auto-parser*.cpp`), and a stock Gemma 4 system-image "crash" (the stock template silently drops the image); those stay as history.
 - **Verified Reference Codebases:** `src/heylook_llm/`, `~/.heylook/llama.cpp` (`18e1bd7e51`, Dec 2026), `coderef/exllamav3` (`4a6d9e2255`, Dec 2026), `coderef/mlx-lm` (`bd0c171d5`, Dec 2026), `coderef/vllm` (`82ff36623d`, Dec 2026).
 
 ---
@@ -15,8 +16,8 @@ Line-by-line audit of every control under **Advanced** (`frontend/js/settings.js
 
 | Control | Wiring Status | Implementation & Cost Assessment | Verdict |
 | :--- | :--- | :--- | :--- |
-| **`min_p`** | **Alive** (MLX + GGUF) | Zero-sort log-space (`fast_sampling.py:455-466`), temperature-first (fixes upstream `mlx-lm`'s `T=1.0` truncation bug), MTP/DFlash-safe. | **Keep & rely on.** |
-| **`presence_penalty`** | **Alive** (MLX + GGUF) | Zero-sync GPU scatter-count (`providers/common/samplers.py:327-377`), generated-only, MTP-safe. Must stay `0.0` during Qwen thinking mode. | **Keep & rely on.** |
+| **`min_p`** | **Alive** (MLX + GGUF) | Zero-sort log-space (`fast_sampling.py:455-466`), temperature-first by design (`mlx-lm` and `llama.cpp`'s default chain both truncate before applying temperature), MTP/DFlash-safe. | **Keep & rely on.** |
+| **`presence_penalty`** | **Alive** (MLX + GGUF) | Zero-sync GPU scatter-count (`providers/common/samplers.py:327-377`), generated-only, MTP-safe. Qwen model cards split by mode: Qwen 3.8 and Qwen 4 recommend `0.0` with thinking on and `1.5` with it off; Qwen 3.5 recommends `1.5` for general thinking and `0.0` for coding. The cards warn only that high values can cause language mixing. | **Keep & rely on.** |
 | **`seed`** | **Alive** (MLX + GGUF) | Stateless `blake2b` `RequestRNG` (`fast_sampling.py:536-562`), threaded through AR and speculative draft/verify. | **Keep.** |
 | **`repetition_penalty` + `repetition_context_size`** | **Alive** (MLX + GGUF) | Clean Keskar et al. implementation (generated-only on MLX; prompt+gen on GGUF; MTP-safe), but degrades math/code/JSON and induces `<think>` loops above `1.05`. | **Keep at default `1.0` (off)** for legacy compat. |
 | **`thinking_budget_tokens`** | **Alive** (Gemma 4, Qwen 4/3.8, GGUF; 400-blocked on Muse) | `GracefulThinkingBudgetCriteria` (`thinking_budget.py:323-655`): 85% soft boundary close + `_forced_sequence` in AR and MTP/DFlash. | **Keep & unlock for Muse** via multi-token channel hop. |
@@ -36,13 +37,13 @@ Line-by-line audit of every control under **Advanced** (`frontend/js/settings.js
 
 | Feature / Sampler | `heylook` MLX (`v2.0.545`) | `mlx-lm` (Dec 2026) | `llama.cpp` (`b13415+`) | `vLLM` (v1, Dec 2026) | `SGLang` (2026) | `ExLlamaV3` (Dec 2026) | `KoboldCPP` / `TabbyAPI` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Temp / Top-K / Top-P** | Native (temp-first + Metal top-k) | Native (unscaled trunc bug) | Native (CPU + GPU) | Native | Native | Native (`SS_Fused`) | Native |
+| **Temp / Top-K / Top-P** | Native (temp-first + Metal top-k) | Native (truncates before temp, as `llama.cpp`'s default order does) | Native (CPU + GPU) | Native | Native | Native (`SS_Fused`) | Native |
 | **Min-P** (`arXiv:2407.01082`) | Native (zero-sort log-space) | Native | Native (CPU + GPU) | Native | Native (FlashInfer) | Native (`SS_Fused`) | Native |
 | **Rep / Pres / Freq Penalties** | Rep + Pres (gen-only, MTP-safe) | Rep + Pres + Freq | Native (CPU + GPU) | Native | Native | Native (w/ decay) | Native |
 | **XTC** (Exclude Top Choices) | Not wired | Native (`apply_xtc`, coin-flip) | Native (coin-flip) | No (custom LP) | No (custom LP) | Native (`SS_XTC`, **expectation-averaged**) | Native |
 | **DRY** (N-gram penalty) | Not wired | No | Native (O(N) Z-alg) | Example LP (`dry.py`) | No (custom LP) | Native (`SS_DRY`) | Native |
 | **Top-$n\sigma$** (`arXiv:2411.07641`) | Not wired | No | Native (`#22645` opt) | No | No | No | Native (`llama.cpp`) |
-| **Adaptive-P** (`#17927`) | Not wired | No | Native (`#25830`) | No | No | Native (`SS_AdaptiveP`) | Native (`llama.cpp`) |
+| **Adaptive-P** (`#17927`) | Not wired | No | Native (`#17927`) | No | No | Native (`SS_AdaptiveP`) | Native (`llama.cpp`) |
 | **Dynatemp / Typ-P / Mirostat** | Not wired | No | Native (`temp_ext` GPU) | No | No | No | Native |
 | **DoLa / Contrastive** | `layer_contrast` (bypass `<think>`) | No | No | No | No | No | No |
 | **Thinking Budget / Loop Guard** | `GracefulThinkingBudgetCriteria` | No | `--reasoning-budget` + message | `thinking_token_budget` + rep detect | `--enable-strict-thinking`, `thinking_budget` | `LoopDetector` | Helpers |
@@ -53,7 +54,7 @@ Line-by-line audit of every control under **Advanced** (`frontend/js/settings.js
 ## 3. Native Pure-MLX + Metal Sampler Engineering Blueprint
 
 ### 3.1 Target Temp-First Pipeline Ordering
-Heylook scales by temperature *before* support truncation (`providers/common/samplers.py:9-16`), avoiding `mlx-lm`'s high-temp collapse bug. New controls slot in cleanly:
+Heylook scales by temperature *before* support truncation (`providers/common/samplers.py:9-16`), so `min_p` and `top_p` see the tempered distribution; `mlx-lm` and `llama.cpp`'s default order truncate first. New controls slot in cleanly:
 
 ```text
 raw logits z  (shape: [B, V])
@@ -124,7 +125,7 @@ Matches `llama.cpp` (`llama-sampler.cpp:3290-3683`) & `ExLlamaV3` (`custom.py:87
   $$z'_t = z_t - \text{dry\_multiplier} \cdot \text{dry\_base}^{\min(L - \text{dry\_allowed\_length},\ \text{max\_exponent})}$$
 - **Zero-sync MLX design:**
   1. `b1_runner.py:257` currently converts CPU `context_tokens: list[int]` to `mx.array(context_tokens)` before calling processors. Add a `_heylook_takes_host_tokens = True` protocol flag so DRY receives the host `list[int]` directly (zero `.tolist()` GPU sync!).
-  2. Run the O(W) reverse Z-algorithm (`llama-sampler.cpp:3466-3506`, ~10–150 us for `W=64`) on CPU.
+  2. Run the O(W) reverse Z-algorithm (`llama-sampler.cpp:3466-3506`) on CPU (cost not yet timed).
   3. When no repeats match (most prose steps), return `logits` untouched with **zero GPU launches**.
   4. When $M > 0$ tokens match, scatter-subtract onto a 1-D `(V + 1,)` padded vector (redirecting out-of-range IDs to index `V`, honoring the 2026-09-04 Metal bounds-safety rule at `providers/common/samplers.py:336-346`) and compute `logits - delta[:-1]`.
 - **Sequence breakers:** Default `["\n", ":", "\"", "*"]` (matching `llama.cpp` `common/common.h:271`), plus always exempt special/control tokens; cache single-token breaker ID sets per `(tokenizer, tuple(breakers))`. Scoped via `generated_only()` on MLX (same documented difference vs `llama-server`'s prompt-tail scan as `repetition_penalty`).
@@ -204,13 +205,13 @@ Re-ranked after auditing `loop_cd.py` / `layer_cd.py` and verifying `llama.cpp` 
 
 ### Top 10 (Highest Real Leverage -> Ordered)
 1. **Extract `ThinkingPhaseSession` + delete dead `loop_cd.py` (`loop_contrast`)** — Removes 521 lines of dead `mlx-vlm` code and creates the clean phase-tracking primitive that unlocks #2, #3, and #4 safely on reasoning models.
-2. **`thinking_prefix` (`ThinkingConfig.prefix` / thought-starter steering)** — ~30–50 LOC over existing `_append_thinking_resume()` / `thinking_resume_opener()` across all 5 families. Directly backed by *Thinking Intervention*, *ThinkPilot*, and *Thought Anchors*; kills Muse 1.5 mid-thought refusal/meta-loops and steers creative planning at token 0 inside CoT.
+2. **`thinking_prefix` (`ThinkingConfig.prefix` / thought-starter steering)** — ~30–50 LOC over existing `_append_thinking_resume()` / `thinking_resume_opener()` across all 5 families. Motivated by *Thinking Intervention* and *ThinkPilot* (text inserted into the reasoning trace steers it) and by *Thought Anchors* (planning and backtracking sentences carry outsized weight wherever they occur in the trace, not only at its start). Its effect on Gemma 4, Muse 1.5 and Qwen 4 has not been measured: the planned live A/B never ran.
 3. **Reply-scoped Deterministic `SS_XTC` (`xtc_probability`, `xtc_threshold`) + GGUF parity** — Biggest real jump in creative anti-slop diversity, zero RNG, 100% lossless with MTP/DFlash speculative verify, automatically bypasses `<think>` / `to=self` via `ThinkingPhaseSession`, and wires into `llama-server` for free.
 4. **Muse multi-token channel-hop `thinking.budget_tokens` + `thinking_loop_guard`** — ~50–80 LOC reusing `_forced_sequence` in `GracefulThinkingBudgetCriteria`. Directly fixes Muse 1.5's `xhigh` over-thinking spirals while keeping thinking on when you want a short sanity check.
-5. **`scripts/chat_templates.py probe --vision` + live Gemma 4 / Muse 1.5 / Qwen 4 sweep** — Verifies `h3 image studio`-style `[image, strict instruction]` compliance, catches Gemma 4's `280` vs `560/1120` soft-token detail cliff, and turns gray-zone variants (`04-bare-direct`, `05-bare-minimal`, `04-no-effort-direct`) into hard data.
+5. **`scripts/chat_templates.py probe --vision` + live Gemma 4 / Muse 1.5 / Qwen 4 sweep** — Verifies `h3 image studio`-style `[image, strict instruction]` compliance, checks Gemma 4's `280` default against `560/1120` (the model card advises higher budgets for OCR and small text; no loss at `280` has been measured here), and turns gray-zone variants (`04-bare-direct`, `05-bare-minimal`, `04-no-effort-direct`) into hard data.
 6. **Logit-space `Top-NSigma` (MLX + GGUF parity)** — Tiny (~20 LOC), zero-sync, 100% lossless with MTP/DFlash, temperature-invariant protection against tail gibberish at high `temp` or low-bit quants.
 7. **Reply-scoped `DRY` (host-token Z-algorithm in MLX + GGUF parity)** — Best structural anti-repetition weapon for long-form multi-turn prose without `repetition_penalty`'s grammar/code breakage; zero GPU overhead when no repeats match.
-8. **Verbalized Sampling (`p < 0.10` tail ideation) + `h3 image studio` Starter Presets + Loom `xtc` Fork Lens** — Zero-risk prompt/preset leverage (1.6–2.3x ideation diversity per ICML 2026 *Verbalized Sampling*, plus clean single-turn VLM extraction presets).
+8. **Verbalized Sampling (`p < 0.10` tail ideation) + `h3 image studio` Starter Presets + Loom `xtc` Fork Lens** — Zero-risk prompt/preset leverage (1.6–2.1x diversity per the ICML 2026 *Verbalized Sampling* abstract, plus clean single-turn VLM extraction presets).
 9. **Prune the 5 redundant `preserve_thinking`-only `.jinja` variants + add depth selector to preview UI** — Simplifies `#/models` and lets you visually inspect `low`/`medium`/`xhigh` or Muse verbatim numbers in preview.
 10. **Fix `layer_contrast` (`layer_cd.py`) cleanly via `lm.speculative_logits_from_hidden(h_last)`** — Prune the 25 dead `mlx-vlm` model types and replace `_project_captured_hidden`'s hand-copied norm/head/softcap block with `lm.speculative_logits_from_hidden(h_last)` (fixes Muse 1.5's 5.1x `output_multiplier` automatically under *Derive, Don't Copy* without breaking external callers).
 
@@ -219,7 +220,7 @@ Re-ranked after auditing `loop_cd.py` / `layer_cd.py` and verifying `llama.cpp` 
 2. **Classifier-Free Guidance (CFG / negative prompting) for text/VLMs** — 2x compute/KV cost, broken by prefix-leakage collapse on CoT and overguidance on VLMs; already dropped by `llama.cpp` and `ExLlamaV3`.
 3. **Forced `"Wait"` budget-forcing extensions (`s1`-style)** — Dec 2026 re-evaluation (`arXiv:2612.02436`) showed `"Wait"` appends add run-to-run noise rather than accuracy beyond clean budget capping.
 4. **Inventing synthetic XML tags or custom roles in Jinja** (`<style>`, `<director>`, `/slash` fake tools) — Fights post-training, breaks prefix caching, and breaks `llama.cpp`'s PEG autoparser.
-5. **Unconstrained runtime activation steering inside `heylookllm` chat** — *Steering Externalities* (`arXiv:2602.04896`) showed style/helpfulness vectors erode safety and destabilize CoT; keep steering experiments inside `apps/steering-lab/`.
+5. **Unconstrained runtime activation steering inside `heylookllm` chat** — *Steering Externalities* (`arXiv:2602.04896`) showed compliance- and format-style steering vectors raise jailbreak success on 7B–8B instruct models (it does not measure reasoning); keep steering experiments inside `apps/steering-lab/`.
 6. **Legacy samplers (`Mirostat v1/v2`, `TFS`, `Top-A`, `Typical-P`, `Smoothing/Quadratic`)** — Superseded by `min_p`, `Top-NSigma`, `SS_XTC`, and `DRY`; `TFS` was already removed upstream in `llama.cpp`.
 7. **Stacking `repetition_penalty > 1.05` on top of `DRY`/`XTC`/`presence_penalty`** — Compounds distortions, wrecks Markdown/code/JSON, and loops `<think>` blocks.
 8. **Ad-hoc `{` JSON assistant prefills on thinking-enabled requests** — Collides with `<think>`/`to=self` boundaries and constrained grammars (and deprecated by Anthropic on Claude 4.6).

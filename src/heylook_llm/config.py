@@ -358,7 +358,7 @@ class ChatRequest(BaseModel):
             "help": {
                 "summary": "Flat one-time penalty for any token already used in the lookback window.",
                 "when_to_use": "0.3-0.5 for non-thinking prose; 0.0 for code, JSON, and thinking turns.",
-                "watch_out": "On Qwen thinking models, values > 0.1 trigger loops. On GGUF, it scans the prompt tail too.",
+                "watch_out": "Qwen cards split by mode: 3.8 and 4 want 0.0 with thinking on and 1.5 off; 3.5 wants 1.5 for general thinking. High values can cause language mixing. On GGUF, it scans the prompt tail too.",
                 "sweet_spot": {"code": "0.0", "general": "0.0-0.2", "creative": "0.3-0.6"},
                 "badges": ["drafting_verify_hook", "cache_preserved", "gguf_prompt_tail"],
             },
