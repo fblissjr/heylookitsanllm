@@ -77,7 +77,7 @@ globalThis.document = {
 const {
   createSettingsBag, hydratePresetSchema, keyOffered, rowModel, PARAM_META,
   carrySamplerParamsForNewDoc, createCarriedBar,
-  HELP_BADGE_LABELS, formatHelpBadges, derivePresetDraftingPill,
+  HELP_BADGE_LABELS, formatHelpBadges, derivePresetDraftingPill, droppedNote,
 } = await import('../../frontend/js/settings.js');
 const { createSettingsPanel } = await import('../../frontend/core/ui/settings-panel.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
@@ -130,10 +130,11 @@ test('isolated SettingsBags do not leak across concurrent panels (Chat vs Loom)'
 });
 
 test('createSettingsPanel disabled mode locks inputs and notes greedy sampling', () => {
-  const bag = createSettingsBag({ temperature: 0.7 });
-  const panel = createSettingsPanel({ bag, disabled: true });
+  const bag = createSettingsBag({ temperature: 0.7, thinking_prefix: 'Plan:' });
+  const panel = createSettingsPanel({ bag, disabled: true, caps: ['thinking'] });
   const tempInput = panel.querySelector('#set-temperature');
   assert.equal(tempInput.disabled, true);
+  assert.equal(panel.querySelector('#set-thinking_prefix').disabled, true, 'text boxes lock too');
   assert.match(JSON.stringify(panel.children), /greedy/i);
 });
 
@@ -298,6 +299,9 @@ test('toMessagesParams export and Loom sanitizeParamsForModel honor depthOffered
     temperature: 0.7,
     thinking: { budget_tokens: 256, type: 'enabled' },
   });
+  // The opener is dropped, never nested: Loom (the one caller) passes a
+  // `thinking` object through whole, and its forks would then 400.
+  assert.deepEqual(toMessagesParams({ enable_thinking: true, thinking_prefix: 'Plan:' }), { thinking: true });
 
   const modelRow = {
     id: 'm1',
@@ -410,6 +414,9 @@ test('PARAM_META contract: Settings panel, Presets knobControl, and Loom sanitiz
       assert.equal(ctrl.read(), 'Plan:\n', 'a text setting is stored as typed');
       ctrl.el.value = '  \n ';
       assert.equal(ctrl.read(), null, 'whitespace-only text is unset');
+      assert.equal(key in createSettingsBag({ [key]: '  ' }).snapshot(), false, 'the bag refuses blank text');
+      const note = droppedNote([{ key, value: 'word '.repeat(40), why: 'needs thinking' }]);
+      assert.ok(note.includes('\u2026') && note.length < 140, `a dropped ${key} is quoted short: ${note}`);
     } else if (meta.type === 'number') {
       assert.equal(ctrl.el.type, 'number', `Presets knobControl must render number input for ${key}`);
       assert.equal(ctrl.read(), meta.min ?? 1);

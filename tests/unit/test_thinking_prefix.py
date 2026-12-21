@@ -264,21 +264,29 @@ class TestThinkingPrefixStoredSetting:
     never enters the content-free sampling receipt."""
 
     _OFF_DEPTH = {"depth": {"variable": "reasoning_effort", "values": ["none", "high"],
-                            "aliases": {}, "off": ["none"], "unknown": "refuse"}}
+                            "aliases": {"off": "none"}, "off": ["none"], "unknown": "refuse"}}
+    _OFF_DEFAULT = {"depth": {**_OFF_DEPTH["depth"], "default": "none"}}
+    _DEPTH_CAPS = ["chat", "thinking", "reasoning_effort"]
 
-    @pytest.mark.parametrize("params, rows_end, continuing, default_on, caps, sent", [
-        ({}, "user", False, True, ["chat", "thinking"], True),                         # model default on
-        ({"enable_thinking": True}, "user", False, False, ["chat", "thinking"], True),  # explicit on beats default off
-        ({}, "user", False, False, ["chat", "thinking"], False),                       # model default off
-        ({"enable_thinking": False}, "user", False, True, ["chat", "thinking"], False),
-        ({"reasoning_effort": "none"}, "user", False, True,
-         ["chat", "thinking", "reasoning_effort"], False),                              # off depth
-        ({}, "assistant", True, True, ["chat", "thinking"], False),                   # continue
-        ({}, "assistant", False, True, ["chat", "thinking"], False),                  # trailing assistant
-        ({}, "user", False, True, ["chat"], False),                                    # no thinking capability
+    @pytest.mark.parametrize("params, rows_end, continuing, defaults, thinking, caps, sent", [
+        ({}, "user", False, (True, None), "off_depth", ["chat", "thinking"], True),         # model default on
+        ({"enable_thinking": True}, "user", False, (False, None), "off_depth",
+         ["chat", "thinking"], True),                                                     # explicit on beats default off
+        ({}, "user", False, (False, None), "off_depth", ["chat", "thinking"], False),       # model default off
+        ({"enable_thinking": False}, "user", False, (True, None), "off_depth",
+         ["chat", "thinking"], False),
+        ({"reasoning_effort": "none"}, "user", False, (True, None), "off_depth", _DEPTH_CAPS, False),
+        ({"reasoning_effort": "off"}, "user", False, (True, None), "off_depth", _DEPTH_CAPS, False),  # alias
+        ({}, "user", False, (True, "none"), "off_depth", _DEPTH_CAPS, False),    # heylook.toml default depth off
+        ({}, "user", False, (True, None), "off_default", _DEPTH_CAPS, False),    # template default depth off
+        ({"reasoning_effort": "high"}, "user", False, (True, None), "off_default",
+         _DEPTH_CAPS, True),                                                      # explicit level beats it
+        ({}, "assistant", True, (True, None), "off_depth", ["chat", "thinking"], False),     # continue
+        ({}, "assistant", False, (True, None), "off_depth", ["chat", "thinking"], False),    # trailing assistant
+        ({}, "user", False, (True, None), "off_depth", ["chat"], False),                     # no thinking capability
     ])
     def test_generate_route_sends_a_stored_prefix_only_on_fresh_thinking_replies(
-            self, params, rows_end, continuing, default_on, caps, sent):
+            self, params, rows_end, continuing, defaults, thinking, caps, sent):
         from heylook_llm.conversation_generate_api import _build_chat_request
 
         rows = [{"role": "user", "content_blocks": [{"type": "text", "text": "hi"}]}]
@@ -287,10 +295,38 @@ class TestThinkingPrefixStoredSetting:
         conv = {"system_prompt": None, "params": {**params, "thinking_prefix": "Plan:\n"}}
         req = _build_chat_request(
             conv, rows, caps=caps, model_id="m", overrides={}, continuing=continuing,
-            dropped={"images": 0, "audio": 0}, media={}, thinking=self._OFF_DEPTH,
-            thinking_default_on=default_on,
+            dropped={"images": 0, "audio": 0}, media={},
+            thinking=self._OFF_DEFAULT if thinking == "off_default" else self._OFF_DEPTH,
+            thinking_defaults=defaults,
         )
         assert req.thinking_prefix == ("Plan:\n" if sent else None)
+
+    @pytest.mark.parametrize("kwargs, refused", [
+        ({"enable_thinking": False}, "thinking: false"),
+        ({"reasoning_effort": "none"}, "turns this model's thinking off"),
+        ({"reasoning_effort": "off"}, "turns this model's thinking off"),   # alias of none
+        ({"reasoning_effort": "high"}, None),
+        ({}, None),                     # no depth named: the client asked for an opener only
+    ])
+    def test_both_engines_refuse_an_opener_the_request_itself_switches_off(self, kwargs, refused,
+                                                                          monkeypatch):
+        """ONE check (thinking_controls.thinking_prefix_refusal) for both
+        engines; gguf is driven through its own guard to prove it is wired."""
+        from heylook_llm.thinking_controls import thinking_prefix_refusal
+
+        req = ChatRequest(model="m", messages=[ChatMessage(role="user", content="Hi")],
+                          thinking_prefix="Plan: ", **kwargs)
+        why = thinking_prefix_refusal(req, self._OFF_DEPTH)
+        assert (why is None) if refused is None else (refused in why)
+
+        monkeypatch.setattr(LlamaServerProvider, "thinking_controls",
+                            property(lambda _self: {"switch": "enable_thinking", **self._OFF_DEPTH}))
+        p = LlamaServerProvider("gguf", {"model_path": "/nonexistent.gguf"}, verbose=False)
+        if refused is None:
+            assert p._build_payload(req)["messages"][-1]["reasoning_content"] == "Plan: "
+        else:
+            with pytest.raises(InvalidGenerationRequest, match="thinking.prefix"):
+                p._build_payload(req)
 
     def test_prefix_text_stays_out_of_the_sampling_receipt(self):
         from heylook_llm.samplers import CONTENT_SAMPLER_FIELDS, resolve_effective_sampling_trace

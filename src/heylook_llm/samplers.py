@@ -489,9 +489,40 @@ def thinking_default(model_config: dict, *, thinking_capable: bool) -> bool:
     its "model default" choice with the value it actually means instead of
     leaving the user to find out by generating.
     """
-    return bool(resolve_effective_sampling(
-        _NoRequest(), model_config, thinking_capable=thinking_capable,
-    ).get('enable_thinking'))
+    return thinking_unset(model_config, thinking_capable=thinking_capable)[0]
+
+
+def thinking_unset(model_config: dict, *, thinking_capable: bool,
+                   thinking: dict | None = None) -> tuple[bool, str | None]:
+    """``thinking_default`` plus the depth an empty request resolves to, from
+    ONE cascade pass. ``thinking`` (the template's controls) lets the cascade
+    drop a stored depth the template does not offer, exactly as generation
+    does, so the depth returned is the one that would really be sent."""
+    resolved = resolve_effective_sampling(
+        _NoRequest(), model_config, thinking_capable=thinking_capable, thinking=thinking)
+    return bool(resolved.get('enable_thinking')), resolved.get('reasoning_effort')
+
+
+def thinking_runs(enable_thinking: bool | None, reasoning_effort: str | None, *,
+                  thinking: dict | None, default_on: bool,
+                  default_depth: str | None = None) -> bool:
+    """Whether a generation thinks, from what it sets and the model's defaults.
+
+    The server twin of the page's ``isThinkingOff`` (frontend/js/settings.js):
+    an explicit switch or depth decides; otherwise the model's default switch
+    does, and an off default depth (a stored ``reasoning_effort``, else the
+    template's own default) turns it off. Chat's generate route and
+    ``/v1/presets/resolve`` ask it before sending a stored thinking opener, so
+    neither sends an opener the page hides because thinking is off; an opener
+    sent anyway would reopen the thinking the model had off."""
+    from heylook_llm.thinking_controls import is_off_depth
+
+    if enable_thinking is False or is_off_depth(reasoning_effort, thinking):
+        return False
+    if enable_thinking is True or reasoning_effort is not None:
+        return True
+    depth = (thinking or {}).get("depth") or {}
+    return default_on and not is_off_depth(default_depth or depth.get("default"), thinking)
 
 
 def sampler_defaults_and_sources(

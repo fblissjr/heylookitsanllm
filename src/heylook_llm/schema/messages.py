@@ -333,6 +333,12 @@ def _reject_retired_fields_payload(data: Any) -> Any:
             "`thinking.budget_tokens` instead. TTS `prosody` steering on "
             "/v1/audio/speech is unaffected."
         )
+    if "loop_contrast" in data:
+        raise ValueError(
+            "`loop_contrast` (LoopCD for looped transformers) was retired in "
+            "v2.0.551 because no native MLX model family uses looped passes: "
+            "use `layer_contrast` (DoLa) on supported MLX models instead."
+        )
     if "response_format" in data:
         raise ValueError(
             "grammar-constrained `response_format` was removed from /v1/messages "

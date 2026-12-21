@@ -118,7 +118,7 @@ const { createPromptSection } = await import('../../frontend/js/prompt-section.j
 const { attachableFiles } = await import('../../frontend/applets/chat/attachments.js');
 const { createLoadPanel } = await import('../../frontend/js/load-panel.js');
 const { buildPrefixSnapshotPanel } = await import('../../frontend/js/model-config.js');
-const { isTemplateVariant, fmtDelta, thinkingSummary } = await import('../../frontend/js/model-template-editor.js');
+const { isTemplateVariant, appliedVariant, sourceLabel, fmtDelta, thinkingSummary } = await import('../../frontend/js/model-template-editor.js');
 const { renderEngine, renderEngineCompact } = await import('../../frontend/js/engine.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
 const { createApplet } = await import('../../frontend/core/applet.js');
@@ -632,6 +632,17 @@ test('Wave 3.1: model-template-editor pure helpers classify variants, format del
   assert.equal(isTemplateVariant({ provenance: 'heylook variant' }), true);
   assert.equal(isTemplateVariant({ provenance: 'bundled variant' }), true);
   assert.equal(isTemplateVariant({ provenance: 'model file' }), false);
+  // The override names the variant it is a byte-for-byte copy of; an edited one names none.
+  const lib = { source: 'library: gemma4/01-clean-creative', provenance: 'bundled variant', sha256: 'aa' };
+  const other = { source: 'library: gemma4/04-bare-direct', provenance: 'bundled variant', sha256: 'bb' };
+  const vendorFile = { source: 'chat_template.jinja', provenance: 'model file', sha256: 'aa' };
+  const override = (sha256) => ({ source: 'heylook override', provenance: 'heylook override', sha256, in_force: true });
+  assert.equal(appliedVariant([override('aa'), vendorFile, lib, other]), lib);
+  assert.equal(appliedVariant([override('cc'), lib, other]), null);
+  assert.equal(appliedVariant([{ ...vendorFile, in_force: true }, lib]), null);
+  assert.equal(sourceLabel(lib, lib), 'library: gemma4/01-clean-creative (applied)');
+  assert.equal(sourceLabel(override('aa'), lib), 'heylook override (in force)');
+  assert.equal(sourceLabel(other, lib), 'library: gemma4/04-bare-direct');
   assert.equal(fmtDelta(null, 'tok vs vendor'), null);
   assert.equal(fmtDelta(0, 'tok vs vendor'), '±0 tok vs vendor');
   assert.equal(fmtDelta(12, 'tok vs vendor'), '+12 tok vs vendor');

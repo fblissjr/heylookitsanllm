@@ -542,7 +542,7 @@ test('form overflow safety, active template preview contrast, and safe variant-o
   assert.match(modelConfigJs, /class:\s*'input cfg-tmpl__picker'/);
   assert.match(modelConfigJs, /className:\s*'cfg-tmpl-sheet'/);
   assert.match(modelConfigJs, /function isTemplateVariant\(src\)[\s\S]*?'heylook variant'[\s\S]*?'bundled variant'/);
-  assert.match(modelConfigJs, /const canApply = isTemplateVariant\(src\) && !src\.in_force && !area\.disabled;/);
+  assert.match(modelConfigJs, /const canApply = isTemplateVariant\(src\) && !src\.in_force && src !== applied && !area\.disabled;/);
   assert.match(modelConfigJs, /armedConfirm\(\s*pickerApplyBtn,/);
   assert.match(modelConfigJs, /function paintDiffLines\(/);
   assert.match(modelConfigJs, /fmtDelta\(previewData\.delta_off_tokens,\s*'tok vs vendor'\)\s*\?\?\s*fmtDelta\(previewData\.delta_off_chars,\s*'ch vs vendor'\)/);

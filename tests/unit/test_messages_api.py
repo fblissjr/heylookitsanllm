@@ -862,6 +862,30 @@ class TestWave1MessageValidationAndStopReason:
         )
         assert tr_tool.stop_reason == "tool_use"
 
+    @pytest.mark.asyncio
+    async def test_lead_thinking_goes_out_with_the_first_real_chunk_only(self):
+        """Chat's opener (a stored thinking.prefix) streams and is saved with
+        the reply: it goes out just before the first chunk with output, and a
+        run that produced nothing shows no thinking it did not do."""
+        from types import SimpleNamespace
+        from heylook_llm.messages_api import StreamOutcome, StreamingEventTranslator, translate_stream
+        from heylook_llm.perf_collector import ChunkTelemetry
+
+        async def _run(chunks):
+            out = StreamOutcome()
+            frames = [f async for f in translate_stream(
+                iter(chunks), StreamingEventTranslator("msg_1", "m"), ChunkTelemetry(), out,
+                http_request=None, abort_event=None, abort_on_disconnect=False,
+                log_prefix="[TEST]", lead_thinking="Plan: ")]
+            return out, "".join(frames)
+
+        out, sse = await _run([SimpleNamespace(text="", thinking="first idea", finish_reason=None),
+                               SimpleNamespace(text="", finish_reason="stop")])
+        assert out.pre_thinking == ["Plan: ", "first idea"]
+        assert sse.index("Plan: ") < sse.index("first idea")
+        out, sse = await _run([SimpleNamespace(text="", finish_reason="stop")])
+        assert out.pre_thinking == [] and "Plan: " not in sse
+
     def test_image_block_rejects_blank_data_and_missing_base64_media_type(self):
         from pydantic import ValidationError
         from heylook_llm.schema.content_blocks import ImageBlock

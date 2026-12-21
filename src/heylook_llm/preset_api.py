@@ -37,6 +37,7 @@ from heylook_llm.samplers import (
     REQUEST_SAMPLER_FIELDS,
     SAMPLER_FIELD_SPECS,
     build_sampler_schema,
+    thinking_runs,
 )
 from heylook_llm.schema.sampler_params import SamplerParams
 from heylook_llm.thinking_controls import check_depth
@@ -758,6 +759,7 @@ def fit_composed_to_model(
     caps: set[str],
     thinking_default: bool,
     controls: dict | None,
+    default_depth: str | None = None,
 ) -> FittedPresets:
     """Stage 2 (pure): gate composed channels against static model capabilities using SAMPLER_FIELD_SPECS."""
     dropped: list[DroppedResolutionItem] = []
@@ -863,6 +865,23 @@ def fit_composed_to_model(
         resolved_params[key] = val
         if key in composed.param_sources:
             filtered_sources[key] = composed.param_sources[key]
+
+    # An opener goes out only when the resolved request thinks: the question
+    # Chat's generate route asks too (samplers.thinking_runs). The switch is
+    # settled above (depends_on); what is left is an off depth, the preset's
+    # own or the model's default, which the opener would otherwise reopen.
+    if wire_prefix is not None and not thinking_runs(
+            resolved_params.get("enable_thinking"), wire_depth, thinking=controls,
+            default_on=thinking_default, default_depth=default_depth):
+        wire_prefix = None
+        resolved_params.pop("thinking_prefix", None)
+        filtered_sources.pop("thinking_prefix", None)
+        dropped.append(DroppedResolutionItem(
+            key="thinking_prefix",
+            reason=(f"reasoning_effort={wire_depth!r} turns thinking off"
+                    if wire_depth is not None
+                    else f"thinking is off at the default depth of model '{model_id}'"),
+        ))
 
     # Loudly report any legacy/unknown key that survived in an older DB row.
     for unknown_key in sorted(merged.keys()):
@@ -1066,6 +1085,7 @@ async def _resolve_presets_for_model(
         caps=set(facts.capabilities),
         thinking_default=bool(facts.thinking_default),
         controls=controls,
+        default_depth=facts.sampler_defaults.get("reasoning_effort"),
     )
     resolved_media_blocks = (
         await _hydrate_media_entries(conn, composed.media_entries, inline_media=inline_media)

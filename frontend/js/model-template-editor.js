@@ -132,6 +132,21 @@ export function isTemplateVariant(src) {
   return src?.provenance === 'heylook variant' || src?.provenance === 'bundled variant';
 }
 
+// The variant the override in force IS, byte for byte, or null. Apply writes
+// a variant's text unchanged, and so does `scripts/chat_templates.py install`,
+// so an equal hash names what was applied; an override edited since matches
+// none and stays plain "heylook override".
+export function appliedVariant(sources) {
+  const inForce = (sources ?? []).find((s) => s.in_force);
+  if (inForce?.source !== 'heylook override' || !inForce.sha256) return null;
+  return sources.find((s) => isTemplateVariant(s) && s.sha256 === inForce.sha256) ?? null;
+}
+
+export function sourceLabel(src, applied) {
+  if (src.in_force) return `${src.source} (in force)`;
+  return src === applied ? `${src.source} (applied)` : src.source;
+}
+
 function paintDiffLines(preEl, diffText) {
   const nodes = [];
   const lines = String(diffText ?? '').split('\n');
@@ -283,7 +298,8 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
     const src = selectedSource;
     pickerSummaryEl.textContent = src?.summary || '';
     pickerSummaryEl.hidden = !src?.summary;
-    const canApply = isTemplateVariant(src) && !src.in_force && !area.disabled;
+    const applied = appliedVariant(currentSources);
+    const canApply = isTemplateVariant(src) && !src.in_force && src !== applied && !area.disabled;
     pickerApplyBtn.hidden = !canApply;
     pickerApplyBtn.disabled = busy || !canApply;
     if (pickerApplyBtn.dataset.armedKey && pickerApplyBtn.dataset.armedKey !== src?.source) {
@@ -498,9 +514,11 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
     revertBtn.hidden = !view.override_present;
 
     const bits = [`In force: ${view.origin}`];
-    if (view.override_present) bits.push('override on disk');
     const sources = view.sources ?? [];
     currentSources = sources;
+    const applied = appliedVariant(sources);
+    if (applied) bits.push(`= ${applied.source}`);
+    else if (view.override_present) bits.push('override on disk');
     const inForce = sources.find((src) => src.in_force);
     const below = sources.slice(sources.indexOf(inForce) + 1);
     const hidden = inForce?.source === 'heylook override'
@@ -518,8 +536,10 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
 
     pickerSel.disabled = !sources.length;
     pickerSel.replaceChildren(...sources.map((src) =>
-      createEl('option', { value: src.source }, [`${src.source}${src.in_force ? ' (in force)' : ''}`])));
-    const preferred = sources.find((s) => s.in_force) ?? sources[0] ?? null;
+      createEl('option', { value: src.source }, [sourceLabel(src, applied)])));
+    // The applied variant names what is in force better than "heylook
+    // override" does, so the picker opens on it.
+    const preferred = applied ?? sources.find((s) => s.in_force) ?? sources[0] ?? null;
     selectedSource = preferred;
     if (preferred) pickerSel.value = preferred.source;
     syncPickerUi();
@@ -544,6 +564,7 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
 
   function renderSources(sources, overridePresent) {
     previewButtons.clear();
+    const applied = appliedVariant(sources);
     sourcesEl.replaceChildren(...sources.map((src) => {
       const facts = [src.provenance + (src.download_commit ? ` @${src.download_commit.slice(0, 8)}` : ''),
         src.sha256.slice(0, 12)];
@@ -590,8 +611,7 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
         ? createEl('div', { class: 'cfg-tmpl__source-summary muted small' }, [src.summary])
         : null;
       return createEl('li', { class: `cfg-tmpl__source${src.in_force ? ' cfg-tmpl__source--in-force' : ''}` }, [
-        createEl('span', { class: 'cfg-tmpl__source-name' },
-          [src.source + (src.in_force ? ' (in force)' : '')]),
+        createEl('span', { class: 'cfg-tmpl__source-name' }, [sourceLabel(src, applied)]),
         createEl('span', { class: 'muted small' }, [` ${facts.join(' · ')} `]),
         summaryLine,
         previewBtn,
@@ -651,7 +671,8 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
     pickerApplyBtn,
     () => {
       const src = selectedSource;
-      if (!src || !isTemplateVariant(src) || src.in_force || area.disabled) return;
+      if (!src || !isTemplateVariant(src) || src.in_force || src === appliedVariant(currentSources)
+        || area.disabled) return;
       commit(() => api.adminSetChatTemplate(model.id, { template: src.template }),
         `Applying ${src.source}…`);
     },
@@ -678,7 +699,7 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
   previewDepthSel.addEventListener('change', () => { refreshPreview(); });
   previewBackBtn.addEventListener('click', () => {
     previewTarget = null;
-    const inForce = currentSources.find((s) => s.in_force);
+    const inForce = appliedVariant(currentSources) ?? currentSources.find((s) => s.in_force);
     if (inForce) { selectedSource = inForce; pickerSel.value = inForce.source; syncPickerUi(); }
     refreshPreview();
   });

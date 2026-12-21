@@ -447,10 +447,13 @@ export function toggleNewRecipeForm(ctx) {
 
 const knobRowClass = (meta) => `preset-edit__row${meta.type === 'text' ? ' preset-edit__row--text' : ''}`;
 
-// Settings that act only while thinking runs and are shown only while this
-// preset turns thinking on (or still holds a value, so nothing it stores is
-// out of sight). Re-checked when Thinking changes, not on every keystroke,
-// so clearing the text never pulls the field away mid-edit.
+// Settings that act only while thinking runs, hidden only while this preset
+// turns thinking off (and holds no value, so nothing it stores is out of
+// sight). "Not set" keeps them: a preset that sets only an opener is an
+// add-on that leaves the switch to the model or another preset, and resolve
+// drops the opener wherever thinking ends up off. Re-checked when Thinking
+// changes, not on every keystroke, so clearing the text never pulls the
+// field away mid-edit.
 const THINKING_GATED_KEYS = ['thinking_prefix'];
 
 function gateOnThinking(rowByKey, controlByKey) {
@@ -459,7 +462,7 @@ function gateOnThinking(rowByKey, controlByKey) {
   if (!sw || !keys.length) return;
   const sync = () => {
     for (const k of keys) {
-      rowByKey[k].hidden = sw.el.value !== 'true' && !controlByKey[k].el.value.trim();
+      rowByKey[k].hidden = sw.el.value === 'false' && !controlByKey[k].el.value.trim();
     }
   };
   sw.el.addEventListener('change', sync);

@@ -482,12 +482,17 @@ The object form also takes `prefix` (v2.0.551, up to 4096 characters): text
 placed inside the model's opening thinking block so generation starts
 mid-thought. Omitting `type` with a `prefix` turns thinking on; `prefix` with
 `type: "disabled"` is a 422, and it is a 400 on models without thinking, on a
-trailing assistant continuation, and on `/v1/cache/warm` with
+trailing assistant continuation, with a `reasoning_effort` that turns the
+model's thinking off (v2.0.565), and on `/v1/cache/warm` with
 `open_final_user_turn: true`. The stream does not repeat the prefix: the first
-`thinking_delta` is the model's continuation of it. Presets and conversations
-can store it as `thinking_prefix` (v2.0.564); `/v1/presets/resolve` returns it
-in `messages_payload.thinking.prefix`, or drops it with `thinking is disabled`
-when thinking resolves off for that model.
+`thinking_delta` is the model's continuation of it. To warm the cache for a
+request that carries a prefix, send the same `thinking.prefix` to
+`/v1/cache/warm`, so the warmed prompt already ends inside the opener. Presets
+and conversations can store it as `thinking_prefix` (v2.0.564);
+`/v1/presets/resolve` returns it in `messages_payload.thinking.prefix`, or drops
+it when thinking resolves off for that model (switch off, or an off depth).
+Chat's own stream does open with it, and its saved thinking starts with it
+(v2.0.565).
 
 `preserve_thinking` (v2.0.541, bool) says whether earlier assistant turns'
 thinking is replayed into the prompt. Absent follows the model's template

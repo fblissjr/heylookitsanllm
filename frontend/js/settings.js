@@ -175,6 +175,7 @@ function valid(key, v) {
   if (meta.type === 'select') return meta.options.includes(v);
   if (meta.type === 'depth') return typeof v === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(v);
   if (meta.type === 'checkbox') return typeof v === 'boolean';
+  if (meta.type === 'text') return typeof v === 'string' && v.trim() !== '' && v.length <= (meta.maxLength ?? Infinity);
   return true;
 }
 
@@ -263,7 +264,10 @@ export function withoutInapplicable(values, model) {
 
 export function droppedNote(dropped) {
   if (!dropped?.length) return null;
-  const items = dropped.map(({ key, value, why }) => `${PARAM_META[key].label} "${defaultText(value)}" (${why})`);
+  const items = dropped.map(({ key, value, why }) => {
+    const text = PARAM_META[key].type === 'text' ? shortText(value) : defaultText(value);
+    return `${PARAM_META[key].label} "${text}" (${why})`;
+  });
   return `Removed settings this model can't use: ${items.join('; ')}.`;
 }
 
@@ -410,7 +414,11 @@ export function createCarriedBar() {
 }
 
 export function toMessagesParams(bagParams) {
-  const { enable_thinking, thinking_budget_tokens, ...out } = bagParams;
+  // thinking_prefix is dropped, not nested under `thinking`: Loom is the one
+  // caller, its forks continue partial replies (which the engines refuse with
+  // an opener, 400), and loom/substrates.js passes a `thinking` object through
+  // whole. Chat sends its opener through the conversation route instead.
+  const { enable_thinking, thinking_budget_tokens, thinking_prefix, ...out } = bagParams;
   if (enable_thinking === false) {
     // Switching thinking off must never carry a stale reasoning_effort depth
     // that off_rejects_depth templates refuse with 400.

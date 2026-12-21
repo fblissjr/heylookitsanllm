@@ -451,8 +451,8 @@ class ChatRequest(BaseModel):
             "help": {
                 "summary": "Writes the first words of the model's thinking; it carries on from there.",
                 "when_to_use": "To steer how the model plans, e.g. 'Skip the first obvious idea. Start from one odd physical detail:'.",
-                "watch_out": "Needs thinking on; not sent on Continue. Phrasing far from the model's own thinking style can derail it.",
-                "sweet_spot": {"code": "unset", "general": "unset", "creative": "one short directive"},
+                "watch_out": "Needs thinking on; not sent on Continue. Say how to plan, not what to write; even then an opener can steer different runs to the same starting idea. Phrasing far from the model's own thinking style can derail it.",
+                "sweet_spot": {"code": "unset, or a 1-line check", "general": "unset", "creative": "one short directive"},
                 "badges": ["drafting_lossless", "cache_preserved"],
             },
         }},

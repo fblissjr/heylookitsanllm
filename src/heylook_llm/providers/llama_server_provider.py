@@ -61,7 +61,7 @@ from ..chat_template_files import (
 )
 from ..config import ChatRequest, GGUFModelConfig
 from ..samplers import GLOBAL_SAMPLER_FLOOR, resolve_effective_sampling_trace
-from ..thinking_controls import depth_variable, detect as detect_thinking
+from ..thinking_controls import depth_variable, detect as detect_thinking, thinking_prefix_refusal
 from .common.generation_gate import GenerationCancelled, get_process_gate
 # ONE filename for both engines, imported rather than re-spelled -- a second
 # copy of a literal filename is a second place for the editor to write
@@ -2150,14 +2150,9 @@ class LlamaServerProvider(BaseProvider):
             else None
         )
         if thinking_prefix is not None:
-            if request.enable_thinking is False:
-                raise InvalidGenerationRequest(
-                    "`thinking.prefix` cannot be combined with `thinking: false` / `thinking.type='disabled'`."
-                )
-            if request.is_continuation():
-                raise InvalidGenerationRequest(
-                    "`thinking.prefix` cannot be combined with a trailing assistant continuation."
-                )
+            why = thinking_prefix_refusal(request, self.thinking_controls)
+            if why:
+                raise InvalidGenerationRequest(why)
             has_thinking_ctrl = self.thinking_capable or bool((self.thinking_controls or {}).get("depth"))
             if not has_thinking_ctrl:
                 raise InvalidGenerationRequest(

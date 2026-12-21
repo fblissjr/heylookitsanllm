@@ -405,7 +405,7 @@ export function createSettingsPanel({
   ]);
 
   if (disabled) {
-    for (const el of panel.querySelectorAll('input, select, button')) el.disabled = true;
+    for (const el of panel.querySelectorAll('input, select, textarea, button')) el.disabled = true;
     panel.append(createEl('div', { class: 'settings-note muted small' }, [
       'Sampling is fixed (greedy) here.',
     ]));

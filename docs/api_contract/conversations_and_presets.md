@@ -39,9 +39,14 @@ truncate→stream→persist sequences):**
     wire's (`thinking`); an unknown or cap-gated key is dropped silently.
     A stored `thinking_prefix` (v2.0.564) is sent only on a fresh reply that
     thinks: it is left off on `continue`, on any prompt ending in an assistant
-    turn, and when thinking resolves off (explicit off, an off depth, or the
-    model's default off), where the engines would refuse it or it would switch
-    thinking back on. It stays stored either way.
+    turn, and when thinking resolves off (explicit off, an off depth, the
+    model's default switch off, or, since v2.0.565, an off default depth from
+    heylook.toml or the template), where the engines would refuse it or it
+    would reopen thinking. `samplers.thinking_runs` decides, the twin of the
+    page's `isThinkingOff`. It stays stored either way. When it is sent
+    (v2.0.565), the stream opens the reply's thinking with it at the first
+    real chunk and the saved row's `thinking` starts with it, so a later turn
+    with `preserve_thinking` replays the thought the model actually had.
   - Wire: Messages SSE grammar (`message_start` / `content_block_start|delta|
     stop` / `message_delta` / `message_stop`, same translator as
     `/v1/messages` -- so it inherits the v1.79.39 conformance changes above,
@@ -185,6 +190,8 @@ Response bodies are typed in `/openapi.json` (`Preset`, `PresetList`, `PresetDel
   the null-means-cascade contract when applied. `thinking_prefix` (v2.0.564, up to 4096
   chars) is the one text key: stored like `seed` (never a model default), it is marked
   `content` in the registry so its text never enters `performance.sampling` or
-  `message_stats`, and preset resolve drops it with `thinking is disabled` when thinking
-  resolves off and otherwise sends it as `messages_payload.thinking.prefix`.
+  `message_stats`, and preset resolve drops it with `thinking is disabled` when the switch
+  resolves off, with a depth reason when an off depth (the preset's own or, since v2.0.565,
+  the model's default) leaves thinking off, and otherwise sends it as
+  `messages_payload.thinking.prefix`.
   Presets survive `POST /v1/data/clear` AND store schema recreates (they're config, not data).

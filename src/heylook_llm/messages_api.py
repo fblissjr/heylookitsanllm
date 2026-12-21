@@ -960,7 +960,8 @@ class StreamOutcome:
 
 async def translate_stream(generator, translator, telemetry, outcome, *,
                            http_request, abort_event, log_prefix: str,
-                           abort_on_disconnect: bool = True) -> AsyncGenerator[str, None]:
+                           abort_on_disconnect: bool = True,
+                           lead_thinking: str | None = None) -> AsyncGenerator[str, None]:
     """THE provider-chunk -> Messages-SSE loop, shared by /v1/messages and the
     conversation generate route.
 
@@ -970,6 +971,13 @@ async def translate_stream(generator, translator, telemetry, outcome, *,
     fixed), and each had its own cancel rule. It yields the block events and
     in-band error events, and never flushes or closes the message: the
     caller does, because the two routes end differently.
+
+    ``lead_thinking`` is text the prompt already opened the thinking with (a
+    ``thinking.prefix`` opener). It goes out as pre-split thinking just before
+    the first real chunk, so the saved row and the live view both start with
+    it; never earlier, so a request refused at its first advance or cancelled
+    before any output shows no thinking it did not do. Only the conversation
+    route passes it: ``/v1/messages`` does not echo a prompt the client wrote.
     """
     from heylook_llm.streaming_utils import async_generator_with_abort, control_frame
 
@@ -989,6 +997,11 @@ async def translate_stream(generator, translator, telemetry, outcome, *,
                 chunk_finish = getattr(chunk, "finish_reason", None)
                 if chunk_finish and not translator.stopped and translator.stop_reason != "tool_use":
                     translator.stop_reason = to_stop_reason(chunk_finish)
+                if lead_thinking and (chunk.text or getattr(chunk, "thinking", None)):
+                    outcome.pre_thinking.append(lead_thinking)
+                    for event_str in translator.process_presplit_thinking(lead_thinking):
+                        yield event_str
+                    lead_thinking = None
                 telemetry.absorb(chunk)
                 translator.prompt_tokens = telemetry.prompt_tokens
                 translator.completion_tokens = telemetry.completion_tokens

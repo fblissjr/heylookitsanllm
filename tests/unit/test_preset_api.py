@@ -947,6 +947,26 @@ class TestPresetResolveEndpoints:
         assert payload["reasoning_effort"] == "high"
         assert isinstance(payload["system"], list) and len(payload["system"]) == 2
 
+        # An off depth, the model's default or the preset's own, drops the
+        # opener too: sent, it would reopen the thinking the depth closed.
+        off_controls = {**controls, "depth": {
+            **controls["depth"], "values": ["none", "high"], "off": ["none"]}}
+        for params, default_depth, reason in (
+            ({"thinking_prefix": "Plan:"}, "none", "default depth"),
+            ({"thinking_prefix": "Plan:", "reasoning_effort": "none"}, None, "turns thinking off"),
+            ({"thinking_prefix": "Plan:", "reasoning_effort": "high"}, "none", None),
+        ):
+            fitted = fit_composed_to_model(
+                compose_preset_layers([{"id": "p3", "name": "Opener", "params": params}]),
+                model_id="test-mlx", provider="mlx", caps={"thinking", "reasoning_effort"},
+                thinking_default=True, controls=off_controls, default_depth=default_depth)
+            drops = {d.key: d.reason for d in fitted.dropped}
+            if reason is None:
+                assert fitted.resolved_params["thinking_prefix"] == "Plan:"
+            else:
+                assert "thinking_prefix" not in fitted.resolved_params
+                assert reason in drops["thinking_prefix"]
+
     @pytest.mark.asyncio
     async def test_preset_export_and_import_endpoints(self, resolve_client):
         """Server-first GET /v1/presets/export and POST /v1/presets/import contract:

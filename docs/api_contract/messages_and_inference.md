@@ -120,7 +120,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   gracefully on a natural line break or sentence boundary inside the final 15%
   of the budget before falling back to a hard close once the count passes the
   budget: the token that crosses it is still emitted, so a hard close follows
-  `budget_tokens + 1` thinking tokens), `prefix` (optional string up to 4096 chars) pre-injects text inside the model's opening thinking/thought block (`<|channel>thought\n`, ` to=self<|message|>`, `<think>\n`) so generation begins mid-thought (implicitly enables thinking when `type` is omitted; `422` with `type="disabled"`, `400` on non-thinking models, trailing assistant continuations, or `/v1/cache/warm` with `open_final_user_turn=true`; `loop_contrast` was retired in v2.0.551 and is ignored like any unknown field), and an absent `type` keeps the model's default; `thinking_loop_guard`
+  `budget_tokens + 1` thinking tokens), `prefix` (optional string up to 4096 chars) pre-injects text inside the model's opening thinking/thought block (`<|channel>thought\n`, ` to=self<|message|>`, `<think>\n`) so generation begins mid-thought (implicitly enables thinking when `type` is omitted; `422` with `type="disabled"`, `400` on non-thinking models, trailing assistant continuations, or `/v1/cache/warm` with `open_final_user_turn=true`, and since v2.0.565 with a `reasoning_effort` that turns the model's thinking off -- both engines ask the one check, `thinking_controls.thinking_prefix_refusal`; `loop_contrast` was retired in v2.0.551 and returns `422`, like every retired field (it was ignored in v2.0.563-564 only)), and an absent `type` keeps the model's default; `thinking_loop_guard`
   (`"off" | "standard" | "strict"`, v2.0.472, MLX-only, gated on the `thinking_loop_guard`
   capability; active values on GGUF or unsupported models return `400`) runs a zero-GPU-sync
   rolling token-ID repetition detector inside `<think>` blocks and triggers the same clean
@@ -296,7 +296,8 @@ stored bare `enable_thinking: true` otherwise shows as `level:<default>`), and
 off and absent when `engine.thinking.budget.enforced` is false. Since v2.0.564
 `thinking_prefix` ("Thinking opener", `#set-thinking_prefix`) is a text sub-row under the
 same rule; Loom leaves it out of its panel (`omitKeys`) because its forks continue partial
-replies, and the Presets editor shows it only while the preset's Thinking is on.
+replies, and the Presets editor hides it only while the preset turns Thinking off (v2.0.565;
+"not set" shows it, so an opener-only add-on preset can leave the switch to the model).
 Off keeps the stored level. A verbatim template with no switch keeps a text box with
 suggestions (`#set-reasoning_effort`). `changes_prefix` adds the note that changing it
 mid-conversation re-processes the conversation.

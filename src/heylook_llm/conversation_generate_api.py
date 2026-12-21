@@ -62,7 +62,7 @@ from heylook_llm.config import ChatMessage, ChatRequest
 from heylook_llm.db import get_db as _get_db
 from heylook_llm.messages_api import StreamOutcome, StreamingEventTranslator, translate_stream
 from heylook_llm.stop_sequences import MAX_STOP_SEQUENCE_CHARS, MAX_STOP_SEQUENCES, truncate as truncate_at_stop
-from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS, SAMPLER_FIELD_SPECS, thinking_default
+from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS, SAMPLER_FIELD_SPECS, thinking_runs, thinking_unset
 from heylook_llm import json_codec
 from heylook_llm.perf_collector import (
     ChunkTelemetry,
@@ -492,28 +492,11 @@ def _system_media_ids_for_wire(conv: dict, caps: list[str]) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
-def _thinking_runs(kwargs: dict, thinking: dict | None, default_on: bool) -> bool:
-    """Whether this generation thinks: the explicit switch, else the model's
-    default, and an off depth (a template's `none`) is off either way. The
-    server twin of the page's isThinkingOff, so a stored setting the page
-    hides because thinking is off is never sent either."""
-    switch = kwargs.get("enable_thinking")
-    if switch is False:
-        return False
-    effort = kwargs.get("reasoning_effort")
-    depth = (thinking or {}).get("depth") or {}
-    if effort is not None:
-        canon = (depth.get("aliases") or {}).get(effort, effort)
-        if canon in (depth.get("off") or ()):
-            return False
-    return True if switch is True else default_on
-
-
 def _build_chat_request(conv: dict, rows: list[dict], caps: list[str],
                         model_id: str, overrides: dict, *, continuing: bool,
                         dropped: dict, media: dict[str, tuple[str, bytes]],
                         thinking: dict | None = None,
-                        thinking_default_on: bool = False,
+                        thinking_defaults: tuple[bool, str | None] = (False, None),
                         system_media_blobs: dict[str, tuple[str, bytes]] | None = None) -> ChatRequest:
     """The store IS the request: system prompt + system media + sampler bag + rows."""
     messages: list[ChatMessage] = []
@@ -596,11 +579,16 @@ def _build_chat_request(conv: dict, rows: list[dict], caps: list[str],
     # A stored thinking opener applies only to a fresh reply that thinks. It
     # stays on the document (the page keeps it for when thinking is back on)
     # but is left off here: on a continue, or any prompt ending in an
-    # assistant turn, the engines refuse it (400), and with thinking off the
-    # opener would switch thinking back on.
+    # assistant turn, and with thinking switched off or at an off depth, the
+    # engines refuse it (400); with thinking off only by the model's default
+    # (its switch, or a default depth such as `none`), the opener would
+    # reopen thinking the page shows as off.
+    default_on, default_depth = thinking_defaults
     if kwargs.get("thinking_prefix") is not None and (
             continuing or (rows and rows[-1]["role"] == "assistant")
-            or not _thinking_runs(kwargs, thinking, thinking_default_on)):
+            or not thinking_runs(kwargs.get("enable_thinking"), kwargs.get("reasoning_effort"),
+                                 thinking=thinking, default_on=default_on,
+                                 default_depth=default_depth)):
         kwargs.pop("thinking_prefix")
 
     return ChatRequest(
@@ -794,13 +782,15 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
             conn, conv_id, _media_ids_for_wire(prompt_rows, caps))
         sys_media_blobs = await db.get_system_media_blobs(
             conn, "conversation", conv_id, _system_media_ids_for_wire(conv, caps))
+        controls = thinking_controls(model_config)
         try:
             chat_request = _build_chat_request(
                 conv, prompt_rows, caps, model_id, body.overrides,
                 continuing=continue_row is not None, dropped=dropped, media=media,
-                thinking=thinking_controls(model_config),
-                thinking_default_on=thinking_default(
-                    config_dict(model_config.config), thinking_capable="thinking" in caps),
+                thinking=controls,
+                thinking_defaults=thinking_unset(
+                    config_dict(model_config.config), thinking_capable="thinking" in caps,
+                    thinking=controls),
                 system_media_blobs=sys_media_blobs)
         except ValidationError as e:
             bad = "; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
@@ -863,6 +853,9 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
             commit_after=commit_after, dropped=dropped,
             make_parser=make_parser, stop_sequences=body.stop_sequences,
             perf_ctx=perf_ctx,
+            # Blank counts as unset, as it does in the engines.
+            thinking_prefix=(chat_request.thinking_prefix
+                             if (chat_request.thinking_prefix or "").strip() else None),
         ), release=_release_claim))
         task_started = True
         return StreamingResponse(
@@ -969,13 +962,15 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
     media = await db.get_media_blobs(conn, conv_id, _media_ids_for_wire(prompt_rows, caps))
     sys_media_blobs = await db.get_system_media_blobs(
         conn, "conversation", conv_id, _system_media_ids_for_wire(conv, caps))
+    controls = thinking_controls(model_config)
     try:
         chat_request = _build_chat_request(
             conv, prompt_rows, caps, model_id, body.overrides,
             continuing=continue_row is not None, dropped=dropped, media=media,
-            thinking=thinking_controls(model_config),
-            thinking_default_on=thinking_default(
-                config_dict(model_config.config), thinking_capable="thinking" in caps),
+            thinking=controls,
+            thinking_defaults=thinking_unset(
+                config_dict(model_config.config), thinking_capable="thinking" in caps,
+                thinking=controls),
             system_media_blobs=sys_media_blobs)
     except ValidationError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1119,7 +1114,8 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
                            provider, abort_event, model_id, mode,
                            saved_user_row, continue_row, commit_after,
                            dropped, make_parser, perf_ctx,
-                           stop_sequences=None) -> AsyncGenerator[str, None]:
+                           stop_sequences=None,
+                           thinking_prefix: str | None = None) -> AsyncGenerator[str, None]:
     message_id = f"msg_{uuid.uuid4().hex[:16]}"
     # ONE factory, both parsers: the streamed split and the persisted split
     # must be built the same way or the row would disagree with what was
@@ -1190,7 +1186,11 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
                 generator, translator, telemetry, outcome,
                 http_request=http_request, abort_event=abort_event,
                 abort_on_disconnect=False,
-                log_prefix=f"[CONV-GEN {conv_id[:8]}] ")) as sse_stream:
+                log_prefix=f"[CONV-GEN {conv_id[:8]}] ",
+                # The opener this reply's thinking began with: streamed and
+                # saved with it, so a later turn that keeps prior thinking
+                # replays what the model really thought, not its tail.
+                lead_thinking=thinking_prefix)) as sse_stream:
             async for event_str in sse_stream:
                 yield event_str
         if outcome.error == "invalid":

@@ -368,6 +368,37 @@ def check_depth(
     return None
 
 
+def is_off_depth(value: Any, controls: Optional[dict]) -> bool:
+    """Whether ``value`` is a depth that turns this model's thinking off (a
+    template's ``none``), aliases included. The server twin of the page's
+    ``isOffDepth`` (frontend/js/settings.js). Unknown controls know no off
+    spelling, so nothing is off there."""
+    depth = (controls or {}).get("depth")
+    if value is None or not depth:
+        return False
+    canon = (depth.get("aliases") or {}).get(value, value)
+    return canon in (depth.get("off") or ())
+
+
+def thinking_prefix_refusal(request: Any, controls: Optional[dict]) -> Optional[str]:
+    """Why ``request``'s ``thinking.prefix`` cannot run with what the request
+    itself asks, or None. Both engines ask it before their own checks, so an
+    opener paired with thinking switched off or with an off depth is the same
+    400 on MLX and gguf. Without this, an explicit off depth slipped past the
+    switch check and the opener reopened the thinking the depth had closed.
+    A request that names no depth is not refused: the client asked for an
+    opener and nothing else."""
+    if request.enable_thinking is False:
+        return ("`thinking.prefix` cannot be combined with `thinking: false` / "
+                "`thinking.type='disabled'`.")
+    if is_off_depth(request.reasoning_effort, controls):
+        return (f"`thinking.prefix` cannot be combined with reasoning_effort="
+                f"{request.reasoning_effort!r}, which turns this model's thinking off.")
+    if request.is_continuation():
+        return "`thinking.prefix` cannot be combined with a trailing assistant continuation."
+    return None
+
+
 def depth_variable(controls: Optional[dict]) -> str:
     """The template variable a requested depth is sent as: the detected one,
     else ``reasoning_effort`` (the wire field's own name) when the template

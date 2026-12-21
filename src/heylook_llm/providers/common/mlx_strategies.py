@@ -1231,14 +1231,13 @@ def validate_mlx_request_capabilities(
 
     prefix = _thinking_prefix(request)
     if prefix is not None:
-        if request.enable_thinking is False:
-            raise InvalidGenerationRequest(
-                "`thinking.prefix` cannot be combined with `thinking: false` / `thinking.type='disabled'`."
-            )
-        if request.is_continuation():
-            raise InvalidGenerationRequest(
-                "`thinking.prefix` cannot be combined with a trailing assistant continuation."
-            )
+        from ...thinking_controls import thinking_prefix_refusal
+        from .template_info import template_thinking_controls
+
+        why = thinking_prefix_refusal(
+            request, template_thinking_controls(provider._template_info))
+        if why:
+            raise InvalidGenerationRequest(why)
         if request.warm_only and request.open_final_user_turn:
             raise InvalidGenerationRequest(
                 "`thinking.prefix` cannot be combined with `open_final_user_turn=true`."
