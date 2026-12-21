@@ -396,3 +396,23 @@ class TestThinkingPrefixStoredSetting:
             "muse_glimmer_1_5/06-direct-prefill",
         }
         assert template_handles_media("{# omits <|image_pad|> #}{{ messages[0].content }}") is False
+
+    def test_gemma4_clean_creative_does_not_inject_newline_before_channel_close(self):
+        from jinja2 import Environment
+        from heylook_llm.data.chat_templates import resolve_bundled_variant
+
+        tmpl_path = resolve_bundled_variant("gemma4/01-clean-creative")
+        assert tmpl_path is not None
+        tmpl_text = tmpl_path.read_text(encoding="utf-8")
+        rendered = Environment().from_string(tmpl_text).render(
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "reasoning_content": "plan", "content": "Ans."},
+                {"role": "user", "content": "again"},
+            ],
+            preserve_thinking=True,
+            add_generation_prompt=True,
+            enable_thinking=True,
+        )
+        assert "<|channel>thought\nplan<channel|>Ans." in rendered
+        assert "<|channel>thought\nplan\n<channel|>" not in rendered

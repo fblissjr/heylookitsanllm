@@ -1,7 +1,7 @@
 ---
 name: creative-storyteller-capped
 external_key: bundled:creative-storyteller-capped
-description: "Plots scene beats briefly (low effort, 384-token cap) without letting CoT drain prose warmth. Keeps presence_penalty unset (leaving Qwen's thinking-mode default intact) and applies reply-only deterministic SS_XTC (MLX) after thinking closes."
+description: "Plots scene beats briefly (low effort, 384-token cap) without letting CoT drain prose warmth. Keeps presence_penalty unset (leaving Qwen's thinking-mode default intact) and applies deterministic, reply-only SS_XTC on MLX (coin-flip XTC on GGUF, which also applies inside thinking)."
 tags:
   - creative
   - rp

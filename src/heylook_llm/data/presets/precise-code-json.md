@@ -10,7 +10,6 @@ params:
   enable_thinking: true
   presence_penalty: 0.0
   temperature: 0.2
-  thinking_loop_guard: standard
   top_k: 20
   top_p: 0.9
 ---

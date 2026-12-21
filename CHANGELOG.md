@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.571] - 2026-12-21
+
+Bundled preset cleanup, thinking-close APC snapshot backlog note, and Gemma 4 thought-replay regression test (`src/heylook_llm/data/presets/{precise-code-json,creative-anti-cliche-xtc,creative-storyteller-capped}.md`, `docs/project/BACKLOG.md`, `tests/unit/test_thinking_prefix.py`).
+
+- **Bundled presets:** removed `thinking_loop_guard: standard` from `precise-code-json` (measured false-trip on drafting the same function signature four times with different bodies under the Qwen 3.8 tokenizer; kept on `ideation-brainstorm`, `reasoned-concise`, and `creative-storyteller-capped`). Clarified MLX vs GGUF XTC behavior in `creative-anti-cliche-xtc` and `creative-storyteller-capped` (`deterministic, reply-only SS_XTC on MLX; coin-flip XTC on GGUF, which also applies inside thinking`).
+- **Backlog & regression test:** added thinking-close APC snapshot follow-up to `docs/project/BACKLOG.md` and added `test_gemma4_clean_creative_does_not_inject_newline_before_channel_close` in `tests/unit/test_thinking_prefix.py`.
+
 ## [2.0.570] - 2026-12-21
 
 Gemma 4 replays past thinking verbatim so `preserve_thinking: true` reuses the previous turn's cache, and `POST /v1/cache/clear` answers busy instead of a false empty success.
