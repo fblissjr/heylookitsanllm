@@ -232,10 +232,11 @@ class MessageCreateRequest(BaseModel):
     cache_prompt: Optional[bool] = Field(
         default=None,
         description=(
-            "Per-request prompt/prefix-cache toggle. `false` forces a cold prefill "
-            "(skipping `PrefixCacheStore` lookup/store and `VisionFeatureCache` on MLX, "
-            "and forwarding `cache_prompt: false` to `llama-server` on GGUF) without "
-            "clearing existing cached entries. `true` or omitted uses normal caching."
+            "Per-request prompt/prefix-cache toggle. `false` forces a cold prefill: "
+            "on MLX it skips `PrefixCacheStore` lookup/touch/store and `VisionFeatureCache` "
+            "and leaves cached entries alone; on GGUF it forwards `cache_prompt: false` to "
+            "`llama-server`, which still takes the single slot, replaces the live prompt, "
+            "and can discard a saved one. `true` or omitted uses normal caching."
         ),
     )
 
@@ -374,7 +375,11 @@ class CacheWarmRequest(BaseModel):
     )
     thinking: Optional[Union[bool, ThinkingConfig]] = Field(
         default=None,
-        description="Thinking switch matching the subsequent `/v1/messages` request.",
+        description=(
+            "Thinking switch matching the subsequent `/v1/messages` request. "
+            "`thinking.prefix` returns HTTP 400 with `open_final_user_turn=true` "
+            "or unless `messages` ends with a `user` turn (so also for `messages: []`)."
+        ),
     )
     reasoning_effort: Optional[ThinkingDepth] = Field(
         default=None,

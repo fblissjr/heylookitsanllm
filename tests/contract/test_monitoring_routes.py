@@ -46,9 +46,18 @@ class TestMonitoringRoutesAnswer:
 
         client.app.state.router_instance.providers.update({"busy-m": _Busy(), "idle-m": _Idle()})
         one = client.post("/v1/cache/clear", json={"model": "busy-m"})
-        assert one.status_code == 503 and "busy-m" in one.text
+        one_err = one.json()["error"]
+        assert one.status_code == 503
+        assert one_err["code"] == "model_overloaded"
+        assert one.headers.get("Retry-After") == "1"
+        assert "busy-m" in one_err["message"] and "MODEL_BUSY" not in one_err["message"]
         every = client.post("/v1/cache/clear", json={})
-        assert every.status_code == 503 and "1 other cache(s) were cleared" in every.text
+        every_err = every.json()["error"]
+        assert every.status_code == 503
+        assert every_err["code"] == "model_overloaded"
+        assert every.headers.get("Retry-After") == "1"
+        assert "1 other cache(s) were cleared" in every_err["message"]
+        assert "MODEL_BUSY" not in every_err["message"]
         idle = client.post("/v1/cache/clear", json={"model": "idle-m"})
         assert idle.status_code == 200 and idle.json() == {"deleted_count": 1}
 
