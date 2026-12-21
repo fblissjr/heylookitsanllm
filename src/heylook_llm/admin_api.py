@@ -545,11 +545,13 @@ def _template_view(request: Request, model_id: str):
         loaded_template=getattr(provider, "loaded_chat_template", None),
     )
     stable, note = chat_template_files.prefix_stability(view.template)
+    replay, replay_note = chat_template_files.thinking_replay_stability(view.template)
     sources = chat_template_files.template_sources(
         model_id, model.provider, config_dict(model.config), view.template)
     gaps = (chat_template_files.llama_engine_gaps(view.template)
             if model.provider == "gguf" else None)
     return ChatTemplateResponse(**asdict(view), prefix_stable=stable, prefix_note=note,
+                                replay_stable=replay, replay_note=replay_note,
                                 engine_gaps=None if gaps is None else list(gaps),
                                 sources=sources)
 

@@ -33,6 +33,7 @@ from heylook_llm.chat_template_files import (
     block_system_content_warning,
     llama_engine_gaps,
     prefix_stability,
+    thinking_replay_stability,
     template_supports_system_media,
     validate,
     write_override,
@@ -1069,6 +1070,9 @@ def cmd_check(model_dir_args: list[str]) -> int:
         stable, snote = prefix_stability(body)
         if stable is not True:
             errors.append(f"{family}/{name}: prefix_stability={stable} ({snote})")
+        replay, rnote = thinking_replay_stability(body)
+        if replay is False:
+            errors.append(f"{family}/{name}: thinking_replay_stability=False ({rnote})")
         sys_warn = block_system_content_warning(body)
         if sys_warn:
             errors.append(f"{family}/{name}: block_system_content_warning={sys_warn}")

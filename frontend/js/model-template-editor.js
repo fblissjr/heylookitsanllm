@@ -89,8 +89,10 @@ export function engineGapNote(view) {
 }
 
 export function stabilityNote(view) {
-  if (view?.prefix_stable !== false) return '';
-  return ` This template breaks multi-turn prompt caching: ${view.prefix_note}.`;
+  const notes = [];
+  if (view?.prefix_stable === false) notes.push(` This template breaks multi-turn prompt caching: ${view.prefix_note}.`);
+  if (view?.replay_stable === false) notes.push(` With Prior turns' thinking set to Include, it re-reads earlier thinking every turn: ${view.replay_note}.`);
+  return notes.join('');
 }
 
 // The in-force template's thinking controls (plan W2), in one line.
@@ -569,6 +571,7 @@ export function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged,
       const facts = [src.provenance + (src.download_commit ? ` @${src.download_commit.slice(0, 8)}` : ''),
         src.sha256.slice(0, 12)];
       if (src.prefix_stable === false) facts.push(`breaks prompt caching: ${src.prefix_note}`);
+      if (src.replay_stable === false) facts.push(`re-reads earlier thinking on Include turns: ${src.replay_note}`);
       if (src.thinking) facts.push(`thinking: ${thinkingParts(src.thinking).join('; ')}`);
       const inEditor = src.in_force && !overridePresent;
       const previewBtn = !inEditor

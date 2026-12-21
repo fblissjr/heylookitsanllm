@@ -118,7 +118,7 @@ const { createPromptSection } = await import('../../frontend/js/prompt-section.j
 const { attachableFiles } = await import('../../frontend/applets/chat/attachments.js');
 const { createLoadPanel } = await import('../../frontend/js/load-panel.js');
 const { buildPrefixSnapshotPanel } = await import('../../frontend/js/model-config.js');
-const { isTemplateVariant, appliedVariant, sourceLabel, fmtDelta, thinkingSummary } = await import('../../frontend/js/model-template-editor.js');
+const { isTemplateVariant, appliedVariant, sourceLabel, fmtDelta, thinkingSummary, stabilityNote } = await import('../../frontend/js/model-template-editor.js');
 const { renderEngine, renderEngineCompact } = await import('../../frontend/js/engine.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
 const { createApplet } = await import('../../frontend/core/applet.js');
@@ -653,4 +653,7 @@ test('Wave 3.1: model-template-editor pure helpers classify variants, format del
     switch: 'enable_thinking',
     depth: { variable: 'reasoning_effort', values: ['low', 'high'], default: 'low', unknown: 'error' },
   }), /clean\.jinja.*enable_thinking.*low, high/);
+  // Include-only replay cost is its own sentence, and null (not replayed) says nothing.
+  assert.equal(stabilityNote({ prefix_stable: true, replay_stable: null }), '');
+  assert.match(stabilityNote({ prefix_stable: true, replay_stable: false, replay_note: 'x' }), /Include, it re-reads earlier thinking every turn: x\./);
 });

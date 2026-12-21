@@ -56,7 +56,7 @@ as long as a scan takes; other requests keep flowing meanwhile.
 
 **Chat template** (v2.0.22). `GET /v1/admin/models/{id}/chat-template` →
 `{model_id, provider, template, origin, override_present, override_path,
-writable, inert_reason, override_template, stale, prefix_stable, prefix_note, engine_gaps, sources, notes}`. It reads FILES (and, for gguf, the GGUF header),
+writable, inert_reason, override_template, stale, prefix_stable, prefix_note, replay_stable, replay_note, engine_gaps, sources, notes}`. It reads FILES (and, for gguf, the GGUF header),
 never a running process, so it answers for models that are NOT resident — the prompt
 format a model will load with is the thing worth seeing before loading it.
 `origin` is the ladder rung that won, the same phrase the load log prints.
@@ -74,6 +74,14 @@ loaded, which is NOT the same as `false`** — render the two differently.
 previous one's, as a prompt cache needs; `false` means every turn re-processes history
 and `prefix_note` says where, `null` means it could not be told. It is a warning, never a
 refusal, and the same answer rides `engine.template.prefix_stable`.
+`replay_stable` (v2.0.573) says whether, with `preserve_thinking` on ("Prior turns'
+thinking: Include"), earlier thinking renders back byte for byte after the server's parser
+splits it out of the reply, so the next turn can reuse the cache
+(`chat_template_files.thinking_replay_stability`). `false` means every Include turn re-reads
+the previous turn's thinking and `replay_note` says where; `null` means the template does
+not replay thinking on plain turns (stock Gemma 4 replays it only on tool-call turns, which
+the check does not simulate) or it could not be told. It costs only Include turns, so it is
+reported apart from `prefix_stable`, and like it is a warning, never a refusal.
 `engine_gaps` (v2.0.254, gguf only) lists the method calls in `template` that
 llama-server's own template engine does not implement, as `.isalpha() at line 92`. Each is
 a 500 on any request whose input reaches it, and only then, so it is a static scan
@@ -82,7 +90,7 @@ means not a gguf model or a template that does not parse. A warning, never a ref
 the spawn logs the same warning for whichever rung won.
 `sources` (v2.0.99, plan W3) lists every copy of the template present, in ladder order:
 `{source, file, sha256, in_force, provenance, download_commit, prefix_stable, prefix_note,
-thinking, template}`. `provenance` is `downloaded` (the bytes still hash to huggingface_hub's
+replay_stable, replay_note, thinking, template}`. `provenance` is `downloaded` (the bytes still hash to huggingface_hub's
 download record) | `modified since download` | `no download record` | `heylook override`
 | `explicit path` | `embedded`. v3 lists them in the template panel with "Start an
 override from this", which puts that copy's body in the editor as an unsaved draft; Save

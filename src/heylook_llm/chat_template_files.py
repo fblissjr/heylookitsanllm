@@ -364,12 +364,14 @@ def template_sources(model_id: str, provider: str, config: dict,
         is_in_force = not claimed and in_force is not None and body == in_force
         claimed = claimed or is_in_force
         stable, note = prefix_stability(body)
+        replay, replay_note = thinking_replay_stability(body)
         from .thinking_controls import detect
         out.append({
             "source": label, "file": path.name if path else None,
             "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
             "in_force": is_in_force, "provenance": provenance, "download_commit": commit,
             "prefix_stable": stable, "prefix_note": note,
+            "replay_stable": replay, "replay_note": replay_note,
             # What this copy would offer if it were the one in force, so a
             # jinja that wins and an embedded template that loses can be
             # compared level for level.
@@ -770,6 +772,107 @@ def prefix_stability(body: Optional[str]) -> tuple[Optional[bool], str]:
     if not checked:
         return None, "the template raised on every conversation tried"
     return True, "each turn's prompt extends the previous one's"
+
+
+# Thinking with and without a trailing newline: a template that adds or drops
+# whitespace around replayed thinking breaks on one of the two.
+_REPLAY_THOUGHTS = ("Plan: answer briefly.\nCheck the tone.",
+                    "Plan: answer briefly.\nCheck the tone.\n")
+_REPLAY_REPLY = "REPLY-TEXT"
+
+
+@lru_cache(maxsize=64)
+def thinking_replay_stability(body: Optional[str]) -> tuple[Optional[bool], str]:
+    """With ``preserve_thinking`` on ("Prior turns' thinking: Include"), does
+    earlier thinking come back byte for byte, so the next turn can reuse the
+    cache? ``(None, why)`` when it cannot be told or the template never
+    replays thinking.
+
+    Renders a turn's generation prompt, then that turn answered with thinking
+    and a reply. The part after the generation prompt stands in for what the
+    model wrote; the server's own parser for this template splits the thinking
+    back out, as it does before storing a reply, and the conversation is
+    rendered again from that. Both renders must be identical. The Gemma 4
+    defect this catches (v2.0.570): the template replayed thinking with an
+    added newline before ``<channel|>`` that the parser keeps, so every
+    Include turn re-read the previous turn's thinking. Separate from
+    ``prefix_stability`` because it costs only Include turns, and a stock
+    template that fails it is fine under its default.
+    """
+    from .providers.common.template_info import template_info_from_body
+    from .reasoning_parser import parse_reasoning, select_reasoning_parser
+    from .thinking_controls import detect
+
+    env = _engine_environment()
+    if env is None or not body:
+        return None, "no template body to check"
+    controls = detect(body)
+    preserve = (controls or {}).get("preserve_thinking")
+    if not preserve:
+        return None, "the template never replays earlier thinking"
+    if preserve.get("scope") != "all":
+        # Stock Gemma 4: thinking comes back only on turns that called a tool,
+        # whose round trip also runs the tool-call parser; not simulated here.
+        return None, ("the template replays earlier thinking only on tool-call "
+                      "turns, which this check does not simulate")
+    try:
+        template = env.from_string(body)
+    except Exception:
+        return None, "the template does not compile"
+    info = template_info_from_body(body)
+
+    def render(messages, gen):
+        return template.render(messages=[dict(m) for m in messages],
+                               add_generation_prompt=gen, bos_token="", eos_token="",
+                               enable_thinking=True, preserve_thinking=True)
+
+    def answered(opening, thought):
+        return opening + ({"role": "assistant", "reasoning_content": thought,
+                           "content": _REPLAY_REPLY}, {"role": "user", "content": "again"})
+
+    checked = False
+    for opening in _STABILITY_OPENINGS:
+        for thought in _REPLAY_THOUGHTS:
+            try:
+                turn = render(opening, True)
+                first = render(answered(opening, thought), True)
+            except Exception:
+                continue
+            checked = True
+            if not first.startswith(turn):
+                at = _common_prefix(turn, first)
+                return False, (
+                    "with earlier thinking kept, the next turn renders the start of "
+                    f"the reply ({first[at:at + 24]!r}) differently from the "
+                    f"generation prompt ({turn[at:at + 24]!r}), so every turn "
+                    "re-processes the previous reply")
+            end = first.find(_REPLAY_REPLY, len(turn))
+            if end < 0:
+                return None, "the replayed reply is missing from the next turn"
+            written = first[len(turn):end + len(_REPLAY_REPLY)]
+            _content, parsed = parse_reasoning(
+                written, select_reasoning_parser(info, thinking_enabled=True))
+            if parsed is None:
+                return False, (
+                    "with earlier thinking kept, the server's parser finds no "
+                    f"thinking in the replayed turn ({written[:40]!r})")
+            try:
+                second = render(answered(opening, parsed), True)
+            except Exception:
+                continue
+            if second != first:
+                at = _common_prefix(first, second)
+                return False, (
+                    f"replayed thinking does not survive a round trip: the parser "
+                    f"keeps {parsed[-12:]!r} and the next turn renders "
+                    f"{second[at:at + 24]!r} where the model wrote "
+                    f"{first[at:at + 24]!r}, so with earlier thinking kept every "
+                    "turn re-reads the previous turn's thinking")
+        if checked:
+            break
+    if not checked:
+        return None, "the template raised on every conversation tried"
+    return True, "earlier thinking replays exactly as the model wrote it"
 
 
 # Every method llama.cpp's own template engine (common/jinja) implements on any

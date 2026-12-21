@@ -30,6 +30,33 @@ def test_prefix_stability_flags_what_costs_every_turn_its_cache():
     assert prefix_stability(None)[0] is None
 
 
+def test_thinking_replay_stability_catches_a_template_that_adds_to_replayed_thinking():
+    """With Include, earlier thinking must render back exactly as the server's
+    parser stored it. The pre-v2.0.570 Gemma 4 variant added a newline before
+    `<channel|>` that the parser keeps, so every Include turn re-read the
+    previous turn's thinking; `prefix_stability` passed it. Every bundled
+    variant that replays thinking must pass, and putting that newline back in
+    the Gemma variant must fail."""
+    from heylook_llm.chat_template_files import prefix_stability, thinking_replay_stability
+    from heylook_llm.data.chat_templates import list_bundled_variants, list_families, resolve_bundled_variant
+
+    replaying = 0
+    for family in list_families():
+        for name, path in list_bundled_variants(family):
+            stable, why = thinking_replay_stability(path.read_text(encoding="utf-8"))
+            assert stable is not False, f"{family}/{name}: {why}"
+            replaying += stable is True
+    assert replaying >= 1
+
+    fixed = resolve_bundled_variant("gemma4/01-clean-creative").read_text(encoding="utf-8")
+    regressed = fixed.replace("thinking_text + '<channel|>'", "thinking_text + '\\n<channel|>'")
+    assert regressed != fixed
+    assert prefix_stability(regressed)[0] is True
+    stable, why = thinking_replay_stability(regressed)
+    assert stable is False and "round trip" in why
+    assert thinking_replay_stability(_CHATML)[0] is None
+
+
 def test_llama_engine_gaps_finds_calls_no_render_reaches():
     """The owner's /word block (2026-11-19): `.isalpha()` sat in a branch only
     a slash command enters, so rendering never reached it. The scan names it

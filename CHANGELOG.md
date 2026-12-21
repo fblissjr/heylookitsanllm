@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.573] - 2026-12-21
+
+A template check for "Prior turns' thinking: Include": earlier thinking must render back byte for byte after the server parses it out, or every Include turn re-reads it.
+
+- **`thinking_replay_stability` (`chat_template_files.py`):** renders a turn, then that turn answered with thinking, splits the thinking back out with the server's own parser for that template, renders again from what was parsed, and requires both renders to match. This is the round trip the pre-v2.0.570 Gemma 4 variant failed (a newline before `<channel|>` that the parser keeps), which `prefix_stability` passed because its follow-up turn carries no thinking. Kept apart from `prefix_stability` because it costs only Include turns: a template that fails it is fine under Drop. `null` when a template does not replay thinking on plain turns. Stock Gemma 4 replays thinking only on tool-call turns (`scope: tool_calls`), which the check does not simulate, so it answers `null` there; on plain turns stock Gemma 4 renders the same under Include and Drop, which corrects the v2.0.570 note that it "still adds the newline" (`docs/api_integration/messages_call.md`, `docs/architecture/sharp_edges/mlx-caching-and-spec.md`).
+- **Where it runs:** `scripts/chat_templates.py check` fails a bundled variant on `false`; `GET /v1/admin/models/{id}/chat-template` reports `replay_stable` and `replay_note` for the template in force and for every copy in `sources` (`config.py`, `admin_api.py`, `docs/api_contract/admin_config_templates_snapshots.md`); the template editor shows it beside "breaks prompt caching" (`frontend/js/model-template-editor.js`).
+- **Tests:** `test_thinking_replay_stability_catches_a_template_that_adds_to_replayed_thinking` (every bundled variant passes; the Gemma variant with the newline put back fails it while still passing `prefix_stability`); `test_bundled_presets_are_strictly_settings_only_and_sync_cleanly` now also refuses a bundled preset whose thinking cap sits inside its loop guard's warmup; `stabilityNote` assertions in `tests/e2e/frontend-wiring.test.mjs`.
+
 ## [2.0.572] - 2026-12-21
 
 The thinking loop guard counts a repeat as a loop only when the text between repeats repeats too, so code drafts that restate one signature no longer trip it.

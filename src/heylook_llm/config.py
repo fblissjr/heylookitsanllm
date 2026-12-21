@@ -2554,6 +2554,17 @@ class ChatTemplateResponse(BaseModel):
                      "re-processes history, `prefix_note` says where; null = could "
                      "not be told. A warning, never a refusal."))
     prefix_note: Optional[str] = None
+    replay_stable: Optional[bool] = Field(
+        default=None,
+        description=("With `preserve_thinking` on (\"Prior turns' thinking: Include\"), "
+                     "whether earlier thinking replays byte for byte after the server "
+                     "parses it out, so the next turn can reuse the cache "
+                     "(chat_template_files.thinking_replay_stability). false = every "
+                     "Include turn re-reads the previous turn's thinking, `replay_note` "
+                     "says where; null = the template never replays thinking on plain "
+                     "turns, or it could not be told. Costs only Include turns, so it "
+                     "is reported apart from `prefix_stable`. A warning, never a refusal."))
+    replay_note: Optional[str] = None
     engine_gaps: Optional[List[str]] = Field(
         default=None,
         description=("gguf only: method calls in `template` that llama-server's own "
@@ -2568,7 +2579,8 @@ class ChatTemplateResponse(BaseModel):
                      "in ladder order: {source, file, sha256, in_force, provenance "
                      "(downloaded | modified since download | no download record | "
                      "heylook override | explicit path | embedded), download_commit, "
-                     "prefix_stable, prefix_note, thinking, summary, template}. `thinking` is "
+                     "prefix_stable, prefix_note, replay_stable, replay_note, thinking, summary, "
+                     "template}. `thinking` is "
                      "what that copy would offer in force (engine.thinking's shape); "
                      "`summary` is the concise one-line description from a leading Jinja comment. "
                      "An editor can start an override from any of them."))

@@ -45,11 +45,15 @@ and [postmortems](../postmortems/).
     `vlm_engine.capture_lengths` alongside splitting `N - 1` + `1`.
     The slack only covers a rewrite near the END of the stored turn. A
     template that replays past thinking differently from how it was generated
-    (Gemma 4's stock `'\n<channel|>'` adds a newline the parser never saw)
-    diverges before the reply, so with `preserve_thinking` a turn longer than
-    `sliding_window` fails `rotating_min_match_len` and re-reads all its
-    thinking. Variants replay `thinking_text` verbatim (v2.0.570); check with
-    `data/perf/preserve_cache_ab_20261221.py`, not by reading the template.
+    (the pre-v2.0.570 Gemma 4 variant's `'\n<channel|>'`, copied from the stock
+    template, added a newline the parser never saw) diverges before the reply,
+    so with `preserve_thinking` a turn longer than `sliding_window` fails
+    `rotating_min_match_len` and re-reads all its thinking. Stock Gemma 4 has the
+    same line but replays thinking only on tool-call turns. Variants replay
+    `thinking_text` verbatim (v2.0.570). `thinking_replay_stability`
+    (`chat_template_files.py`, run by `scripts/chat_templates.py check` and the
+    template editor, v2.0.573) catches this on plain turns from the template
+    alone; tool-call turns still need `data/perf/preserve_cache_ab_20261221.py`.
   - **Media suffix skip & `MetalKeepAlive`:** warm prompts whose media spans
     end inside the restored prefix skip full-sequence `get_input_embeddings`
     and `get_rope_index`. Per-request `mx.clear_cache()` stays enabled;

@@ -505,8 +505,11 @@ re-reads the previous reply. With `true`, turn 2 reuses all of turn 1 only if
 the template replays the earlier thinking exactly as the model wrote it; one
 extra token is enough to lose that on Gemma 4 once a turn passes its sliding
 window, and then turn 2 re-reads turn 1's thinking. Gemma 4's stock template
-adds such a token (a newline before `<channel|>`); the bundled
-`gemma4/01-clean-creative` replays verbatim since v2.0.570. Two-turn records
+adds such a token (a newline before `<channel|>`), but it replays thinking only
+on turns that called a tool, so plain chat turns render the same with `true` or
+`false`; the bundled `gemma4/01-clean-creative` replays thinking on every turn,
+verbatim since v2.0.570. The chat-template endpoint's `replay_stable` reports
+this per template (v2.0.573). Two-turn records
 for Qwen 4 35B and Gemma 4 26B are in `data/perf/preserve_cache_*_20261221.json`.
 Leaving the field unset follows each template's default, which is the cheaper
 setting on both of those models (Gemma 4 `false`, Qwen 4 `true`).

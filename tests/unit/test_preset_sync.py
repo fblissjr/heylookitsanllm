@@ -12,6 +12,7 @@ import pytest
 
 from heylook_llm import cli
 from heylook_llm.preset_io import PresetFormatError, PresetRecord, parse_preset_markdown
+from heylook_llm.providers.common.thinking_budget import LOOP_GUARD_PROFILES
 from heylook_llm.preset_sync import (
     InsertRule,
     apply_insert_rules,
@@ -452,6 +453,14 @@ class TestPresetSyncCLI:
                 assert e.params == {}, "vendor-default must stay empty-params reset"
             else:
                 assert e.params, f"Bundled preset {e.target_name!r} must declare sampler params"
+            # A loop guard only acts after its warmup; a thinking cap at or under
+            # it closes thinking first and leaves the guard decorative.
+            guard = e.params.get("thinking_loop_guard")
+            budget = e.params.get("thinking_budget_tokens")
+            if guard in LOOP_GUARD_PROFILES and budget is not None:
+                assert budget > LOOP_GUARD_PROFILES[guard]["warmup_tokens"], (
+                    f"Bundled preset {e.target_name!r} caps thinking at {budget}, "
+                    f"inside the {guard} loop guard's warmup")
 
         db_path = tmp_path / "fresh.db"
         out = io.StringIO()
