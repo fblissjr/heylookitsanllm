@@ -5,16 +5,9 @@
 
 @layer applet {
   @scope (.applet[data-applet="models"]) {
-    .models {
-      height: 100%;
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      overflow-anchor: none;
-      max-width: 44rem;
-      margin: 0 auto;
-      padding: var(--space-6) var(--space-4) var(--space-12);
-      width: 100%;
-    }
+    /* Scroller and measure come from .page-scroll (app.css). Rows carry a
+       capability line that wraps at a reading measure, so the list runs wide. */
+    .models { --page-measure: 72rem; }
 
     .models__status:empty { margin: 0; }
 
@@ -51,8 +44,11 @@
     }
     .model-row:last-child { border-bottom: none; }
 
+    /* The basis is where Load/Configure drop under the text: on a phone they
+       wrap to their own line instead of squeezing the capability list into a
+       column a few words wide. */
     .model-row__main {
-      flex: 1;
+      flex: 1 1 18rem;
       min-width: 0;
       display: flex;
       flex-direction: column;
@@ -119,6 +115,15 @@
       align-items: center;
       column-gap: var(--space-3);
       row-gap: 0.15rem;
+    }
+    /* A wide pane has room for the hint beside its control: one scanline per
+       field, and the card stops leaving half its width empty. */
+    @container applet (min-width: 60rem) {
+      .cfg-field {
+        grid-template-columns: minmax(9rem, 14rem) minmax(7rem, 12rem) minmax(0, 1fr);
+        grid-template-areas: "label control hint";
+        align-items: baseline;
+      }
     }
     /* Config keys are toml literals -> mono (the token-literal rule). */
     .cfg-field__label {
@@ -375,7 +380,7 @@
     .models__danger-result { margin-top: var(--space-2); min-height: 1.2rem; }
 
     @container applet (max-width: 767px) {
-      .models { padding: var(--space-4) var(--space-4) var(--space-10); }
+      .models { padding-block: var(--space-4) var(--space-10); }
       .model-row { padding: 0.85rem 0; }
       /* Config editor stacks label-over-control on narrow viewports. */
       .cfg-field {

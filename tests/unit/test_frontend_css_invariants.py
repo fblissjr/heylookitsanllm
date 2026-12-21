@@ -24,24 +24,20 @@ CSS_DIRS = (ROOT / "frontend" / "css", ROOT / "frontend" / "applets")
 # selector (with whitespace normalized).
 ALLOWED_VERTICAL_SCROLLERS = frozenset({
     ".anatomy-scroll",
+    ".page-scroll",  # app.css: Models, Presets, Perf, Audio, Embeddings pane root
     ".inspector-aside",
     ".capture-dialog",
     ".raw-json-pre",
-    ".audio-page",
     ".chat__convs-list",
     ".chat__messages",
     ".chat__engine-panel",
     ".prompt-preview__text",
-    ".embeddings",
     ".loom-saved-list",
     ".loom-tree-view",
     ".loom-compare-view",
     ".loom-doc",
-    ".models",
     ".cfg-tmpl__body",  # <textarea> (overflow-anchor: none set globally in app.css)
     ".cfg-tmpl-sheet__input",  # <textarea>
-    ".perf",
-    ".presets",
     ".preset-import__body",
     ".preset-picker-dialog__list",
     ".sysprompt-sheet__input",  # <textarea>

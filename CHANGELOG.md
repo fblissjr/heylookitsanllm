@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.560] - 2026-12-21
+
+Page applets scroll from the window edge and use desktop width; Models rows and the Audio form stop wasting space (`frontend/css/app.css`, `frontend/applets/{models,presets,perf,audio,embeddings}/{index.js,*.css}`, `tests/unit/test_frontend_css_invariants.py`, `tests/e2e/run.mjs`, `frontend/PRIMITIVES.md`, `docs/rules/frontend.md`).
+- **One page scroller primitive (`app.css` `.page-scroll`):** Models, Presets, Perf, Audio and Embeddings each made their scroller the narrow centered column (`max-width` + `margin: auto` on the `overflow-y: auto` element), which parked the scrollbar mid-window and left the side gutters dead to the wheel. The roots now carry `.page-scroll`: a full-pane scroller whose measure lives in `padding-inline: max(--page-gutter, (100% - --page-measure) / 2)`. Measures: Models 72rem, Presets/Perf/Embeddings 64rem, Audio 56rem. Compact overrides set `padding-block` / `--page-gutter` instead of the `padding` shorthand that would clobber the measure. The scroller allowlist swaps five roots for `.page-scroll`; the e2e root check now asserts the scroller spans its pane instead of requiring a positive `max-width`.
+- **Models:** `.model-row__main` takes `flex: 1 1 18rem`, so on a phone Load/Configure wrap under the text instead of squeezing the capability list into a column a few words wide; on a wide pane (`@container applet (min-width: 60rem)`) each config field puts its hint beside the control (label, control, hint on one line).
+- **Audio:** `.audio__field`'s `flex: 1 1 13rem` is scoped to `.audio__row > .audio__field`; in the column pane it read as a 13rem height, so "Text to speak" and "Speaking style" stood far taller than their controls.
+
 ## [2.0.559] - 2026-12-20
 
 Silence false-positive `quantized_vision_tower` health warnings on unquantized BF16/FP16 vision towers and emit explicit `vision_tower` / `visual` `false` markers from `convert_mlx.py` (`src/heylook_llm/model_importer.py`, `scripts/convert_mlx.py`, `tests/unit/test_stage2_gemma4_accuracy_and_importer.py`, `docs/project/CURRENT.md`).

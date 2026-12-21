@@ -108,7 +108,7 @@ function buildSkeleton(ctx) {
     buildScanControls(ctx),
   ]);
 
-  const root = createEl('div', { class: 'models' }, [
+  const root = createEl('div', { class: 'models page-scroll' }, [
     createEl('h1', {}, ['Models']),
     s.statusEl,
     listSection,

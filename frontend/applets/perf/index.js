@@ -260,7 +260,7 @@ function buildSkeleton(ctx) {
     s.storageStatusEl,
   ]);
 
-  ctx.el.append(createEl('div', { class: 'perf' }, [
+  ctx.el.append(createEl('div', { class: 'perf page-scroll' }, [
     s.errorEl,
     s.warningsEl,
     header,

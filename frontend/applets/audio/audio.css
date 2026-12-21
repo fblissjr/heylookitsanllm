@@ -5,15 +5,9 @@
 
 @layer applet {
   @scope (.applet[data-applet="audio"]) {
+    /* Scroller and measure come from .page-scroll (app.css). */
     .audio-page {
-      height: 100%;
-      overflow-y: auto;
-      overflow-anchor: none;
-      overscroll-behavior: contain;
-      width: 100%;
-      max-width: 56rem;
-      margin: 0 auto;
-      padding: var(--space-6) var(--space-4) var(--space-12);
+      --page-measure: 56rem;
       display: flex;
       flex-direction: column;
       gap: var(--space-3);
@@ -58,9 +52,12 @@
       display: flex;
       flex-direction: column;
       gap: var(--space-1);
-      flex: 1 1 13rem;
       min-width: 0;
     }
+    /* The basis is a WIDTH only inside a row. A field placed straight in the
+       column pane read it as a height and stood 13rem tall over a one-line
+       input. */
+    .audio__row > .audio__field { flex: 1 1 13rem; }
     .audio__label { font-size: var(--text-sm); font-weight: 550; color: var(--ink); }
     .audio__textarea { width: 100%; resize: vertical; min-height: 5.5rem; }
     .audio__model-meta {

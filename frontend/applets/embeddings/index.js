@@ -157,7 +157,7 @@ export default createApplet({
       labPane,
     );
 
-    ctx.el.append(el("div", { class: "embeddings" }, [
+    ctx.el.append(el("div", { class: "embeddings page-scroll" }, [
       el("h1", {}, ["Embeddings"]),
       el("p", { class: "muted" }, ["Compare meaning across text, images, audio and video, or benchmark retrieval configurations."]),
       el("details", {}, [el("summary", {}, ["Ways to use this"]), el("p", {}, [

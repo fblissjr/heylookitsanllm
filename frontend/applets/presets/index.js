@@ -187,7 +187,7 @@ export default createApplet({
     s.listEl = createEl('div', { class: 'presets__list' }, [
       createEl('div', { class: 'empty-state' }, ['Loading presets…']),
     ]);
-    ctx.el.append(createEl('div', { class: 'presets' }, [
+    ctx.el.append(createEl('div', { class: 'presets page-scroll' }, [
       createEl('h1', {}, ['Presets']),
       createEl('p', { class: 'presets__lede muted' }, [
         'Manage bases, composable add-ons, media packs, sampler profiles, and recipes here. A conversation '

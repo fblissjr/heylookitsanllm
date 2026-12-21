@@ -4,6 +4,25 @@
    login.css, and per-applet @scope styles in frontend/applets/<id>/<id>.css. */
 
 @layer primitives {
+/* ================= page pane (shared) ================= */
+
+/* A page-style applet's one vertical scroller (Models, Presets, Perf, Audio,
+   Embeddings). It spans the whole pane and centers its content in a measure
+   held in padding, never in max-width on the scroller itself: a narrow
+   scroller put its scrollbar in the middle of a wide window and left the side
+   gutters dead to the wheel. Each applet sets --page-measure (and
+   --page-gutter, the minimum side padding, where it differs) and its own
+   padding-block. */
+.page-scroll {
+  block-size: 100%;
+  inline-size: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  padding-block: var(--space-6) var(--space-12);
+  padding-inline: max(var(--page-gutter, var(--space-4)), (100% - var(--page-measure, 44rem)) / 2);
+}
+
 /* ================= settings panel (shared) ================= */
 
 .settings-panel {

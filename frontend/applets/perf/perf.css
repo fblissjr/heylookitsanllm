@@ -7,15 +7,11 @@
        Rows read like a definition list; the only "chart" is a hairline
        inline usage bar at low emphasis. */
 
+    /* Scroller and measure come from .page-scroll (app.css). */
     .perf {
-      height: 100%;
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      overflow-anchor: none;
-      padding: var(--space-5) var(--space-5) var(--space-10);
-      width: 100%;
-      max-width: 46rem;
-      margin: 0 auto;
+      --page-measure: 64rem;
+      --page-gutter: var(--space-5);
+      padding-block: var(--space-5) var(--space-10);
     }
 
     .perf__header {
@@ -188,11 +184,11 @@
     }
 
     @container applet (max-width: 767px) {
-      .perf { padding: var(--space-4) var(--space-4) var(--space-10); }
+      .perf { --page-gutter: var(--space-4); padding-block: var(--space-4) var(--space-10); }
     }
 
     @container applet (max-width: 480px) {
-      .perf { padding: var(--space-4) 0.85rem var(--space-8); }
+      .perf { --page-gutter: 0.85rem; padding-block: var(--space-4) var(--space-8); }
       .perf__header { flex-wrap: wrap; }
       .perf-model__meta { gap: 0.6rem; }
       .perf-table { font-size: 0.7rem; }

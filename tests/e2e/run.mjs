@@ -325,13 +325,15 @@ async function main() {
             hasLink: Boolean(link),
             hasEl: Boolean(el),
             overflowY: cs?.overflowY ?? null,
-            maxWidthPx: cs ? Number.parseFloat(cs.maxWidth) : 0,
+            // The scroller spans its pane (scrollbar at the window edge); the
+            // measure lives in its inline padding (.page-scroll in app.css).
+            widthGap: el ? Math.abs(el.getBoundingClientRect().width - el.parentElement.getBoundingClientRect().width) : null,
           };
         }, id, sel);
         assert(state.hasLink, `${id}: missing stylesheet link`);
         assert(state.hasEl, `${id}: missing root ${sel}`);
         assert(state.overflowY === 'auto', `${id}: expected overflow-y: auto, got ${state.overflowY}`);
-        assert(Number.isFinite(state.maxWidthPx) && state.maxWidthPx > 0, `${id}: expected positive max-width, got ${state.maxWidthPx}`);
+        assert(state.widthGap !== null && state.widthGap < 1, `${id}: scroller is ${state.widthGap}px narrower than its pane`);
       }
     });
 

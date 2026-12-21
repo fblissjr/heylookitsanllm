@@ -5,16 +5,8 @@
 
 @layer applet {
   @scope (.applet[data-applet="presets"]) {
-    .presets {
-      height: 100%;
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      overflow-anchor: none;
-      max-width: 44rem;
-      margin: 0 auto;
-      padding: var(--space-6) var(--space-4) var(--space-12);
-      width: 100%;
-    }
+    /* Scroller and measure come from .page-scroll (app.css). */
+    .presets { --page-measure: 64rem; }
     .presets__lede { margin: 0.35rem 0 0; font-size: var(--text-ui); }
     .presets__toolbar {
       display: flex;
@@ -479,10 +471,10 @@
     }
 
     @container applet (max-width: 767px) {
-      .presets { padding: var(--space-4) var(--space-4) var(--space-10); }
+      .presets { padding-block: var(--space-4) var(--space-10); }
     }
     @media (pointer: coarse), (hover: none), ((max-height: 500px) and (pointer: coarse)) {
-      .presets { padding: var(--space-4) var(--space-4) var(--space-10); }
+      .presets { padding-block: var(--space-4) var(--space-10); }
       .preset-kind-pill,
       .presets__toolbar .btn,
       .preset-card__actions .btn,

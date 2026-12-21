@@ -84,7 +84,7 @@ export default createApplet({
     tabTts.addEventListener('click', () => setMode('tts'));
     tabStt.addEventListener('click', () => setMode('stt'));
 
-    ctx.el.append(el('div', { class: 'audio-page' }, [
+    ctx.el.append(el('div', { class: 'audio-page page-scroll' }, [
       el('h1', {}, ['Audio']),
       el('p', { class: 'muted' }, [
         'Speech-to-text, streaming text-to-speech, prosody steering, and named voices on isolated non-evicting audio workers.',
