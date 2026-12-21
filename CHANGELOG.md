@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.575] - 2026-12-21
+
+API docs and field descriptions now match what the server does on three points that client apps had copied wrong: the busy code on `POST /v1/cache/clear`, when `/v1/cache/warm` accepts `thinking.prefix`, and what `cache_prompt: false` does on gguf. No behavior change.
+
+- **Busy code:** the `/v1/cache/clear` entries and route description said 503 `MODEL_BUSY`. That is the internal marker; `busy_response.py` strips it, and clients get `error.code: "model_overloaded"` with `Retry-After` and the reason in `error.message` (`monitoring_api.py`, `docs/api_contract/audio_embeddings_and_ops.md`, `docs/api_integration/routes_and_differences.md`).
+- **`thinking.prefix` on `/v1/cache/warm`:** a 400 unless `messages` ends with a `user` turn, so a system-only warm (`messages: []`) must leave it off. The docs named only `open_final_user_turn: true` (`schema/messages.py`, `docs/api_contract/messages_and_inference.md`, `docs/api_integration/messages_call.md`).
+- **`cache_prompt: false`:** leaves cached entries alone on MLX only. On gguf it forces a cold prefill, but the request still takes the single slot, replaces the live prompt, and can discard a saved one. The gguf part is read from the llama.cpp source, not measured (`schema/messages.py`, `config.py`, and the two docs above).
+- **Test:** `test_cache_clear_answers_busy_not_an_empty_success` now also checks `error.code`, `Retry-After`, and that `MODEL_BUSY` stays out of the message.
+
 ## [2.0.574] - 2026-12-21
 
 The "tied embed_tokens/lm_head quantized at 4-bit" health warning no longer fires on Gemma 4 builds whose embedding was packed from Google's QAT checkpoint, the case behind the "1 warning" on both local QAT 4-bit builds.

@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-21, v2.0.574, `main`.
+Last updated: 2026-12-21, v2.0.575, `main`.
 
 Session-start dashboard: active multi-day mini-projects, live caveats, and recent verification. Rules live in `AGENTS.md` and `docs/rules/`, small items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), release history in `CHANGELOG.md`, and the 2026-12-20 research/plans index in [2026-12-20_research_and_plans_index.md](./2026-12-20_research_and_plans_index.md).
 
@@ -11,13 +11,6 @@ None currently active (template and lifecycle rules in [active/README.md](./acti
 Closed recently: Frontend Unification (`v2.0.558`); Shared-Prefix Batch Decode (`v2.0.556`–`v2.0.557`); Template & Sampling Diversity (`v2.0.555`); API Contract Modularization (`v2.0.554`); Substrate & Vision Hardening (`v2.0.552`); Gemma 4 Optimization & Audit (`v2.0.536`–`v2.0.547`).
 
 Parallel sessions add `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above, then `git rm` both on exit.
-
-## In flight
-
-- **API docs corrections (branch `fix_api_docs_cache_errors`, not landed as of 2026-12-21).** Until it lands, the docs are wrong or silent on three points:
-  - A busy server answers 503 with `error.code` `model_overloaded` (`busy_response.py`). The `/v1/cache/clear` entries say `MODEL_BUSY`, which clients never see as the code.
-  - `/v1/cache/warm` refuses `thinking.prefix` unless `messages` ends with a user turn, so a system-only warm must leave it off.
-  - `cache_prompt: false` leaves cached entries alone on MLX only. On gguf the request still takes the single slot and replaces the live prompt.
 
 ## Start here
 
@@ -34,6 +27,6 @@ Keep only the latest 3 releases with a recorded full or live run; older history 
 
 | Release | Result |
 |---|---|
-| v2.0.574 | `pytest tests/unit tests/contract` with Metal, `node --test tests/e2e/*.test.mjs` and `scripts/syntax_check.py` all green on 2026-12-21. No live E2E or smoke run. |
+| v2.0.575 | `pytest tests/unit tests/contract` with Metal, `node --test tests/e2e/*.test.mjs` and `scripts/syntax_check.py` all green on 2026-12-21. No live E2E or smoke run. |
 | v2.0.564 | Live check of the stored Thinking opener through Chat on an isolated server (Gemma 4 26B, Qwen 4 35B, MLX); records are named in the `CHANGELOG.md` entry. |
 | v2.0.558 | Metal `unit` + `contract` **`2,832 passed, 0 failed`** (`2` subtests); `node --test` **`123/123`**; live Chrome CDP E2E **`55/55`** (`gemma-4-26B-A4B-it-qat-4bit-g32`, zero page errors); `syntax_check.py` (233/233); `vendor_frontend.py --verify`, `guard_stable_channel.sh`, and `check_version_sync.py` clean. |
