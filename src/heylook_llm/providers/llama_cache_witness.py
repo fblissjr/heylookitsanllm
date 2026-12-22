@@ -182,10 +182,3 @@ class CacheWitness:
     def record(self, messages: tuple[str, ...], head: str, prompt_tokens: int) -> None:
         with self._lock:
             self._seen.append(_Seen(messages, head, prompt_tokens, self._seq))
-
-    def clear(self) -> None:
-        """Drop remembered requests and log events after an explicit slot erase."""
-        with self._lock:
-            self._seen.clear()
-            self._events.clear()
-            self._seq = 0

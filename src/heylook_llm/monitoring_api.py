@@ -254,6 +254,8 @@ Clear prompt caches for a specific model or all models.
 - Troubleshooting cache-related issues
 
 **Note:** This clears in-memory caches. The next request will rebuild the cache.
+A gguf model is unloaded, because llama-server cannot empty its prompt cache
+while it runs; the next request loads it again.
 
 **Busy:** a model that is generating, or whose generation gate is still held
 after a short wait (`CLEAR_CACHE_WAIT_S`), is not cleared; the route then
@@ -280,7 +282,12 @@ async def clear_caches(request: Request, body: CacheClearRequest | None = Body(d
         if clear is None:
             continue
         try:
-            if hasattr(provider, "_apc"):
+            if getattr(provider, "CACHE_CLEARED_BY_UNLOAD", False) is True:
+                try:
+                    cleared = await asyncio.to_thread(router.unload_model, model_id)
+                except RuntimeError as exc:  # generating
+                    raise ModelBusyError(str(exc)) from exc
+            elif hasattr(provider, "_apc"):
                 cleared = await run_on_pinned_worker(clear)
             else:
                 cleared = await asyncio.to_thread(clear)

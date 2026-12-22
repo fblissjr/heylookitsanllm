@@ -14,7 +14,8 @@
 - `ctx_size` absent -> `-c 0` (training context + `--fit`). `engine.context.length` is GGUF header ceiling; `.running` is `/props` at ready. Always send `max_tokens` (server default is unlimited); `-np 1` is our choice.
 - Micro-batch (`n_ubatch` unset): `-ub 2048` when headroom clears `ram_fit.THIN_HEADROOM_GB`, else inherits 512. KV cache stays `f16` by default. `scripts/gpu_wired_limit.sh` raises `iogpu.wired_limit_mb`.
 - Non-causal image projectors (`NON_CAUSAL_IMAGE_PROJECTORS`): spawn passes `--image-max-tokens` = effective micro-batch when projector default exceeds it.
-- Mid-stream `data: {"error":...}` raises; Metal `"Compute error."` messages include headroom and sysctl hint.
+- `llama-server` cannot clear its prompt cache in place (slot erase needs `--slot-save-path`, and `-cram` would refill it): `CACHE_CLEARED_BY_UNLOAD`.
+- A stream that ends without `finish_reason` or `[DONE]` raises unless the client stopped it. Mid-stream `data: {"error":...}` raises; Metal `"Compute error."` messages include headroom and sysctl hint.
 - Spawn sets `GGML_METAL_RESIDENCY_KEEP_ALIVE_S` = `METAL_RESIDENCY_KEEP_ALIVE_S` (distinct from idle unload; never derive from idle threshold or overflow `atomic_int` 5ms tick range).
 - `ram_fit` sizes GGUF by file bytes (owner call; use explicit `n_ubatch` if host-side tables trigger false warnings).
 

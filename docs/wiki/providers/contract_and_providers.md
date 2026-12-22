@@ -149,7 +149,7 @@ Audio towers are stripped at load on the MLX path, so `input_audio` content part
 - Communicates over localhost HTTP via Server-Sent Events (SSE).
 - Uses `-np 1` with process-level FIFO queue synchronization.
 - Pre-splits reasoning traces via `reasoning_content`.
-- Implements `clear_cache()` via `POST /slots/0?action=erase` (refusing when active and resetting `CacheWitness` on success) and shares `describe_oom_headroom`, `validate_tools_request`, `validate_thinking_budget_support`, and `drop_sampling_key` with `MLXProvider`.
+- Sets `CACHE_CLEARED_BY_UNLOAD`, so `POST /v1/cache/clear` unloads the model (503 while it generates), and shares `describe_oom_headroom`, `validate_tools_request`, `validate_thinking_budget_support`, and `drop_sampling_key` with `MLXProvider`.
 - Implements the chat template ladder: explicit path, then the operator override beside the weights, then the publisher sidecar, then the GGUF-embedded template.
 
 *(For the complete deep dive on building `llama-server`, process lifecycle, CLI flags, and parameter resolution, see [**Llama-Server & GGUF Deep Dive**](../gguf/README.md).)*

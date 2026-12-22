@@ -852,6 +852,34 @@ class TestSSEAdapter:
         assert "iogpu.wired_limit_mb=177458" in text
 
 
+class TestReplyCutShort:
+    """llama-server can die mid-reply: the socket closes and the stream simply
+    stops, which used to read as a finished answer."""
+
+    FRAME = ('data: {"choices":[{"delta":{"content":"Hel"},"index":0,"finish_reason":null}],'
+             '"timings":{"cache_n":5,"prompt_n":2,"predicted_n":1}}')
+
+    def test_a_stream_that_just_stops_is_a_failure_unless_it_was_stopped(self):
+        from unittest.mock import MagicMock
+        from heylook_llm.providers.abort import AbortEvent
+        from heylook_llm.providers.base import GenerationFailed
+        p = make_provider()
+        p._proc = MagicMock(poll=lambda: -9, wait=lambda timeout: -9)
+        got = []
+        with pytest.raises(GenerationFailed, match="signal 9"):
+            for c in p._stream_chunks(_stream_bytes(self.FRAME), abort_event=None):
+                got.append(c)
+        # The text that did arrive is kept, with its counts.
+        assert [c.text for c in got] == ["Hel"]
+        assert (got[0].prompt_tokens, got[0].generation_tokens, got[0].cache.cached_tokens) == (7, 1, 5)
+
+        stop = AbortEvent()
+        stream = p._stream_chunks(_stream_bytes(self.FRAME), abort_event=stop)
+        next(stream)
+        stop.set()
+        assert list(stream) == []
+
+
 class TestContinuationEchoStrip:
     """llama-server ECHOES a continued assistant message's prefill back as the
     leading content delta(s) (observed live on the pinned build: prefill
@@ -1345,6 +1373,7 @@ class TestPrefillProgress:
                   '"prompt_progress":' + json.dumps(progress) + '}']
         frames += ['data: {"choices":[{"delta":{"content":' + json.dumps(t) + '},"index":0,"finish_reason":null}]}'
                    for t in expected_texts]
+        frames.append("data: [DONE]")
         chunks = list(make_provider()._stream_chunks(_stream_bytes(*frames), abort_event=signals))
         assert [c.text for c in chunks] == expected_texts
         if signals is not None:

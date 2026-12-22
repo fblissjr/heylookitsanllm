@@ -639,6 +639,10 @@ class BaseProvider(ABC):
         """
         return None
 
+    # True when this engine has no way to empty its caches short of ending the
+    # model; POST /v1/cache/clear then unloads it instead of calling clear_cache.
+    CACHE_CLEARED_BY_UNLOAD = False
+
     def clear_cache(self) -> bool:
         """
         Clear any prompt/KV cache for this model.

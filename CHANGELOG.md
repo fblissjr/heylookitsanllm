@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.579] - 2026-12-22
+
+gguf: a crash is reported as an error, clearing the cache really clears it, and a stopped reply keeps its counts. Checked with unit tests and against the llama.cpp source, not on a live gguf model.
+
+- **Crash mid-reply (`llama_server_provider.py`):** when `llama-server` died the socket closed and the cut-off text was saved as a finished reply. A stream that ends with neither a `finish_reason` nor `[DONE]` now raises `GenerationFailed` with the exit code or signal, unless the client stopped it.
+- **Cache clear (`monitoring_api.py`, `base.py`):** the slot erase it used is refused by `llama-server` without `--slot-save-path`, so nothing was ever cleared. The route now unloads a gguf model, and answers 503 while it is generating. `clear_cache` and `CacheWitness.clear` are removed from the gguf provider.
+- **Counts after Stop:** requests set `timings_per_token`, so prompt, cached and generated tokens arrive with every frame instead of only the last. The cache witness now also remembers a stopped request.
+
 ## [2.0.578] - 2026-12-22
 
 The UI no longer loses or overwrites work after a failed load, a dropped connection or a page change.

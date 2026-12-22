@@ -61,6 +61,30 @@ class TestMonitoringRoutesAnswer:
         idle = client.post("/v1/cache/clear", json={"model": "idle-m"})
         assert idle.status_code == 200 and idle.json() == {"deleted_count": 1}
 
+    def test_cache_clear_unloads_a_model_that_cannot_clear_while_running(self, client, monkeypatch):
+        """llama-server refuses to empty its caches, so a clear used to be a
+        200 with nothing cleared."""
+        router = client.app.state.router_instance
+        seen = []
+
+        def unload(model_id):
+            if model_id == "busy-gguf":
+                raise RuntimeError("Model 'busy-gguf' is generating.")
+            seen.append(model_id)
+            return True
+
+        class _Gguf:
+            CACHE_CLEARED_BY_UNLOAD = True
+
+            def clear_cache(self):
+                raise AssertionError("asked a gguf model to clear in place")
+
+        monkeypatch.setattr(router, "unload_model", unload, raising=False)
+        router.providers.update({"g": _Gguf(), "busy-gguf": _Gguf()})
+        ok = client.post("/v1/cache/clear", json={"model": "g"})
+        assert (ok.status_code, ok.json(), seen) == (200, {"deleted_count": 1}, ["g"])
+        assert client.post("/v1/cache/clear", json={"model": "busy-gguf"}).status_code == 503
+
     def test_each_route_carries_its_tag_once(self, client):
         paths = client.get("/openapi.json").json()["paths"]
         for path in ("/v1/system/metrics", "/v1/capabilities", "/v1/cache/clear", "/v1/models"):

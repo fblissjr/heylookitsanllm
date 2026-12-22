@@ -181,52 +181,6 @@ def test_symmetric_tool_choice_and_channel_hop_refusals(tmp_path: Path):
 
 
 @pytest.mark.unit
-def test_gguf_clear_cache_erases_slot_and_witness(monkeypatch, tmp_path: Path):
-    from heylook_llm.providers.llama_cache_witness import CacheWitness
-    from heylook_llm.providers.llama_server_provider import LlamaServerProvider
-
-    prov = LlamaServerProvider("gguf-cache", {"model_path": str(tmp_path / "m.gguf")}, False)
-    # Unloaded -> False.
-    assert prov.clear_cache() is False
-
-    prov._base_url = "http://127.0.0.1:19999"
-    prov._proc = SimpleNamespace(poll=lambda: None)
-    witness = CacheWitness()
-    witness.note_line("slot update_slots: id 0 | task 1 | prompt cache is reused")
-    prov._cache_witness = witness
-
-    seen: list[tuple[str, str]] = []
-
-    class _Resp:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_a):
-            return False
-
-    def _fake_urlopen(req, timeout=None):
-        seen.append((req.full_url, req.get_method()))
-        return _Resp()
-
-    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
-
-    # Refuses while a generation is active: busy (503), not a quiet False.
-    from heylook_llm.providers.common.generation_gate import ModelBusyError
-
-    with prov.generation_active():
-        with pytest.raises(ModelBusyError, match="while it is generating"):
-            prov.clear_cache()
-    assert seen == []
-
-    # Succeeds when idle and clears witness.
-    assert prov.clear_cache() is True
-    assert seen == [("http://127.0.0.1:19999/slots/0?action=erase", "POST")]
-    assert list(witness._events) == []
-
-
-@pytest.mark.unit
 def test_describe_oom_headroom_shared_for_mlx_and_gguf(monkeypatch):
     from heylook_llm.providers.base import describe_oom_headroom
 

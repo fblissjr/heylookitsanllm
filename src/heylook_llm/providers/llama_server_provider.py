@@ -63,9 +63,7 @@ from ..config import ChatRequest, GGUFModelConfig
 from ..samplers import GLOBAL_SAMPLER_FLOOR, resolve_effective_sampling_trace
 from ..thinking_controls import depth_variable, detect as detect_thinking, thinking_prefix_refusal
 from .common.generation_gate import (
-    CLEAR_CACHE_WAIT_S,
     GenerationCancelled,
-    ModelBusyError,
     get_process_gate,
 )
 # ONE filename for both engines, imported rather than re-spelled -- a second
@@ -1313,46 +1311,11 @@ class LlamaServerProvider(BaseProvider):
             requests_active=self.active_generations,
             requests_queued=self._gen_gate.snapshot()["waiting"])
 
-    def clear_cache(self) -> bool:
-        """Erase llama-server's in-slot KV cache via ``POST /slots/{id}?action=erase``.
-
-        Same busy contract as the MLX clear: raises ModelBusyError while this
-        model is generating or when the process gate stays held for
-        CLEAR_CACHE_WAIT_S, and holds the gate during the erase so no
-        generation starts halfway. Clears the process CacheWitness on success;
-        returns False if the subprocess is unloaded or slot erase fails.
-        """
-        proc = getattr(self, "_proc", None)
-        if self._base_url is None or proc is None or proc.poll() is not None:
-            return False
-        if self.active_generations > 0:
-            raise ModelBusyError(
-                f"MODEL_BUSY: cannot clear the prompt cache of '{self.model_id}' while it "
-                f"is generating. Retry when the generation finishes."
-            )
-        if not self._gen_gate.acquire_within(CLEAR_CACHE_WAIT_S):
-            raise ModelBusyError(
-                f"MODEL_BUSY: cannot clear the prompt cache of '{self.model_id}': the "
-                f"generation gate stayed busy for {CLEAR_CACHE_WAIT_S:g}s. Retry shortly."
-            )
-        url = f"{self._base_url}/slots/0?action=erase"
-        req = urllib.request.Request(url, data=b"", method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                if not (200 <= getattr(resp, "status", 200) < 300):
-                    return False
-        except Exception as exc:  # noqa: BLE001
-            logging.warning(
-                "[GGUF] clear_cache slot erase failed for '%s': %s",
-                self.model_id, exc,
-            )
-            return False
-        finally:
-            self._gen_gate.release()
-        witness = getattr(self, "_cache_witness", None)
-        if witness is not None and hasattr(witness, "clear"):
-            witness.clear()
-        return True
+    # llama-server has no request that empties what a prompt can reuse: it
+    # refuses the slot erase without --slot-save-path (which config.py keeps out
+    # of extra_args), and an erased slot would still be refilled from the -cram
+    # host prompt cache. Ending the process is the clear.
+    CACHE_CLEARED_BY_UNLOAD = True
 
     def describe_observed(self):
         """The engine contract's observed half: what this process was spawned
@@ -2194,6 +2157,9 @@ class LlamaServerProvider(BaseProvider):
             # gguf half of the cross-engine progress signal -- see
             # _stream_chunks and AbortEvent.set_prefill_progress.
             "return_progress": True,
+            # Counts on every frame, so a stopped reply keeps its token and
+            # cache numbers: the final usage frame never comes for it.
+            "timings_per_token": True,
             # llama-server's n_predict default is -1 = UNLIMITED; never omit.
             "max_tokens": (
                 0
@@ -2717,14 +2683,20 @@ class LlamaServerProvider(BaseProvider):
             yield from chunks
             return
         messages, head = fingerprint(payload)
-        whole = None
-        for chunk in chunks:
-            if chunk.cache is not None:
-                chunk.cache = witness.explain(messages, head, chunk.cache)
-                whole = chunk.cache.prompt_tokens
-            yield chunk
-        if whole is not None:
-            witness.record(messages, head, whole)
+        reported = explained = None
+        try:
+            for chunk in chunks:
+                if chunk.cache is not None:
+                    # Every frame repeats the same counts: explain them once.
+                    if chunk.cache != reported:
+                        reported = chunk.cache
+                        explained = witness.explain(messages, head, reported)
+                    chunk.cache = explained
+                yield chunk
+        finally:
+            # Also for a reply stopped midway: its prompt is in the slot.
+            if explained is not None:
+                witness.record(messages, head, explained.prompt_tokens)
 
     @staticmethod
     def _error_detail(e: urllib.error.HTTPError) -> str:
@@ -2781,6 +2753,7 @@ class LlamaServerProvider(BaseProvider):
         """
         closed_thought = echo_thinking_chars > 0 and echo_chars > 0
         control_bound = False
+        finished = False
         pending_tools: dict[int, dict] = {}
         tools_emitted = False
 
@@ -2868,7 +2841,10 @@ class LlamaServerProvider(BaseProvider):
             chunk = self._frame_to_chunk(frame)
             if chunk is None:
                 continue
+            if frame.get("prompt_progress") and not (chunk.text or chunk.thinking or chunk.finish_reason):
+                continue  # still prefilling; its timings count nothing yet
             if chunk.finish_reason:
+                finished = True
                 flushed = _flush_pending_tools()
                 if flushed:
                     chunk.tool_calls = flushed
@@ -2893,9 +2869,28 @@ class LlamaServerProvider(BaseProvider):
                     and not chunk.prompt_tokens and not chunk.generation_tokens:
                 continue  # the delta was pure echo -- nothing to emit
             yield chunk
+        if abort_event is not None and abort_event.is_set():
+            return
+        if not finished:
+            # The socket closed with neither a finish_reason nor [DONE]: the
+            # process died mid-reply, which used to read as a finished one.
+            raise GenerationFailed(self._describe_early_end())
         flushed = _flush_pending_tools()
         if flushed:
             yield GenerationChunk(tool_calls=flushed, finish_reason="tool_calls")
+
+    def _describe_early_end(self) -> str:
+        proc = getattr(self, "_proc", None)
+        code = None
+        if proc is not None:
+            try:  # the socket closes a moment before the exit can be read
+                code = proc.wait(timeout=1.0)
+            except Exception:  # noqa: BLE001 -- still running, or not a real Popen
+                code = None
+        if code is None:
+            return f"llama-server closed the reply for '{self.model_id}' before it was finished"
+        how = f"was killed by signal {-code}" if code < 0 else f"exited with code {code}"
+        return f"llama-server for '{self.model_id}' {how} in the middle of the reply"
 
     def _describe_engine_error(self, err) -> str:
         """llama-server's error, plus what it most likely means HERE.
