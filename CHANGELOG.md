@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.585] - 2026-12-22
+
+Chat reads attached pictures before you press Send.
+
+- **`staged` on `POST /v1/conversations/{id}/warm`:** media attached to a message still being written. The prefill stops where the message's text will start, so typing does not undo it. Adding or removing a picture re-reads only from that picture on.
+- **`POST /v1/conversations/warm`:** the same for a chat that does not exist yet, including its system prompt and pictures. Nothing is stored.
+- **Cost:** a picture is uploaded twice, once to be read early and once with the message.
+- **Checked** on Gemma 4 31B with two and three pictures: staged, restaged, sent during the read, and in a new chat. Pictures added to, swapped in and deleted from sent messages gave the same text as an empty cache.
+
 ## [2.0.584] - 2026-12-22
 
 - **Chat and Loom start on the loaded model.** With nothing chosen yet, the model picker took the first row in the list, so the first send could swap out the model another app was using.

@@ -44,7 +44,8 @@ request itself.
 | `POST /v1/conversations/{id}/generate`, `GET /v1/conversations/{id}/generate` | Start generation into the conversation (`mode`: append, regenerate, continue; same SSE grammar as `/v1/messages`, plus a final `heylook_saved` event carrying the stored rows; an `error` event may precede it while a partial still persists; runs detached and outlives client disconnect), or poll `{generating: bool}` |
 | `DELETE /v1/conversations/{id}/generate` | Stop the active generation; the partial persists |
 | `POST /v1/conversations/{id}/generate/reasoning-end` | Close the active generation's open thinking block early (§6) |
-| `POST /v1/conversations/{id}/warm` | Prefill the conversation in the background after changing it, so the next reply starts sooner (loaded MLX models only) |
+| `POST /v1/conversations/{id}/warm` | Prefill the conversation in the background after changing it, so the next reply starts sooner (loaded MLX models only); `staged` adds media attached but not sent |
+| `POST /v1/conversations/warm` | The same for a conversation that has not been created yet |
 | `POST /v1/conversations/{id}/prompt` | The exact prompt string the model would see, rendered by the model's own template (resident models only) |
 | `GET /v1/conversations/{id}/media/{media_id}` | A stored image, audio, or video blob (supports HTTP `Range`); stored messages reference media by this URL |
 | `GET /v1/conversations/{id}/system-media/{media_id}` | A stored conversation `system_media` image blob |

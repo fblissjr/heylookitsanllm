@@ -1,6 +1,7 @@
 // Prompt warming: when something changes what the next send feeds the model
-// (system prompt, thinking, history, model, a finished reply), ask the server
-// to prefill it now, so the wait is over before the user presses Send.
+// (system prompt, thinking, history, model, a finished reply, attached media),
+// ask the server to prefill it now, so the wait is over before the user presses
+// Send. A conversation the first send will create is warmed from its draft.
 //
 // The server owns the rules: a warm runs only on a loaded, idle model and any
 // real request stops it (POST /v1/conversations/{id}/warm). It is never shown
@@ -8,7 +9,8 @@
 
 import { api } from '../../js/api.js';
 import { PARAM_META } from '../../js/settings.js';
-import { isCold } from './stream.js';
+import { buildContentBlocks } from './attachments.js';
+import { draftConversation, isCold } from './stream.js';
 
 // Long enough to join the saves one action makes (a preset writes the prompt,
 // the params and the stack) and to sit out a pause in typing.
@@ -32,17 +34,34 @@ export function cancelWarm(ctx) {
   clearTimeout(ctx.state.warmTimer);
 }
 
-function warmNow(ctx) {
+function idle(ctx) {
   const s = ctx.state;
   const model = s.modelSelect.value;
-  if (!ctx.alive || !ctx.active || !s.activeId || !model) return;
-  if (s.stream || s.remoteGenerating || s.loadingId || isCold(ctx, model)) return;
+  return Boolean(ctx.alive && ctx.active && model && !s.stream && !s.remoteGenerating
+    && !s.loadingId && !isCold(ctx, model));
+}
+
+async function warmNow(ctx) {
+  const s = ctx.state;
+  if (!idle(ctx)) return;
   // Still typing in the prompt or a message editor: wait until they leave it.
   const at = document.activeElement;
   if (at !== s.textarea && at?.matches?.('textarea, input[type="text"], [contenteditable]')) {
     at.addEventListener('blur', () => { if (ctx.alive) warmSoon(ctx); }, { once: true });
     return;
   }
-  const overrides = { model, ...s.settingsBag.samplerParams(ctx.chat.currentModel()) };
-  api.warmConversation(s.activeId, { overrides }).catch(() => {});
+  const id = s.activeId;
+  const model = s.modelSelect.value;
+  const lists = [s.pendingImages, s.pendingAudio, s.pendingVideo ?? []];
+  const before = lists.flat().map((e) => e.blob);
+  if (!id && !before.length && !s.systemPrompt && !s.systemMedia?.length) return;
+  try {
+    const staged = await buildContentBlocks('', ...lists);
+    // Sent, switched or restaged while encoding: whatever did that warms again.
+    const now = [s.pendingImages, s.pendingAudio, s.pendingVideo ?? []].flat().map((e) => e.blob);
+    if (!idle(ctx) || s.activeId !== id || s.modelSelect.value !== model
+        || now.length !== before.length || now.some((b, i) => b !== before[i])) return;
+    const body = { staged, overrides: { model, ...s.settingsBag.samplerParams(ctx.chat.currentModel()) } };
+    await (id ? api.warmConversation(id, body) : api.warmDraft({ ...draftConversation(ctx), ...body }));
+  } catch { /* the next send reads it instead */ }
 }

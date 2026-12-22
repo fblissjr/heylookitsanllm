@@ -84,6 +84,18 @@ export function abortStream(ctx, reason = ABANDON.TEARDOWN) {
   stream.controller.abort();
 }
 
+/** What the first send creates the conversation from (a warm prefills the same). */
+export function draftConversation(ctx) {
+  const s = ctx.state;
+  return {
+    model_id: s.modelSelect.value || undefined,
+    system_prompt: s.systemPrompt,
+    system_media: s.systemMedia?.length ? [...s.systemMedia] : undefined,
+    params: s.settingsBag.snapshot(),
+    applied_preset_ids: s.appliedPresetIds?.length ? [...s.appliedPresetIds] : undefined,
+  };
+}
+
 export async function send(ctx) {
   const s = ctx.state;
   const text = s.textarea.value.trim();
@@ -129,13 +141,7 @@ export async function send(ctx) {
   ctx.chat.closePromptPreview();
   ctx.state.carriedBar?.clear?.();
   let home = s.activeId ?? null;
-  const draftCreate = home ? null : {
-    model_id: s.modelSelect.value || undefined,
-    system_prompt: s.systemPrompt,
-    system_media: s.systemMedia?.length ? [...s.systemMedia] : undefined,
-    params: s.settingsBag.snapshot(),
-    applied_preset_ids: s.appliedPresetIds?.length ? [...s.appliedPresetIds] : undefined,
-  };
+  const draftCreate = home ? null : draftConversation(ctx);
   const revokeAll = () => {
     for (const img of images) { if (img.previewUrl) URL.revokeObjectURL(img.previewUrl); }
     for (const clip of audio) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }

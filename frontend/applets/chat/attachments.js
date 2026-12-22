@@ -483,6 +483,8 @@ export function renderAttachStrip(ctx) {
   if (s.pendingImages?.length) {
     s.attachStrip.append(buildAttachBudgetPicker(ctx));
   }
+  // Every change to what is staged ends here: read it before the send.
+  if (s.pendingImages?.length || s.pendingAudio?.length || s.pendingVideo?.length) ctx.chat.warmSoon();
 }
 
 export function hasBlocks(msg, type) {

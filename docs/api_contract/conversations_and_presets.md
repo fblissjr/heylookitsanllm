@@ -105,7 +105,12 @@ truncate→stream→persist sequences):**
     (v1.67.0): the store is the request's BASE, but panel writes to it are
     debounced/async — overrides carry the user's live intent past that
     window. A client with no such window can omit them.
-- `POST /{id}/warm` `{overrides?}` → the `/v1/cache/warm` response (v2.0.582).
+- `POST /{id}/warm` `{overrides?, staged?}` → the `/v1/cache/warm` response (v2.0.582).
+  `staged` (v2.0.585) is the media attached to a message still being written, as
+  content blocks in send order: the prefill then ends where that message's text
+  will start. `POST /v1/conversations/warm` does the same for a conversation not
+  created yet; it also takes the create body's `model_id`, `system_prompt`,
+  `system_media` and `params`.
   Prefills the stored conversation as the next send would feed it, built by the
   request builder generate uses, up to where the next user turn starts. Always a
   background warm (`messages_and_inference.md`): 200 `skipped` when the model is

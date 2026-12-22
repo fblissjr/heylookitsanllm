@@ -1580,6 +1580,25 @@ async function main() {
           document.querySelector('.sysprompt-sheet__done').click();
         });
         await until(mark, 1, 'editing the system prompt');
+
+        const row = (await api('GET', '/v1/models')).data?.find((m) => m.id === MODEL);
+        if (row?.capabilities?.includes('vision')) {
+          await page.js(() => document.querySelector('.drawer__close')?.click());
+          mark = page.requests.length;
+          await page.js((b64) => {
+            const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            const dt = new DataTransfer();
+            for (const n of ['a.png', 'b.png']) dt.items.add(new File([bytes], n, { type: 'image/png' }));
+            const inp = document.querySelector('.chat__composer input[type="file"]');
+            inp.files = dt.files;
+            inp.dispatchEvent(new Event('change', { bubbles: true }));
+          }, PNG_1PX);
+          await until(mark, 1, 'attaching two pictures');
+          mark = page.requests.length;
+          await page.js(() => document.querySelector('.chat__attach .attach-thumb__remove').click());
+          await until(mark, 1, 'removing one of them');
+          await page.js(() => document.querySelector('.chat__attach .attach-thumb__remove').click());
+        }
       } finally {
         await page.js(() => document.querySelector('.drawer__close')?.click());
         await api('DELETE', `/v1/conversations/${conv.id}`);

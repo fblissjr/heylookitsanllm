@@ -1015,6 +1015,7 @@ function setSystemPrompt(ctx, value) {
   s.systemPrompt = value;
   if (!s.activeId) {
     writeDraftPrompt(value);
+    if (changed) warmSoon(ctx);
     return;
   }
   if (!changed) return;
@@ -1029,7 +1030,9 @@ function buildPromptSection(ctx) {
     get: () => s.systemPrompt,
     set: (v) => {
       s.systemPrompt = v;
-      if (!s.activeId) scheduleDraftPromptWrite(v);
+      if (s.activeId) return;
+      scheduleDraftPromptWrite(v);
+      warmSoon(ctx);
     },
     persist: (v, id, opts) => putSystemPrompt(ctx, id, v, opts),
     getMedia: () => s.systemMedia,

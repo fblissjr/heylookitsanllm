@@ -147,10 +147,10 @@ async def ctx():
     await app.state.db.close()
 
 
-async def make_conv(store, *messages, system_prompt=None, params=None):
+async def make_conv(store, *messages, system_prompt=None, params=None, system_media=None):
     conv = await db.create_conversation(
         store, title="t", model_id="fake-model",
-        system_prompt=system_prompt, params=params or {})
+        system_prompt=system_prompt, params=params or {}, system_media=system_media)
     rows = []
     for role, content in messages:
         rows.append(await db.append_message(store, conv["id"], role=role, content=content))
@@ -1267,6 +1267,45 @@ class TestWarm:
         assert [m.model_dump() for m in sent.messages[:-1]] == [m.model_dump() for m in warmed.messages]
         assert sent.enable_thinking == warmed.enable_thinking is True
         assert len((await client.get(url)).json()["messages"]) == 4  # the warm stored nothing
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored", [True, False], ids=["existing chat", "new chat"])
+    async def test_staged_pictures_are_the_start_of_the_message_that_follows(self, ctx, stored):
+        client, store, provider = ctx
+        provider.background_warm = True
+
+        def pic(b):
+            return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b}}
+        pics, avatar = [pic("AAAA"), pic("BBBB")], pic("CCCC")
+        over = {"overrides": {"model": "fake-capable"}}
+        params = {"enable_thinking": True, "thinking_prefix": "Plan:"}
+        # The prompt's own picture reaches a new chat as a preset's stored blob.
+        preset = await db.create_preset(store, name="p", system_prompt="Be kind.", system_media=[avatar])
+        draft = {"system_prompt": "Be kind.", "system_media": preset["system_media"], "params": params}
+
+        if stored:
+            conv, _ = await make_conv(store, ("user", "hi"), ("assistant", "yo"), **draft)
+            url = f"/v1/conversations/{conv['id']}/warm"
+            body = {"staged": pics, **over}
+        else:
+            conv, url, body = None, "/v1/conversations/warm", {**draft, "staged": pics, **over}
+        assert (await client.post(url, json=body)).json()["status"] == "warmed"
+        warmed = provider.last_request
+        assert warmed.open_final_user_turn and warmed.thinking_prefix is None
+        assert not stored or len((await db.get_conversation(store, conv["id"]))["messages"]) == 2
+
+        conv = conv or (await make_conv(store, **draft))[0]
+        await client.post(f"/v1/conversations/{conv['id']}/generate", json={
+            "user_content": [*pics, {"type": "text", "text": "Compare them."}], **over})
+        sent = provider.last_request
+        *head, last = [m.model_dump() for m in sent.messages]
+        *warm_head, warm_last = [m.model_dump() for m in warmed.messages]
+        assert head == warm_head
+        assert last["content"][:-1] == warm_last["content"]
+        assert last["content"][-1]["text"] == "Compare them."
+
+        bad = await client.post(url, json={**body, "staged": [pic("not base64!")]})
+        assert bad.status_code == 400
 
     @pytest.mark.asyncio
     async def test_it_is_skipped_rather_than_loading_or_queueing(self, ctx):

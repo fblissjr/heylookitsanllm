@@ -79,6 +79,7 @@ from heylook_llm.cache_warm import background_provider, run_warm, skipped
 from heylook_llm.providers.common.generation_gate import ModelBusyError
 from heylook_llm.request_registry import resolve_request_id, track_request
 from heylook_llm.schema.messages import CacheWarmResponse
+from heylook_llm.schema.sampler_params import SamplerParams
 from heylook_llm.reasoning_parser import (
     merge_presplit_thinking,
     parse_reasoning,
@@ -1029,44 +1030,49 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
 class ConversationWarmRequest(BaseModel):
     # The overrides the next generate will carry (same allowlist and gates).
     overrides: dict = Field(default_factory=dict)
+    # Media blocks attached to the message being written, in send order. The
+    # prefill then runs to where that message's text starts.
+    staged: list[dict] = Field(default_factory=list)
 
 
-@generate_router.post(
-    "/{conv_id}/warm",
-    summary="Warm A Conversation",
-    response_model=CacheWarmResponse,
-    description="Prefill this conversation as the next send would feed it, so the "
-                "reply starts sooner after its prompt, thinking setting or history "
-                "changed. Always a background warm (see POST /v1/cache/warm): it "
-                "answers `skipped` unless the model is loaded and idle, and any real "
-                "request stops it and continues from what it finished. Persists nothing.",
-)
-async def warm_conversation(conv_id: str, request: Request, body: ConversationWarmRequest):
+class DraftWarmRequest(ConversationWarmRequest):
+    """A conversation that has not been created: what its create would carry."""
+    model_id: str | None = None
+    system_prompt: str | None = None
+    system_media: list[dict] | None = None
+    params: SamplerParams = Field(default_factory=dict)
+
+
+async def _warm(request: Request, conv: dict, body: ConversationWarmRequest):
+    """Prefill ``conv`` plus the staged media as the next send would feed them."""
     started = time.perf_counter()
-    conn = _get_db(request)
     router = request.app.state.router_instance
     request_id = resolve_request_id(request.headers.get("x-request-id"), prefix="warm")
-
-    conv = await db.get_conversation(conn, conv_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
     model_id, model_config = _conversation_model(router, conv, body.overrides)
     provider, reason = background_provider(router, model_id)
     if provider is None:
         return skipped(request_id, model_id, reason)
-    if is_generating(conv_id):
+    if is_generating(conv["id"]):
         return skipped(request_id, model_id, "busy")
-    rows: list[dict] = conv.get("messages") or []
+    rows: list[dict] = list(conv.get("messages") or [])
+    try:
+        staged = [b for b in db.normalize_blocks(body.staged) if b["type"] in _MEDIA_CAPS]
+        _validate_inline_base64_blocks(staged)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if staged:
+        rows.append({"role": "user", "content_blocks": staged})
     if not rows and not conv.get("system_prompt") and not conv.get("system_media"):
         return skipped(request_id, model_id, "nothing_to_warm")
 
     chat_request = await _request_from_store(
-        conn, conv, rows, model_config, body.overrides,
+        _get_db(request), conv, rows, model_config, body.overrides,
         continuing=False, dropped={"images": 0, "audio": 0})
     chat_request.warm_only = True
     chat_request.background = True
-    if not rows or rows[-1]["role"] != "user":
-        chat_request.thinking_prefix = None  # opens a reply; the next turn is the user's
+    chat_request.open_final_user_turn = bool(staged)
+    if staged or not rows or rows[-1]["role"] != "user":
+        chat_request.thinking_prefix = None  # opens a reply; this stops before one
     _strip_history_specials(chat_request, provider)
 
     abort_event = AbortEvent()
@@ -1075,6 +1081,42 @@ async def warm_conversation(conv_id: str, request: Request, body: ConversationWa
             return await run_warm(provider, chat_request, request_id, abort_event, started=started)
     except Exception as e:
         return map_provider_error(e, provider=provider, log_prefix="[CONV-WARM]")
+
+
+@generate_router.post(
+    "/warm",
+    summary="Warm A New Conversation",
+    response_model=CacheWarmResponse,
+    description="POST /{id}/warm for a conversation that has not been created yet: "
+                "prefills the system prompt and any staged media its first message "
+                "will carry. Persists nothing.",
+)
+async def warm_draft(request: Request, body: DraftWarmRequest):
+    try:
+        media = await db.inline_system_media(_get_db(request), body.system_media)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return await _warm(request, {
+        "id": "", "model_id": body.model_id, "system_prompt": body.system_prompt,
+        "system_media": media, "params": body.params, "messages": []}, body)
+
+
+@generate_router.post(
+    "/{conv_id}/warm",
+    summary="Warm A Conversation",
+    response_model=CacheWarmResponse,
+    description="Prefill this conversation as the next send would feed it, so the "
+                "reply starts sooner after its prompt, thinking setting or history "
+                "changed. `staged` adds media attached to a message still being "
+                "written. Always a background warm (see POST /v1/cache/warm): it "
+                "answers `skipped` unless the model is loaded and idle, and any real "
+                "request stops it and continues from what it finished. Persists nothing.",
+)
+async def warm_conversation(conv_id: str, request: Request, body: ConversationWarmRequest):
+    conv = await db.get_conversation(_get_db(request), conv_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return await _warm(request, conv, body)
 
 
 @generate_router.get(

@@ -151,6 +151,8 @@ const ROUTES = {
   // Prefill what the next send would feed, in the background. Best effort:
   // answers `skipped` when the model is not loaded or busy.
   warmConversation:  ['POST', (id) => `/v1/conversations/${id}/warm`, true],
+  // The same for a conversation the first send will create.
+  warmDraft:         ['POST', () => '/v1/conversations/warm', true],
   // Is a run going for this conversation? One small answer, no store read.
   generationStatus:  ['GET', (id) => `/v1/conversations/${id}/generate`],
   deleteMessage:     ['DELETE', (id, msgId) => `/v1/conversations/${id}/messages/${msgId}`],

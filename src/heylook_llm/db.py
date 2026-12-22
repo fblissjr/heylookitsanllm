@@ -662,6 +662,31 @@ def _write_system_media(
     return _read_system_media(conn, owner_kind, owner_id)
 
 
+async def inline_system_media(db: Store, blocks: list[dict] | None) -> list[dict]:
+    """System media of a document that is not stored yet, with every image this
+    server holds (a preset's, another conversation's) carried as its bytes."""
+    norm = normalize_system_media(blocks)
+
+    def op(conn):
+        out = []
+        for b in norm:
+            m = _SYSTEM_MEDIA_URL_RE.match(b["source"].get("url") or "")
+            if m:
+                row = conn.execute(
+                    "SELECT media_type, data FROM system_media WHERE owner_kind = ? "
+                    "AND owner_id = ? AND media_id = ? AND data IS NOT NULL LIMIT 1",
+                    (_SYSTEM_MEDIA_ROUTE_OWNERS[m.group(1)], m.group(2), m.group(3)),
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"Referenced system_media blob not found: {m.group(3)}")
+                b = {"type": "image", "source": {
+                    "type": "base64", "media_type": row[0],
+                    "data": base64.b64encode(bytes(row[1])).decode()}}
+            out.append(b)
+        return out
+    return await db.run(op, readonly=True) if norm else []
+
+
 async def get_system_media_blob(
     db: Store, owner_kind: str, owner_id: str, media_id: str
 ) -> tuple[str, bytes] | None:
