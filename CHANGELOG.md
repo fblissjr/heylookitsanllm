@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.583] - 2026-12-22
+
+Small fixes from a tour of every page, and no more mlx-vlm in the repo's probes.
+
+- **Chat list:** with a mouse, a title uses the whole row until the row is hovered or focused. The hidden rename, clone and delete buttons used to keep their space.
+- **Phone:** Loom's Fork button fills its row, and the Settings icon is larger.
+- **Models:** Load and Configure no longer touch.
+- **Perf:** CPU is sampled over a short interval. It could read zero at any time, because psutil keeps its last reading per thread and the route runs on a thread pool.
+- **`scripts/vlm_parity_probe.py`:** `--against-mlx-vlm` and its margin recorder are gone. The probe checks heylook's vision path against itself: different pictures, cached features against a cold run, several pictures. Its report fields are now `tokens` and `text`.
+- **Checked** in headless Chrome at phone and desktop size with no model loaded. The live E2E suite and a real-model run of the probe were not repeated for this version.
+
 ## [2.0.582] - 2026-12-22
 
 Chat reads a changed prompt before you press Send, so the reply no longer waits for it.

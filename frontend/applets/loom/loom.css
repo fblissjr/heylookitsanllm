@@ -1703,6 +1703,10 @@
       .loom-actionbar {
         padding: var(--space-2) var(--space-3);
       }
+      /* The bar wraps here: Fork takes the rest of its row instead of sitting
+         small at the left edge. */
+      .loom-actionbar__right { flex: 1 1 auto; }
+      .loom-fork-btn { flex: 1 1 auto; }
       .loom-footer__right,
       .loom-footer__telemetry {
         display: none;

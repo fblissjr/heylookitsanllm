@@ -75,13 +75,12 @@
       outline-offset: 2px;
       border-radius: var(--r-ctl);
     }
-    .conv-item__delete,
-    .conv-item__clone,
-    .conv-item__edit { visibility: hidden; }
     /* Row actions are icon buttons sized for the sidebar, not the composer's
-       40px: three of them fit in ~84px so the title keeps most of the row and a
-       click at the row's centre selects the conversation. The armed Del grows
-       to its "Confirm?" text while armed, as the text button did. */
+       40px: three of them fit in ~84px so a click at the row's centre selects
+       the conversation. The armed Del grows to its "Confirm?" text while armed,
+       as the text button did. With a mouse they leave the layout until the row
+       is hovered or focused, so a resting title gets the whole row; focus
+       reaches the title first, which brings them back for the keyboard. */
     .conv-item .btn--icon {
       min-width: 26px;
       min-height: 26px;
@@ -90,20 +89,11 @@
     }
     .conv-item .btn--icon svg { width: 14px; height: 14px; }
     @media (hover: hover) {
-      .conv-item:hover .conv-item__delete,
-      .conv-item:hover .conv-item__clone,
-      .conv-item:hover .conv-item__edit { visibility: visible; }
+      .conv-item:not(:hover, :focus-within) .btn--icon:not(.btn--armed) { display: none; }
     }
-    .conv-item:focus-within .conv-item__delete,
-    .conv-item:focus-within .conv-item__clone,
-    .conv-item:focus-within .conv-item__edit,
-    .conv-item .btn--armed { visibility: visible; }
     .conv-item__rename { width: 100%; }
-    /* touch has no hover: the row's actions can't be revealed, so show them. */
+    /* touch has no hover, so the row's actions always show. */
     @media (hover: none) {
-      .conv-item__delete,
-      .conv-item__clone,
-      .conv-item__edit { visibility: visible; }
       /* Three 44px buttons leave the title under half the row on a phone. */
       .conv-item__title {
         display: -webkit-box;

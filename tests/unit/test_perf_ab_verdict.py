@@ -193,67 +193,6 @@ def test_gpu_max_controls_contamination_and_is_reported():
 
 
 @pytest.mark.unit
-def test_vlm_parity_probe_margin_recorder_fires_and_aligns_to_emitted_tokens():
-    from types import SimpleNamespace
-
-    probe_path = Path(__file__).resolve().parents[2] / "scripts" / "vlm_parity_probe.py"
-    probe_spec = importlib.util.spec_from_file_location("vlm_parity_probe", probe_path)
-    probe_mod = importlib.util.module_from_spec(probe_spec)
-    probe_spec.loader.exec_module(probe_mod)
-
-    class _FakeArray:
-        def __init__(self, vals):
-            self.vals = vals
-            self.ndim = 3
-
-    class _ToyLM:
-        def __call__(self, x, **kw):
-            return SimpleNamespace(logits=_FakeArray(x))
-
-    def top1_and_margin(arr):
-        ordered = sorted(arr.vals)
-        return arr.vals.index(ordered[-1]), ordered[-1] - ordered[-2]
-
-    lm = _ToyLM()
-    calls: list[tuple[int, float]] = []
-    active = [False]
-    probe_mod.install_margin_recorder(lm, calls, active, record_fn=top1_and_margin)
-
-    # Inactive (upstream's generate_step shares the same lm): records nothing.
-    lm([1.0, 4.0, 2.0])
-    assert calls == []
-
-    # Active: recorded through Python's __call__ dispatch on type(lm); a
-    # skip_logits call is not a decision and is left out.
-    active[0] = True
-    lm([1.0, 4.0, 2.5])
-    lm([0.0, 2.0, 2.0], skip_logits=True)
-    lm([3.0, 1.0, 2.75])
-    active[0] = False
-    lm([0.0, 9.0, 1.0])
-    assert calls == [(1, pytest.approx(1.5)), (0, pytest.approx(0.25))]
-
-    # Alignment, on the three call shapes a live run produces. Each recorded
-    # call is (top-1 id, margin); the margin value encodes its own position so
-    # a shifted answer cannot pass.
-    align = probe_mod.align_margins
-    toks = [7, 8, 9]
-    gen = [(7, 0.7), (8, 0.8), (9, 0.9)]
-    prefill = [(50, 5.0), (7, 5.5)]            # the second chunk happens to predict token 0
-    # Reply ended by the token cap: the calls end with the reply.
-    assert align(prefill[:1] + gen, toks) == [0.7, 0.8, 0.9]
-    # Reply ended by a stop token: one more call than tokens. Counting back
-    # from the end would return [0.8, 0.9, <the stop's margin>].
-    assert align(prefill[:1] + gen + [(2, 0.2)], toks) == [0.7, 0.8, 0.9]
-    # Decode bypassed lm.__call__: only prefill was recorded, and its last
-    # call produced token 0. The rest is unknown, not guessed.
-    assert align([(50, 5.0), (60, 6.0), (7, 0.7)], toks) == [0.7, None, None]
-    # A prefill call that predicts token 0 by coincidence loses to the real run.
-    assert align(prefill + gen, toks) == [0.7, 0.8, 0.9]
-    assert align([], toks) == [None, None, None]
-
-
-@pytest.mark.unit
 def test_perf_ab_extended_spec_telemetry_and_sampling_overrides(monkeypatch):
     """_timed extracts drafted/rounds/accept_hist, report_text surfaces them as
     informational lines plus discloses non-default sampling without affecting

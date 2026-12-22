@@ -61,7 +61,10 @@ class SystemMetricsCollector:
 
         try:
             mem = psutil.virtual_memory()
-            cpu = psutil.cpu_percent(interval=None)  # Non-blocking, uses cached value
+            # A sampled interval, not interval=None: that form compares with the
+            # last call made on the SAME thread, and this runs on whichever pool
+            # thread is free, so it answered 0.0 or an average over an odd span.
+            cpu = psutil.cpu_percent(interval=0.1)
 
             return SystemResourceMetrics(
                 ram_used_gb=round(mem.used / (1024 ** 3), 2),

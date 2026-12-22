@@ -280,6 +280,7 @@
       min-height: var(--ctrl-h-touch);
       min-width: var(--ctrl-h-touch);
     }
+    .shell-gear-btn { font-size: 1.35rem; }
     .shell-bar__slot .chat__convs-toggle,
     .shell-bar__slot .chat__new-btn {
       min-height: var(--ctrl-h-touch);
