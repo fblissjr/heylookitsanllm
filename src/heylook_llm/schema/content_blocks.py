@@ -156,6 +156,14 @@ class ImageBlock(BaseModel):
     url: Optional[str] = Field(
         default=None, description="Image URL (when source_type='url')"
     )
+    max_tokens: Optional[int] = Field(
+        default=None, ge=16, le=16384,
+        description="Vision tokens to spend on this image, over the model's own "
+                    "default. Gemma 4 takes the largest of its steps at or below it "
+                    "(`engine.vision.supported_soft_tokens`), above or below its "
+                    "default. Other MLX models shrink a larger image to fit. gguf "
+                    "ignores it.",
+    )
 
     source: Optional[MediaSource] = Field(
         default=None,

@@ -224,6 +224,10 @@ def normalize_blocks(content) -> list[dict]:
             b["text"] = b.get("text") or ""
         elif b["type"] in ("image", "audio"):
             kind = b["type"]
+            budget = b.get("max_tokens")
+            if budget is not None and (
+                    isinstance(budget, bool) or not isinstance(budget, int) or not 16 <= budget <= 16384):
+                raise ValueError(f"{kind} 'max_tokens' must be a whole number from 16 to 16384")
             src = b.get("source")
             if not isinstance(src, dict):
                 raise ValueError(f"{kind.capitalize()} block requires a 'source' object")

@@ -123,7 +123,7 @@ def test_image_plan_route_budget_recommended_and_delimiter_backoff():
         processor=SimpleNamespace(image_processor=ip),
     )
 
-    def fake_plan_mlx(provider, sizes, *, max_tokens=None):
+    def fake_plan_mlx(provider, sizes, *, max_tokens=None, budgets=None):
         geom = image_plan._provider_vision_geometry(provider)
         assert geom["patch_align_px"] == 32
         cache = {}

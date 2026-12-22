@@ -27,6 +27,7 @@ from transformers.processing_utils import ProcessorMixin
 from transformers.tokenization_utils_base import PreTokenizedInput, TextInput
 from transformers.video_processing_utils import BaseVideoProcessor
 
+from .._primitives.image_budget import image_budget
 from .._primitives.processor import apply_chat_template as _native_apply_chat_template, load_chat_template, prepare_inputs as _native_prepare_inputs, to_mlx
 
 _SUPPORTED_SOFT_TOKENS = (70, 140, 280, 560, 1120)
@@ -143,6 +144,17 @@ def get_aspect_ratio_preserving_size(
     return target_height, target_width
 
 
+def fills_step(height, width, grid, step):
+    """Already sized for ``step``: on the patch grid, and over half its tokens.
+
+    Resizing such a picture again would stretch it to use the few tokens that
+    rounding to the grid left over.
+    """
+    if height % grid or width % grid:
+        return False
+    return step < 2 * (height // grid) * (width // grid) <= 2 * step
+
+
 class Gemma4ImageProcessor(HFBaseImageProcessor):
     """Image processor for Gemma 4.
 
@@ -230,7 +242,6 @@ class Gemma4ImageProcessor(HFBaseImageProcessor):
         pooling_kernel_size = kwargs.get(
             "pooling_kernel_size", self.pooling_kernel_size
         )
-        max_patches = max_soft_tokens * pooling_kernel_size**2
 
         images = make_flat_list_of_images(images)
 
@@ -244,9 +255,14 @@ class Gemma4ImageProcessor(HFBaseImageProcessor):
         num_soft_tokens_per_image = []
 
         for image in images:
+            # A picture's own budget wins over the request's or the model's.
+            own = image_budget(image)
+            max_patches = (own or max_soft_tokens) * pooling_kernel_size**2
+            sized = own and fills_step(
+                image.height, image.width, patch_size * pooling_kernel_size, own)
             image, input_data_format = _to_numpy_with_format(image)
 
-            if self.do_resize:
+            if self.do_resize and not sized:
                 image = self.aspect_ratio_preserving_resize(
                     image,
                     patch_size,

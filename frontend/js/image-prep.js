@@ -28,15 +28,28 @@ export const THUMB_MAX_EDGE_PX = 240;
 // iOS Safari / WebKit hard canvas pixel ceiling (4096 x 4096 = 16,777,216 px).
 const MAX_CANVAS_PIXELS = 16_777_216;
 
-// Token-budget presets shared across Chat composer and system-media staging.
-// Mirror Python's solve_aligned_size_for_budget (providers/common/vision_resize.py)
-// so client-side staging snaps directly to the model's patch grid in one pass.
-export const IMAGE_BUDGET_PRESETS = Object.freeze([
-  Object.freeze({ id: 'compact', label: 'Compact', shortLabel: '~128t', maxTokens: 128, title: 'Compact (~128 vision tokens, patch-aligned)' }),
-  Object.freeze({ id: 'balanced', label: 'Balanced', shortLabel: '~256t', maxTokens: 256, title: 'Balanced (~256 vision tokens, patch-aligned)' }),
-  Object.freeze({ id: 'high', label: 'High', shortLabel: '~512t', maxTokens: 512, title: 'High detail (~512 vision tokens, patch-aligned)' }),
-  Object.freeze({ id: 'auto', label: 'Auto', shortLabel: 'Auto', maxTokens: null, title: 'Original aspect up to 2048 px (model default)' }),
-]);
+// Token budgets the composer offers for a picture, besides Auto (the model's own
+// size). Only sizes that change something on the selected model: Gemma 4 resizes
+// every picture to fill one of its steps, so it gets the steps other than its
+// default; the others spend what the pixels cost.
+const PIXEL_BUDGETS = Object.freeze([256, 512, 1024]);
+const MIN_OFFERED_STEP = 100; // Gemma's smallest step loses the picture
+
+export function imageBudgetOptions(vision) {
+  const { supportedSoftTokens: steps, maxSoftTokens: auto } = readVisionGeometry(vision);
+  if (steps) return steps.filter((t) => t >= MIN_OFFERED_STEP && t !== auto);
+  return PIXEL_BUDGETS.filter((t) => !auto || t < auto);
+}
+
+/** The offered budget closest to one chosen on another model. */
+export function nearestImageBudget(budget, vision) {
+  if (!budget) return null;
+  const { supportedSoftTokens: steps, maxSoftTokens: auto } = readVisionGeometry(vision);
+  const off = (t) => Math.abs(Math.log(t / budget));
+  const best = [...imageBudgetOptions(vision), ...(steps && auto ? [auto] : [])]
+    .reduce((a, b) => (a === null || off(b) < off(a) ? b : a), null);
+  return best === auto ? null : best;
+}
 
 function unwrapFactInt(entry) {
   const raw = (entry && typeof entry === 'object' && 'value' in entry) ? entry.value : entry;
@@ -45,14 +58,27 @@ function unwrapFactInt(entry) {
 
 export function readVisionGeometry(vision) {
   if (!vision || typeof vision !== 'object') {
-    return { patchAlignPx: 32, minPixels: null, maxPixels: null, maxSoftTokens: null };
+    return { patchAlignPx: 32, minPixels: null, maxPixels: null, maxSoftTokens: null, supportedSoftTokens: null };
   }
   return {
     patchAlignPx: unwrapFactInt(vision.patch_align_px) ?? 32,
     minPixels: unwrapFactInt(vision.min_pixels),
     maxPixels: unwrapFactInt(vision.max_pixels),
     maxSoftTokens: unwrapFactInt(vision.max_soft_tokens),
+    supportedSoftTokens: (() => {
+      const raw = vision.supported_soft_tokens;
+      const steps = Array.isArray(raw) ? raw : raw?.value;
+      return Array.isArray(steps) && steps.length ? steps : null;
+    })(),
   };
+}
+
+// The size a stepped processor (Gemma 4) resizes a picture to: the largest on
+// the patch grid that fits the step. Staged at that size, the engine leaves it be.
+export function fillStepSize(width, height, step, align) {
+  const f = Math.sqrt((step * align * align) / (width * height));
+  const snap = (v) => Math.max(1, Math.floor((f * v) / align)) * align;
+  return [snap(width), snap(height)];
 }
 
 export function solveAlignedSizeForBudget(
@@ -225,7 +251,13 @@ export async function prepareImage(file, { budgetTokens = null, vision = null } 
     if (Number.isInteger(budgetTokens) && budgetTokens > 0) {
       explicitBudget = true;
       const geom = readVisionGeometry(vision);
-      [outW, outH] = solveAlignedSizeForBudget(w, h, { maxTokens: budgetTokens, ...geom });
+      if (geom.supportedSoftTokens) {
+        const filled = fillStepSize(w, h, budgetTokens, geom.patchAlignPx);
+        // The engine enlarges a smaller picture itself; do not upload the extra pixels.
+        if (filled[0] * filled[1] < w * h) [outW, outH] = filled;
+      } else {
+        [outW, outH] = solveAlignedSizeForBudget(w, h, { maxTokens: budgetTokens, ...geom });
+      }
       if (!forceTranscode && outW === w && outH === h) {
         return { blob: file, mediaType: file.type, width: w, height: h, sourceWidth: w, sourceHeight: h, resized: false };
       }

@@ -34,7 +34,7 @@ pre-flight. Bare ``/load`` never touches the gate.
 import logging
 import time
 
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -63,6 +63,11 @@ class ImagePlanRequest(BaseModel):
         description="Optional per-image vision token budget. When set, each planned row "
                     "adds `recommended` ([width, height], snapped to the model's patch "
                     "grid) and `recommended_tokens` verified through the loaded engine.")
+    budgets: Optional[List[Optional[Annotated[int, Field(ge=16, le=16384)]]]] = Field(
+        default=None,
+        description="The `max_tokens` each image block will carry, one per size (null for "
+                    "none): `tokens` and `target` are then what that image costs with it. "
+                    "MLX only.")
 
 
 @model_ops_router.post(
@@ -97,7 +102,8 @@ def image_plan(model_id: str, request: Request, body: ImagePlanRequest):
         try:
             return {
                 "model_id": model_id,
-                **planner.plan_unloaded(model_id, cfg_dict, body.sizes, max_tokens=body.max_tokens),
+                **planner.plan_unloaded(model_id, cfg_dict, body.sizes, max_tokens=body.max_tokens,
+                                         budgets=body.budgets),
             }
         except planner.UnloadedPlanUnavailable as e:
             raise HTTPException(status_code=409, detail=str(e))
@@ -106,7 +112,7 @@ def image_plan(model_id: str, request: Request, body: ImagePlanRequest):
     try:
         return {
             "model_id": model_id,
-            **planner.plan(provider, body.sizes, max_tokens=body.max_tokens),
+            **planner.plan(provider, body.sizes, max_tokens=body.max_tokens, budgets=body.budgets),
         }
     except InvalidGenerationRequest as e:
         raise HTTPException(status_code=400, detail=str(e))

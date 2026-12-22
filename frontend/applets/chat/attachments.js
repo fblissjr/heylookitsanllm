@@ -9,7 +9,9 @@ import {
   createThumbnailBlob,
   blobToBase64,
   MAX_EDGE_PX,
-  IMAGE_BUDGET_PRESETS,
+  imageBudgetOptions,
+  nearestImageBudget,
+  readVisionGeometry,
 } from '../../js/image-prep.js';
 import { extractDataTransferMediaFiles } from '../../js/clipboard-media.js';
 
@@ -33,7 +35,8 @@ export const ATTACH_KINDS = {
       );
       const thumbBlob = await createThumbnailBlob(blob);
       return { blob, previewUrl: URL.createObjectURL(thumbBlob), mediaType, resized, sourceBytes: f.size,
-               original: f, width, height, sourceWidth, sourceHeight };
+               original: f, width, height, sourceWidth, sourceHeight,
+               maxTokens: budgetTokens, sizedFor: sizingKey(budgetTokens, vision) };
     },
   },
   audio: {
@@ -242,6 +245,11 @@ export async function priceStagedImages(ctx) {
   const imgs = s.pendingImages;
   const id = s.modelSelect.value;
   if (!imgs?.length || !id) return;
+  const key = sizingKey(currentBudgetTokens(ctx), currentVisionGeometry(ctx));
+  if (imgs.some((i) => i.sizedFor !== key)) { // the model changed under them
+    await resizeStagedImages(ctx);
+    return;
+  }
   const sized = imgs.filter((i) => i.width > 0 && i.height > 0 && i.sourceWidth > 0);
   for (const img of imgs) {
     if (!sized.includes(img)) img.plan = { note: 'size unknown' };
@@ -259,6 +267,7 @@ export async function priceStagedImages(ctx) {
   try {
     res = await api.imagePlan(id, {
       sizes: sized.flatMap((i) => [[i.width, i.height], [i.sourceWidth, i.sourceHeight]]),
+      budgets: sized.flatMap((i) => [i.maxTokens, i.maxTokens]),
     }, { signal: ctx.signal });
   } catch (e) {
     if (!ctx.alive || s.pendingImages !== imgs || s.modelSelect.value !== id) return;
@@ -271,7 +280,8 @@ export async function priceStagedImages(ctx) {
     const staged = res.images[2 * k];
     const source = res.images[2 * k + 1];
     const t = source?.target;
-    const fits = !t || (t[0] === img.width && t[1] === img.height);
+    // Nothing to offer when the engine would spend the same tokens either way.
+    const fits = !t || source.tokens === staged?.tokens || (t[0] === img.width && t[1] === img.height);
     img.plan = {
       model: id, tokens: staged?.tokens,
       fit: fits ? null : { w: t[0], h: t[1], tokens: source.tokens },
@@ -402,21 +412,34 @@ export function currentVisionGeometry(ctx) {
     ?? null;
 }
 
+// The budget in force: the choice, or its nearest equivalent on this model.
 export function currentBudgetTokens(ctx) {
-  const id = ctx.state.imageBudget ?? 'auto';
-  return IMAGE_BUDGET_PRESETS.find((p) => p.id === id)?.maxTokens ?? null;
+  return nearestImageBudget(ctx.state.imageBudget, currentVisionGeometry(ctx));
 }
 
-async function applyImageBudget(ctx, budgetId) {
+// What a staged picture was sized for. Auto sizes the same for every model.
+function sizingKey(budget, vision) {
+  if (!budget) return 'auto';
+  const g = readVisionGeometry(vision);
+  return [budget, g.patchAlignPx, Boolean(g.supportedSoftTokens)].join(':');
+}
+
+async function applyImageBudget(ctx, budget) {
+  if (ctx.state.imageBudget === budget) return;
+  ctx.state.imageBudget = budget;
+  await resizeStagedImages(ctx);
+}
+
+async function resizeStagedImages(ctx) {
   const s = ctx.state;
-  if (s.imageBudget === budgetId) return;
-  s.imageBudget = budgetId;
   const seq = (s.imageBudgetSeq = (s.imageBudgetSeq ?? 0) + 1);
   const imgs = s.pendingImages ?? [];
   if (!imgs.length) return;
   const budgetTokens = currentBudgetTokens(ctx);
   const vision = currentVisionGeometry(ctx);
+  const sizedFor = sizingKey(budgetTokens, vision);
   for (const img of imgs) {
+    img.sizedFor = sizedFor;
     if (!img.original) continue;
     let out;
     let thumbBlob;
@@ -435,6 +458,7 @@ async function applyImageBudget(ctx, budgetId) {
       height: out.height,
       previewUrl: URL.createObjectURL(thumbBlob),
       resized: out.resized,
+      maxTokens: budgetTokens,
     });
   }
   if (!ctx.alive || s.imageBudgetSeq !== seq) return;
@@ -443,27 +467,27 @@ async function applyImageBudget(ctx, budgetId) {
 }
 
 function buildAttachBudgetPicker(ctx) {
-  const activeId = ctx.state.imageBudget ?? 'auto';
+  const active = currentBudgetTokens(ctx);
   const groupName = 'chat-image-budget';
   const items = [];
-  for (const preset of IMAGE_BUDGET_PRESETS) {
-    const inputId = `${groupName}-${preset.id}`;
+  for (const budget of [...imageBudgetOptions(currentVisionGeometry(ctx)), null]) {
+    const inputId = `${groupName}-${budget ?? 'auto'}`;
     const radio = createEl('input', {
       type: 'radio',
       id: inputId,
       name: groupName,
-      value: preset.id,
+      value: String(budget ?? 'auto'),
       class: 'sr-only attach-budget__input',
-      checked: preset.id === activeId,
+      checked: budget === active,
     });
     radio.addEventListener('change', () => {
-      if (radio.checked) applyImageBudget(ctx, preset.id);
+      if (radio.checked) applyImageBudget(ctx, budget);
     });
     const label = createEl('label', {
       for: inputId,
       class: 'attach-budget__opt',
-      title: preset.title,
-    }, [preset.shortLabel]);
+      title: budget ? `About ${budget} tokens per picture` : "The model's own size",
+    }, [budget ? `~${budget}t` : 'Auto']);
     items.push(radio, label);
   }
   return createEl('fieldset', { class: 'attach-budget' }, [
@@ -483,6 +507,7 @@ export function renderAttachStrip(ctx) {
   if (s.pendingImages?.length) {
     s.attachStrip.append(buildAttachBudgetPicker(ctx));
   }
+  s.stagedRev = (s.stagedRev ?? 0) + 1;
   // Every change to what is staged ends here: read it before the send.
   if (s.pendingImages?.length || s.pendingAudio?.length || s.pendingVideo?.length) ctx.chat.warmSoon();
 }
@@ -505,6 +530,7 @@ const encodeMediaEntry = (entry, type) => (entry.kept
   ? Promise.resolve(entry.kept)
   : blobToBase64(entry.blob).then((data) => ({
     type, source: { type: 'base64', media_type: entry.mediaType, data },
+    ...(entry.maxTokens ? { max_tokens: entry.maxTokens } : {}),
   })));
 
 export async function buildContentBlocks(text, images, audio, video = []) {

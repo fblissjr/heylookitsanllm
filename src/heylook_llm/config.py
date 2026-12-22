@@ -13,6 +13,8 @@ from typing import Annotated, Any, ClassVar, List, Literal, Optional, Union, Dic
 
 class ImageUrl(BaseModel):
     url: str
+    # This picture's own vision-token budget (ImageBlock.max_tokens).
+    max_tokens: Optional[int] = Field(default=None, ge=16, le=16384)
 
 class TextContentPart(BaseModel):
     type: Literal["text"]

@@ -36,7 +36,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .providers.base import InvalidGenerationRequest
-from .providers.common.vision_resize import solve_aligned_size_for_budget
+from .providers.common.vision_resize import (
+    apply_image_budgets,
+    size_within_budget,
+    snap_to_tier,
+    solve_aligned_size_for_budget,
+)
 
 
 class UnloadedPlanUnavailable(InvalidGenerationRequest):
@@ -77,13 +82,6 @@ def _soft_token_tiers(value: Any) -> list[int] | None:
         return None
     tiers = sorted({int(t) for t in value if isinstance(t, int) and not isinstance(t, bool) and t > 0})
     return tiers or None
-
-
-def _snap_soft_token_tier(max_tokens: int, tiers: list[int] | None) -> int | None:
-    if not tiers:
-        return None
-    capped = min(int(max_tokens), tiers[-1])
-    return max((t for t in tiers if t <= capped), default=tiers[0])
 
 
 def _provider_vision_geometry(provider: Any) -> dict[str, Any]:
@@ -176,7 +174,7 @@ def _recommend_for_budget(
     if not align:
         return None
     tiers = geom.get("supported_soft_tokens")
-    snapped_tier = _snap_soft_token_tier(max_tokens, tiers)
+    snapped_tier = snap_to_tier(max_tokens, tiers)
 
     def _priced(cw: int, ch: int) -> tuple[int, list[int] | None]:
         key = (cw, ch, snapped_tier)
@@ -268,11 +266,32 @@ def _static_vision_geometry_from_config(
     return "mlx", geom
 
 
+def _check_budgets(budgets: list | None, sizes: list) -> list[int | None]:
+    if budgets is None:
+        return [None] * len(sizes)
+    if len(budgets) != len(sizes):
+        raise InvalidGenerationRequest("give one budget (or null) per size")
+    return budgets
+
+
 def _static_grid_price(
-    w: int, h: int, geom: dict[str, int | None]
+    w: int, h: int, geom: dict[str, Any], budget: int | None = None
 ) -> tuple[int, list[int]]:
     """Estimate patch-aligned target dimensions & vision token count from static geometry."""
     align = int(geom["patch_align_px"] or 1)
+    tiers = geom.get("supported_soft_tokens")
+    if tiers:
+        # Gemma 4 resizes every picture, larger or smaller, to fill its step.
+        from .models.gemma4.processor import fills_step, get_aspect_ratio_preserving_size
+
+        step = snap_to_tier(budget, tiers) if budget else geom.get("max_soft_tokens") or max(tiers)
+        th, tw = h, w
+        if not (budget and fills_step(h, w, align, step)):
+            th, tw = get_aspect_ratio_preserving_size(h, w, align, step, 1)
+        return (tw // align) * (th // align), [tw, th]
+    if budget:
+        w, h = size_within_budget(w, h, budget, patch_align_px=align,
+                                  min_pixels=geom.get("min_pixels"))
     min_px = geom.get("min_pixels")
     max_px = geom.get("max_pixels")
     max_soft = geom.get("max_soft_tokens")
@@ -304,6 +323,7 @@ def plan_unloaded(
     sizes: list,
     *,
     max_tokens: int | None = None,
+    budgets: list | None = None,
 ) -> dict:
     """Plan image token costs for an UNLOADED vision model using static checkpoint geometry.
 
@@ -312,6 +332,7 @@ def plan_unloaded(
     cannot be read from disk (so callers can truthfully return 409).
     """
     sizes = _check(sizes)
+    budgets = _check_budgets(budgets, sizes)
     if max_tokens is not None:
         max_tokens = int(max_tokens)
         if max_tokens < 16 or max_tokens > 16384:
@@ -349,8 +370,8 @@ def plan_unloaded(
         )
 
     rows = []
-    for w, h in sizes:
-        tokens, target = _static_grid_price(w, h, geom)
+    for (w, h), budget in zip(sizes, budgets):
+        tokens, target = _static_grid_price(w, h, geom, budget)
         row: dict[str, Any] = {"size": [w, h], "tokens": tokens, "target": target}
         if max_tokens is not None:
             rw, rh = solve_aligned_size_for_budget(
@@ -378,16 +399,18 @@ def plan_unloaded(
     return out
 
 
-def plan(provider: Any, sizes: list, *, max_tokens: int | None = None) -> dict:
+def plan(provider: Any, sizes: list, *, max_tokens: int | None = None,
+         budgets: list | None = None) -> dict:
     """{engine, images: [{size, tokens, target, recommended?, recommended_tokens?}], source}."""
     sizes = _check(sizes)
+    budgets = _check_budgets(budgets, sizes)
     if max_tokens is not None:
         max_tokens = int(max_tokens)
         if max_tokens < 16 or max_tokens > 16384:
             raise InvalidGenerationRequest("max_tokens must be between 16 and 16384")
     if getattr(provider, "provider_name", "") == "gguf":
         return _plan_gguf(provider, sizes, max_tokens=max_tokens)
-    return _plan_mlx(provider, sizes, max_tokens=max_tokens)
+    return _plan_mlx(provider, sizes, max_tokens=max_tokens, budgets=budgets)
 
 
 def _extract_mlx_target(out: dict, patch: int | None) -> list[int] | None:
@@ -414,7 +437,7 @@ def _extract_mlx_target(out: dict, patch: int | None) -> list[int] | None:
     return None
 
 
-def _plan_mlx(provider, sizes, *, max_tokens: int | None = None) -> dict:
+def _plan_mlx(provider, sizes, *, max_tokens: int | None = None, budgets: list) -> dict:
     if not getattr(provider, "is_vlm", False):
         raise InvalidGenerationRequest(f"{provider.model_id} is served as text; it takes no images")
     import mlx.core as mx
@@ -442,9 +465,9 @@ def _plan_mlx(provider, sizes, *, max_tokens: int | None = None) -> dict:
             cache: dict[Any, tuple[int, list[int] | None]] = {}
 
             def price_one(
-                pw: int, ph: int, *, soft_tokens: int | None = None
+                pw: int, ph: int, *, soft_tokens: int | None = None, budget: int | None = None
             ) -> tuple[int, list[int] | None]:
-                key = (pw, ph, soft_tokens)
+                key = (pw, ph, soft_tokens, budget) if budget else (pw, ph, soft_tokens)
                 if key not in cache:
                     extra = (
                         {"max_soft_tokens": int(soft_tokens)}
@@ -453,7 +476,7 @@ def _plan_mlx(provider, sizes, *, max_tokens: int | None = None) -> dict:
                     )
                     out = vlm_prepare_inputs(
                         processor,
-                        images=[_synthetic(pw, ph)],
+                        images=apply_image_budgets([_synthetic(pw, ph)], [budget], processor),
                         prompts=prompt,
                         image_token_index=token_id,
                         **extra,
@@ -463,8 +486,8 @@ def _plan_mlx(provider, sizes, *, max_tokens: int | None = None) -> dict:
                 return cache[key]
 
             rows = []
-            for w, h in sizes:
-                tokens, target = price_one(w, h)
+            for (w, h), budget in zip(sizes, budgets):
+                tokens, target = price_one(w, h, budget=budget)
                 row: dict[str, Any] = {"size": [w, h], "tokens": tokens, "target": target}
                 if max_tokens is not None:
                     rec = _recommend_for_budget(

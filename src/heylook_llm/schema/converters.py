@@ -63,7 +63,7 @@ def _image_block_to_part(block: ImageBlock) -> Optional[Dict]:
         return None
     return {
         "type": "image_url",
-        "image_url": {"url": url},
+        "image_url": {"url": url} | ({"max_tokens": block.max_tokens} if block.max_tokens else {}),
     }
 
 

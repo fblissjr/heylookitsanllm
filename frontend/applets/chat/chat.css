@@ -631,6 +631,7 @@
       color: var(--ink);
     }
     .attach-thumb__cost { left: 2px; }
+    .attach-thumb__cost:has(+ .attach-thumb__fit) { bottom: 1.6rem; }
     /* A tap target past the glyph (DESIGN.md §7), kept off the top-right remove zone. */
     .attach-thumb__fit::after {
       content: "";

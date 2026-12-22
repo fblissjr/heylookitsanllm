@@ -314,3 +314,41 @@ def test_mlx_describe_and_image_max_tokens_all_five_native_vlms(tmp_path):
     assert (mh // 32) * (mw // 32) <= 64
 
 
+
+
+def test_a_picture_keeps_its_own_budget_beside_others():
+    from types import SimpleNamespace as NS
+
+    from PIL import Image
+
+    from heylook_llm.image_plan import _static_grid_price
+    from heylook_llm.models.gemma4.processor import Gemma4ImageProcessor
+    from heylook_llm.providers.common.vision_feature_cache import per_image_content_keys
+    from heylook_llm.providers.common.vision_resize import apply_image_budgets
+
+    def photos(n):
+        return [Image.new("RGB", (1206, 2622), (9, 9, 9)) for _ in range(n)]
+
+    # Gemma 4 fills a step per picture, over the request's own (here 280).
+    ip = Gemma4ImageProcessor(patch_size=16, pooling_kernel_size=3, max_soft_tokens=280)
+    budgets = [None, 1120, 600, 140]
+    images = apply_image_budgets(photos(4), budgets, NS(image_processor=ip))
+    _, tokens = ip.preprocess([im.convert("RGB") for im in images], max_soft_tokens=280)
+    geom = {"patch_align_px": 48, "max_soft_tokens": 280, "supported_soft_tokens": [70, 140, 280, 560, 1120]}
+    assert tokens == [_static_grid_price(1206, 2622, geom, b)[0] for b in budgets]
+    assert 1000 < tokens[1] <= 1120 and 500 < tokens[2] <= 560 and tokens[3] <= 140 < tokens[0] <= 280
+
+    # Sent at the size its step gives (1920x1080 at 140), a picture is not stretched again.
+    sized = apply_image_budgets([Image.new("RGB", (720, 384))], [140], NS(image_processor=ip))
+    assert ip.preprocess(sized)[1] == [15 * 8] == [_static_grid_price(720, 384, geom, 140)[0]]
+
+    # Same pixels, other budget: other features, so another key; no budget keeps its own.
+    keys = per_image_content_keys(images)
+    assert len(set(keys)) == 4 and keys[0] == per_image_content_keys(photos(1))[0]
+
+    # A model that spends what the pixels cost gets a smaller picture, never a larger one.
+    qwen = NS(image_processor=NS(patch_size=16, merge_size=2, min_pixels=65536))
+    full, small, already = apply_image_budgets(photos(3), [None, 512, 16384], qwen)
+    assert full.size == already.size == (1206, 2622)
+    assert small.size[0] % 32 == small.size[1] % 32 == 0
+    assert 400 < small.size[0] * small.size[1] // 1024 <= 512

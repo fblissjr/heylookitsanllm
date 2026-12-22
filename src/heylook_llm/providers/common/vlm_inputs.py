@@ -16,6 +16,8 @@ import weakref
 
 from PIL import Image
 
+from .vision_resize import apply_image_budgets
+
 
 def thinking_for_template(msg_dict: dict, template_info=None) -> dict:
     """Hand an assistant message's ``thinking`` to the chat template the way
@@ -309,6 +311,7 @@ def prepare_vlm_inputs_parallel(
         Tuple of (images, formatted_prompt, has_images, image_urls)
     """
     image_urls = []
+    budgets = []
     has_images = False
 
     # First pass: collect image URLs in exact message/part order.
@@ -318,12 +321,14 @@ def prepare_vlm_inputs_parallel(
             for part in content:
                 if part.type == 'image_url':
                     image_urls.append(part.image_url.url)
+                    budgets.append(getattr(part.image_url, "max_tokens", None))
                     has_images = True
 
     # Load all images in parallel
     if image_urls:
         try:
-            images = batch_vision_processor.load_images_parallel(image_urls)
+            images = apply_image_budgets(
+                batch_vision_processor.load_images_parallel(image_urls), budgets, processor)
         except Exception as e:  # noqa: BLE001 - any unreadable image is the client's to fix
             from ..base import InvalidGenerationRequest
             raise InvalidGenerationRequest(f"An image in this request could not be read: {e}") from e

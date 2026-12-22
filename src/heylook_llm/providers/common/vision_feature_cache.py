@@ -29,6 +29,7 @@ from typing import Any, Optional, Sequence
 
 import mlx.core as mx
 
+from heylook_llm.models._primitives.image_budget import image_budget
 from heylook_llm.models._primitives.protocol import (
     model_runtime_capabilities,
     module_compute_dtype,
@@ -95,7 +96,8 @@ def per_image_content_keys(images) -> tuple[str, ...]:
     """
     parts = []
     for im in images:
-        h = hashlib.sha256(f"{im.mode}:{im.size}:".encode())
+        # The same pixels under another budget are other features.
+        h = hashlib.sha256(f"{im.mode}:{im.size}:{image_budget(im) or ''}:".encode())
         h.update(im.tobytes())
         parts.append(h.hexdigest()[:32])
     return tuple(parts)

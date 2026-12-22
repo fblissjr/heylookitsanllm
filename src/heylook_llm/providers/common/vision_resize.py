@@ -26,6 +26,8 @@ import math
 from functools import wraps
 from typing import Any, Sequence
 
+from heylook_llm.models._primitives.image_budget import set_image_budget
+
 logger = logging.getLogger(__name__)
 
 _QWEN_HF_PROCESSOR_CLASSES = frozenset({
@@ -231,6 +233,66 @@ def solve_aligned_size_for_budget(
     return gw * align, gh * align
 
 
+def _patch_align(image_processor: Any) -> int | None:
+    patch = getattr(image_processor, "patch_size", None)
+    merge = (
+        getattr(image_processor, "merge_size", None)
+        or getattr(image_processor, "spatial_merge_size", None)
+        or getattr(image_processor, "pooling_kernel_size", None)
+        or 1
+    )
+    return patch * int(merge) if isinstance(patch, int) and patch > 0 else None
+
+
+def snap_to_tier(max_tokens: int, tiers: Any) -> int | None:
+    """The largest supported step at or below ``max_tokens`` (None: no steps)."""
+    if not isinstance(tiers, (list, tuple)):
+        return None
+    norm = sorted({t for t in tiers if isinstance(t, int) and not isinstance(t, bool) and t > 0})
+    return max((t for t in norm if t <= max_tokens), default=norm[0]) if norm else None
+
+
+def size_within_budget(
+    width: int, height: int, max_tokens: int, *, patch_align_px: int,
+    min_pixels: int | None = None, max_pixels: int | None = None,
+) -> tuple[int, int]:
+    """``(width, height)``, or the patch-aligned size to shrink it to when it
+    costs more than ``max_tokens`` on a model that sizes images by their pixels."""
+    cost = max(1, round(width / patch_align_px)) * max(1, round(height / patch_align_px))
+    if cost <= max_tokens:
+        return width, height
+    return solve_aligned_size_for_budget(
+        width, height, max_tokens=max_tokens, patch_align_px=patch_align_px,
+        min_pixels=min_pixels, max_pixels=max_pixels)
+
+
+def apply_image_budgets(images: list, budgets: Sequence[int | None], processor: Any) -> list:
+    """Give each loaded picture the token budget its content block asked for.
+
+    A processor with fixed steps (Gemma 4) resizes every picture to fill one, so
+    the step is noted on the picture for it to read. The others spend what the
+    pixels cost, so a picture over its budget is shrunk here.
+    """
+    ip = getattr(processor, "image_processor", None)
+    tiers = getattr(ip, "supported_soft_tokens", None)
+    align = _patch_align(ip)
+    out = []
+    for image, budget in zip(images, budgets, strict=True):
+        tier = snap_to_tier(budget, tiers) if budget else None
+        if budget and tier is None and align:
+            size = size_within_budget(
+                image.width, image.height, budget, patch_align_px=align,
+                min_pixels=getattr(ip, "min_pixels", None))
+            if size != image.size:
+                from PIL import Image
+
+                image = image.resize(size, Image.Resampling.LANCZOS)
+        if getattr(image, "info", None) is not None:
+            set_image_budget(image, tier)
+        out.append(image)
+    return out
+
+
 def image_budget_processor_kwargs(
     processor: Any, image_max_tokens: int | None
 ) -> dict[str, Any]:
@@ -241,13 +303,9 @@ def image_budget_processor_kwargs(
     if budget <= 0:
         return {}
     ip = getattr(processor, "image_processor", None)
-    tiers = getattr(ip, "supported_soft_tokens", None)
-    if isinstance(tiers, (list, tuple)) and tiers:
-        norm = sorted({int(t) for t in tiers if isinstance(t, int) and not isinstance(t, bool) and t > 0})
-        if norm:
-            capped = min(budget, norm[-1])
-            tier = max((t for t in norm if t <= capped), default=norm[0])
-            return {"max_soft_tokens": tier}
+    tier = snap_to_tier(budget, getattr(ip, "supported_soft_tokens", None))
+    if tier is not None:
+        return {"max_soft_tokens": tier}
     call_fn = getattr(processor, "__call__", None)
     try:
         params = inspect.signature(call_fn).parameters if callable(call_fn) else {}
@@ -259,15 +317,8 @@ def image_budget_processor_kwargs(
         getattr(ip, "min_pixels", None) is not None
         or getattr(ip, "max_pixels", None) is not None
     ):
-        ps = getattr(ip, "patch_size", None)
-        merge = (
-            getattr(ip, "merge_size", None)
-            or getattr(ip, "spatial_merge_size", None)
-            or getattr(ip, "pooling_kernel_size", None)
-            or 1
-        )
-        if isinstance(ps, int) and ps > 0:
-            align = ps * int(merge)
+        align = _patch_align(ip)
+        if align:
             floor_px = int(getattr(ip, "min_pixels", 0) or (align * align))
             return {"max_pixels": max(floor_px, budget * align * align)}
     return {}

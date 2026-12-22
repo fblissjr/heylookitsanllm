@@ -352,7 +352,10 @@ transport one. Dynamic-resolution towers consume what you give them and
 charge you in vision tokens and prefill; fixed-input towers discard the
 surplus. The lever is the pixels you send: on a Qwen-family tower the count
 scales linearly with area (about a thousand tokens per megapixel), so a cap
-on the client side is the direct control. There is no per-request budget
+on the client side is one control. The other is `max_tokens` on an image block
+(v2.0.586): what that one picture may cost. On Gemma 4 it is the only one that
+works, because the model resizes every picture to fill the same number of tokens;
+560 reads small print the default cannot. There is no per-request budget
 field — `vision_tokens` existed until v2.0.64 and was removed after it was
 measured to do nothing on Qwen-family models (mlx-vlm drops the processor
 kwarg it mapped to). Sending it is a 422 since v2.0.178 (it was silently

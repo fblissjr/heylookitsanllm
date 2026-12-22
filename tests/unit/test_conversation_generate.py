@@ -1274,9 +1274,9 @@ class TestWarm:
         client, store, provider = ctx
         provider.background_warm = True
 
-        def pic(b):
-            return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b}}
-        pics, avatar = [pic("AAAA"), pic("BBBB")], pic("CCCC")
+        def pic(b, **kw):
+            return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b}, **kw}
+        pics, avatar = [pic("AAAA", max_tokens=1120), pic("BBBB")], pic("CCCC")
         over = {"overrides": {"model": "fake-capable"}}
         params = {"enable_thinking": True, "thinking_prefix": "Plan:"}
         # The prompt's own picture reaches a new chat as a preset's stored blob.
@@ -1303,9 +1303,11 @@ class TestWarm:
         assert head == warm_head
         assert last["content"][:-1] == warm_last["content"]
         assert last["content"][-1]["text"] == "Compare them."
+        # A picture's own size setting is stored with it and reaches the engine.
+        assert [p["image_url"].get("max_tokens") for p in last["content"] if "image_url" in p][-2:] == [1120, None]
 
-        bad = await client.post(url, json={**body, "staged": [pic("not base64!")]})
-        assert bad.status_code == 400
+        for broken in (pic("not base64!"), pic("AAAA", max_tokens=5)):
+            assert (await client.post(url, json={**body, "staged": [broken]})).status_code == 400
 
     @pytest.mark.asyncio
     async def test_it_is_skipped_rather_than_loading_or_queueing(self, ctx):

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.586] - 2026-12-22
+
+The picture size picker fits the model, and works on Gemma 4.
+
+- **What was wrong:** Gemma 4 resizes every picture to fill the same number of tokens. A smaller size in the picker saved nothing and only blurred the picture, and the largest was the same as Auto.
+- **`max_tokens` on an image block:** one picture's own token budget, stored with it. Gemma 4 uses its own steps, including the two above its default. Other MLX models shrink the picture to fit. Changing one picture's size does not re-read the others.
+- **Picker:** offers only sizes that change something on the selected model, and carries the choice to the nearest size when the model changes. Pictures are sent on the model's patch grid, so they are resized once.
+- **`budgets` on `POST /v1/models/{id}/image-plan`:** the cost of images that carry a budget. The estimate for an unloaded Gemma 4 now fills the step too, as the model does.
+- **Checked** by reading random codes at several print sizes. On Gemma 4 31B, 560 read the smallest print, which Auto mostly could not, and 1120 did no better. On Qwen4 35B, Auto read it best and cost the most.
+
 ## [2.0.585] - 2026-12-22
 
 Chat reads attached pictures before you press Send.

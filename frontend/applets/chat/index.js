@@ -17,6 +17,7 @@ import {
 } from '../../js/settings.js';
 import { buildPrefixSnapshotPanel } from '../../js/model-config.js';
 import { paintPresetChip } from '../../js/preset-bar.js';
+import { readVisionGeometry } from '../../js/image-prep.js';
 import { createPromptSection } from '../../js/prompt-section.js';
 import { createDocumentWriter } from '../../js/document-writer.js';
 import { createLoadPanel } from '../../js/load-panel.js';
@@ -153,7 +154,7 @@ export default createApplet({
     s.messages = [];
     s.systemPrompt = null;
     s.systemMedia = [];
-    s.imageBudget = 'auto';
+    s.imageBudget = null; // tokens per attached picture; null = the model's own size
     s.appliedPresetIds = [];
     s.stream = null;
     s.editingId = null;
@@ -1048,7 +1049,10 @@ function buildPromptSection(ctx) {
       return 'none';
     },
     getVision: () => currentVisionGeometry(ctx),
-    getImageBudget: () => currentBudgetTokens(ctx),
+    // Prompt pictures store no budget of their own, so only a model that sizes by
+    // pixels can honour one.
+    getImageBudget: () => (readVisionGeometry(currentVisionGeometry(ctx)).supportedSoftTokens
+      ? null : currentBudgetTokens(ctx)),
     onStatus: (text, isError) => showStatus(ctx, text, isError),
     onEdit: () => s.presetBar.updateProvenance(),
     label: 'System prompt for this conversation',

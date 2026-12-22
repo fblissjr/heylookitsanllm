@@ -304,7 +304,7 @@ Off keeps the stored level. A verbatim template with no switch keeps a text box 
 suggestions (`#set-reasoning_effort`). `changes_prefix` adds the note that changing it
 mid-conversation re-processes the conversation.
 
-**Image plan** (v2.0.101, plan W4; budget solver v2.0.348; unload-safe static geometry v2.0.528) `POST /v1/models/{id}/image-plan` `{sizes:[[w,h],...], max_tokens?}`
+**Image plan** (v2.0.101, plan W4; budget solver v2.0.348; unload-safe static geometry v2.0.528) `POST /v1/models/{id}/image-plan` `{sizes:[[w,h],...], max_tokens?, budgets?}`
 (1-16 sizes; optional `max_tokens` 16..16384) → `{model_id, engine, images:[{size, tokens, target, recommended?, recommended_tokens?}], max_tokens?, estimated?, source}`: what an image
 of each size adds to the prompt, and the size the engine resizes it to where it says
 (`target` is null on resident llama.cpp; on MLX includes Qwen grids, Gemma 4 `image_position_ids`, and 4-D pixel tensors). When `max_tokens` is provided, each row also computes a patch-aligned, aspect-preserving `recommended` size using `engine.vision` geometry and verifies `recommended_tokens` through the loaded engine (backing off once if wrapper delimiter tokens push it past `max_tokens`). When resident, derived from the engine itself: the loaded MLX model's own
@@ -315,5 +315,15 @@ family. v3 chat calls it at staging, after a model switch and after each
 residency refresh, for each staged image's size and its original's size: the
 thumbnail shows the staged cost, "Fit" resizes the original to the
 planned `target` (a model that reports none gets no Fit), and the composer's
-patch-aligned token-budget picker (`~128t` / `~256t` / `~512t` / `Auto`, v2.0.348)
-resizes staged images from their original in one pass to the active model's patch grid.
+patch-aligned token-budget picker resizes staged images from their original in one
+pass to the active model's patch grid. Since v2.0.586 the picker offers only sizes that
+change something on the selected model (`imageBudgetOptions`), and sends the choice as
+the image block's `max_tokens`; `budgets` (one per size, or null) prices images that carry one.
+
+**Per-image budget** (v2.0.586): an `image` block takes `max_tokens` (16..16384), on
+`/v1/messages`, `/v1/cache/warm` and conversation messages, where it is stored with the
+picture. It is per picture so that a new picture's size never re-reads the earlier ones.
+Gemma 4 resizes every picture, larger or smaller, to fill one step
+(`engine.vision.supported_soft_tokens`), so there the budget picks the step, above or below
+the default; a picture already on the patch grid at that step is left as it is. Other MLX
+models shrink a picture that costs more. gguf ignores it. `system_media` stores none.

@@ -406,7 +406,8 @@ def _wire_content(blocks: list[dict], caps: list[str], dropped: dict,
                 url = src.get("url")
             else:
                 url = f"data:{src.get('media_type')};base64,{src.get('data')}"
-            parts.append({"type": "image_url", "image_url": {"url": url}})
+            budget = {"max_tokens": b["max_tokens"]} if b.get("max_tokens") else {}
+            parts.append({"type": "image_url", "image_url": {"url": url, **budget}})
         elif btype == "audio":
             if _MEDIA_CAPS["audio"] not in caps:
                 dropped["audio"] += 1

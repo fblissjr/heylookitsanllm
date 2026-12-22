@@ -22,6 +22,9 @@ import {
 import {
   readVisionGeometry,
   solveAlignedSizeForBudget,
+  fillStepSize,
+  imageBudgetOptions,
+  nearestImageBudget,
 } from '../../frontend/js/image-prep.js';
 
 test('diffPreset and planImport classify new, changed, and unchanged presets', () => {
@@ -212,6 +215,25 @@ test('solveAlignedSizeForBudget matches Python patch-grid solver', () => {
   const gemma4 = readVisionGeometry({ patch_align_px: 48, max_soft_tokens: 280 });
   const g = solveAlignedSizeForBudget(1024, 1024, { maxTokens: 512, ...gemma4 });
   assert.ok(g[0] % 48 === 0 && g[1] % 48 === 0 && (g[0] / 48) * (g[1] / 48) <= 280);
+});
+
+test('the picture sizes offered are the ones that change something on the model', () => {
+  const gemma = { patch_align_px: 48, max_soft_tokens: { value: 280 }, supported_soft_tokens: { value: [70, 140, 280, 560, 1120] } };
+  const qwen = { patch_align_px: 32, max_pixels: 16777216 };
+  assert.deepEqual(imageBudgetOptions(gemma), [140, 560, 1120]);
+  assert.deepEqual(imageBudgetOptions(qwen), [256, 512, 1024]);
+  // A choice carries to the nearest size on another model; Gemma's default is Auto.
+  assert.deepEqual([null, 256, 512, 1024].map((b) => nearestImageBudget(b, gemma)), [null, null, 560, 1120]);
+  assert.deepEqual([140, 560, 1120].map((b) => nearestImageBudget(b, qwen)), [256, 512, 1024]);
+
+  // On the grid and over half the step, which the engine leaves as it is (fills_step).
+  for (const [w, h] of [[4032, 3024], [1206, 2622], [1920, 1080], [1024, 1024], [3000, 700], [2048, 1365]]) {
+    for (const step of [140, 280, 560, 1120]) {
+      const size = fillStepSize(w, h, step, 48);
+      const tokens = (size[0] * size[1]) / (48 * 48);
+      assert.ok(Number.isInteger(tokens) && tokens <= step && tokens > step / 2, `${w}x${h} at ${step}`);
+    }
+  }
 });
 
 test('runPresetAssist preserves prompt_mode, composition, tags, system_media, and external_key', async () => {

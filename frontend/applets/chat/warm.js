@@ -53,14 +53,12 @@ async function warmNow(ctx) {
   const id = s.activeId;
   const model = s.modelSelect.value;
   const lists = [s.pendingImages, s.pendingAudio, s.pendingVideo ?? []];
-  const before = lists.flat().map((e) => e.blob);
-  if (!id && !before.length && !s.systemPrompt && !s.systemMedia?.length) return;
+  const rev = s.stagedRev;
+  if (!id && !lists.flat().length && !s.systemPrompt && !s.systemMedia?.length) return;
   try {
     const staged = await buildContentBlocks('', ...lists);
     // Sent, switched or restaged while encoding: whatever did that warms again.
-    const now = [s.pendingImages, s.pendingAudio, s.pendingVideo ?? []].flat().map((e) => e.blob);
-    if (!idle(ctx) || s.activeId !== id || s.modelSelect.value !== model
-        || now.length !== before.length || now.some((b, i) => b !== before[i])) return;
+    if (!idle(ctx) || s.activeId !== id || s.modelSelect.value !== model || s.stagedRev !== rev) return;
     const body = { staged, overrides: { model, ...s.settingsBag.samplerParams(ctx.chat.currentModel()) } };
     await (id ? api.warmConversation(id, body) : api.warmDraft({ ...draftConversation(ctx), ...body }));
   } catch { /* the next send reads it instead */ }

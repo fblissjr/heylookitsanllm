@@ -1962,6 +1962,7 @@ class LlamaServerProvider(BaseProvider):
                     url = img_obj.get("url") if isinstance(img_obj, dict) else None
                     if not isinstance(url, str):
                         continue
+                    img_obj.pop("max_tokens", None)  # llama-server has no per-image budget
                     if url.startswith(("http://", "https://")):
                         from ..utils import inline_remote_media_data_url
 

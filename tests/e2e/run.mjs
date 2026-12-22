@@ -1712,13 +1712,20 @@ async function main() {
             inp.files = dt.files;
             inp.dispatchEvent(new Event('change', { bubbles: true }));
           }, PNG_1PX);
-          await page.waitFor(() => Boolean(document.querySelector('.attach-budget input[value="compact"]')),
+          await page.waitFor(() => document.querySelectorAll('.attach-budget input').length > 1,
             'composer image budget picker');
-          await page.js(() => {
-            document.querySelector('label[for="chat-image-budget-compact"]')?.click();
+          // The offered sizes are the model's; the largest one must reach the engine as a cost.
+          const budget = await page.js(() => {
+            const pick = [...document.querySelectorAll('.attach-budget input')].filter((i) => i.value !== 'auto').pop();
+            document.querySelector(`label[for="${pick.id}"]`).click();
+            return Number(pick.value);
           });
-          await page.waitFor(() => Boolean(document.querySelector('.attach-budget input[value="compact"]')?.checked),
-            'compact image budget selected');
+          await page.waitFor((v) => Boolean(document.querySelector(`.attach-budget input[value="${v}"]`)?.checked),
+            'image budget selected', { args: [budget] });
+          const priced = await api('POST', `/v1/models/${encodeURIComponent(MODEL)}/image-plan`, {
+            sizes: [[4032, 3024], [4032, 3024]], budgets: [null, budget] });
+          assert(priced.images[0].tokens !== priced.images[1].tokens,
+            `a ~${budget}t picture costs what Auto does: ${JSON.stringify(priced.images)}`);
           await page.js(() => document.querySelector('.chat__attach .attach-thumb__remove')?.click());
           await page.waitFor(() => document.querySelectorAll('.chat__attach .attach-thumb').length === 0,
             'cleared staged test image');
