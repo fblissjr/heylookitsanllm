@@ -428,7 +428,7 @@ def test_qsa_export_import_snapshot_roundtrip(tmp_path):
 @pytest.mark.unit
 def test_b1_runner_end_to_end_with_qsa_hybrid_cache():
     mx, ArraysCache, _, _, QSAKVCache, _, _ = _import_qsa()
-    from heylook_llm.providers.common import b1_runner
+    from heylook_llm.providers.common import b1_runner, prompt_pass
 
     vocab_size = 32
     seen_prefill_offsets: list[tuple[int, int]] = []
@@ -539,7 +539,7 @@ def test_b1_runner_end_to_end_with_qsa_hybrid_cache():
     assert len(chunks2) == 2
     # Warm hit: first forward starts at cached offset (7 or 8), not 0.
     assert seen_prefill_offsets[0][0] >= 7
-    store = b1_runner.get_or_create_b1_cache(apc)
+    store = prompt_pass.get_or_create_b1_cache(apc)
     assert store is not None and store.hits >= 1
 
     # Verify restored QSAKVCache in the store has exact index_keys & index_position_ids

@@ -3,7 +3,7 @@
 ## Which check for which change
 
 - Templates, parsers, stop tokens, vision: `tests/eval/run.py` (unit tests cannot certify these).
-- Cache, KV, or position changes: `scripts/chain_probe.py` per model class.
+- Cache, KV, or position changes: `scripts/chain_probe.py` per model class; prompt path, image or sampler changes also `scripts/media_matrix.py`.
 - Speed or memory claims: `scripts/perf_ab.py` (arms by git rev or config; contaminated runs get no verdict).
 - MLX vision path: `scripts/vlm_parity_probe.py`.
 - Frontend: `tests/e2e/run.mjs` (plus a new check for new behavior).

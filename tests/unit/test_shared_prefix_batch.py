@@ -500,7 +500,13 @@ def test_branch_runner_seeded_parity_early_eos_compaction_and_warm_cache():
             logits = mx.sin(base + bias) * 3.0
             return SimpleNamespace(logits=logits)
 
-    model = SimpleNamespace(language_model=_ToyLM(32), config=SimpleNamespace(vocab_size=32, eos_token_id=31))
+    model = SimpleNamespace(
+        language_model=_ToyLM(32),
+        config=SimpleNamespace(vocab_size=32, eos_token_id=31),
+        get_input_embeddings=lambda ids, *_a, **_k: SimpleNamespace(
+            to_dict=lambda: {"inputs_embeds": mx.zeros((*ids.shape, 4))}
+        ),
+    )
     processor = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=31))
     apc = PrefixCacheStore(memory_max_bytes=1 << 24, max_entries=8)
     prompt = mx.array([[1, 2, 3, 4]], dtype=mx.int32)

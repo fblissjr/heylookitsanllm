@@ -35,7 +35,7 @@ from heylook_llm.models.registry import (
     canonical_native_model_type,
     resolve_loader_backend,
 )
-from heylook_llm.providers.common.b1_runner import _plan_chunk_stops
+from heylook_llm.providers.common.prompt_pass import _plan_chunk_stops
 from heylook_llm.providers.common.dflash_runtime import (
     DFlashPrefiller,
     DFlashSession,

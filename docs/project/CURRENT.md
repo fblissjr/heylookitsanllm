@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-22, v2.0.579, `main`.
+Last updated: 2026-12-22, v2.0.580, `main`.
 
 Session-start dashboard: active multi-day mini-projects, live caveats, and recent verification. Rules live in `AGENTS.md` and `docs/rules/`, small items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), release history in `CHANGELOG.md`, and the 2026-12-20 research/plans index in [2026-12-20_research_and_plans_index.md](./2026-12-20_research_and_plans_index.md).
 

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.580] - 2026-12-22
+
+Chat and Loom forks run a prompt through the same code, and replies without a drafter decode faster with the same tokens.
+
+- **One prompt path (`prompt_pass.py`):** prefix lookup, images, chunking, snapshots and progress moved out of `b1_runner.py` into `PromptPass`, which `branch_runner.py` now uses in place of its own copy. `mlx_strategies.py` prepares the prompt once for both (`_prepare_prompt`). After a fork, swapping, removing or adding a picture now reuses the same history as after a chat; before, it re-ran the whole prompt. Forks also report prefill progress, keep a stopped prefill, and store the next turn's checkpoint.
+- **Look-ahead decode (`b1_runner.py`):** the next step launches before the last token is read. Covers greedy and seeded sampling, penalties, thinking budgets and the loop guard. XTC in a reply that can think, layer contrast, recurrent caches (Qwen) and drafted replies keep the old order. `HEYLOOK_LOOKAHEAD=0` turns it off.
+- **Penalties:** the undrafted loop hands them the reply's tokens instead of rebuilding an array of the whole context on every token.
+- **`scripts/media_matrix.py`:** image cases and samplers on a real model. Runs: Gemma 4 31B (images, samplers), Gemma 4 26B (images, samplers), Muse Glimmer 30B (samplers), Qwen 3.8 27B and Qwen 4 35B (images). Reuse after a fork matched reuse after a chat on every image run, and look-ahead changed no text on any sampler run. Qwen 4 words some answers differently after any reuse, chat's included.
+- **Tests (`test_prefix_scoped_media_cache.py`):** a fork leaves what chat would leave; look-ahead decodes the same tokens (greedy, seeded, penalties, stop token, forced token).
+- **Removed:** the `b1_runner` line in `mlx_profile.py`'s bindings, which called a function that no longer exists.
+
 ## [2.0.579] - 2026-12-22
 
 gguf: a crash is reported as an error, clearing the cache really clears it, and a stopped reply keeps its counts. Checked with unit tests and against the llama.cpp source, not on a live gguf model.

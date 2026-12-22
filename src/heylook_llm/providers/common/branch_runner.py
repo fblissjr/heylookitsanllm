@@ -5,8 +5,8 @@ Prefills the shared prompt once at ``B = 1`` (reusing ``PrefixCacheStore`` and
 and decodes lockstep ``(B_active, 1)`` steps with per-arm samplers, penalties,
 detokenizers, budgets, PRNG streams, and active-row compaction on early EOS.
 
-``b1_runner.py`` stays completely untouched so single-stream ``B = 1`` latency
-cannot regress.
+The prompt itself runs through the same ``PromptPass`` as chat; only the decode
+loop is this module's own.
 """
 
 from __future__ import annotations
@@ -20,26 +20,16 @@ from typing import Any, Callable, Generator, Iterable, Optional, Sequence
 import mlx.core as mx
 
 from heylook_llm.models._primitives.caches import (
-    ensure_buffered_rotating_caches,
     fork_cache,
-    min_rotating_window as _min_rotating_window,
     select_cache_rows,
 )
-from heylook_llm.models._primitives.protocol import model_runtime_capabilities
 from heylook_llm.samplers import GLOBAL_SAMPLER_FLOOR
 
 from ..base import CacheReport, InvalidGenerationRequest, SamplingReport
 from .b1_runner import (
-    _DEFAULT_PREFILL_STEP_SIZE,
     _apply_forced_budget_check,
-    _chunk_policy_accepts_span_safe,
     _collect_stop_tokens,
-    _extract_rope_deltas,
     _generation_stream,
-    _make_model_cache,
-    _plan_chunk_stops,
-    _rope_deltas_for_prefix,
-    _slice_prompt_kwargs,
 )
 from .fast_sampling import (
     RequestRNG,
@@ -50,7 +40,8 @@ from .fast_sampling import (
     build_xtc_protected_mask,
     fused_topk_logprobs,
 )
-from .prefix_cache import PrefixCacheStore, cache_has_recurrent, cache_layout_supported
+from .prefix_cache import cache_layout_supported
+from .prompt_pass import PromptPass
 from .samplers import (
     DEFAULT_REPETITION_CONTEXT_SIZE,
     apply_presence_penalty_batch,
@@ -437,7 +428,6 @@ def generate_branches(
 ) -> Generator[BranchGenerationChunk, None, None]:
     """Run ``B = 2..8`` arms sharing one ``B = 1`` prefill with active-row compaction."""
     from . import thinking_phase as _thinking_phase
-    from . import vlm_engine as _ve
 
     b_count = len(arms)
     if b_count < MIN_BRANCH_BATCH or b_count > MAX_BRANCH_BATCH:
@@ -445,8 +435,7 @@ def generate_branches(
             f"generate_branches requires {MIN_BRANCH_BATCH}..{MAX_BRANCH_BATCH} arms, got {b_count}."
         )
 
-    prompt_list = [int(t) for t in input_ids.squeeze(0).tolist()]
-    n = len(prompt_list)
+    n = int(input_ids.size)
     if context_length and n > context_length:
         raise InvalidGenerationRequest(
             f"Prompt is {n} tokens; {model_id or 'this model'} has a context of {context_length} tokens."
@@ -461,18 +450,18 @@ def generate_branches(
         mx.reset_peak_memory()
     started = time.perf_counter()
 
-    data = {
-        k: v
-        for k, v in raw_inputs.items()
-        if k not in ("input_ids", "pixel_values", "attention_mask")
-    }
-    b1_cache = (
-        apc_manager
-        if (isinstance(apc_manager, PrefixCacheStore) and cache_prompt is not False)
-        else None
-    )
-    has_media = any(
-        raw_inputs.get(k) is not None for k in ("pixel_values", "pixel_values_videos")
+    prompt = PromptPass(
+        model=model,
+        processor=processor,
+        apc_manager=apc_manager,
+        input_ids=input_ids,
+        raw_inputs=raw_inputs,
+        embed_extras=embed_extras,
+        shared_prefixes=shared_prefixes,
+        cache_prompt=cache_prompt,
+        prefill_step_size=prefill_step_size,
+        buffer_size=64,
+        abort_event=abort_event,
     )
     use_xtc = any(
         a.xtc_probability > 0.0 and a.xtc_threshold <= 0.5 for a in arms
@@ -510,237 +499,41 @@ def generate_branches(
             )
         )
 
-    prompt_cache: list[Any] | None = None
-    first_logits: mx.array | None = None
-    cache_rep: CacheReport | None = None
-    prompt_tps = 0.0
-
     with mx.stream(_generation_stream()):
-        cached = 0
-        restored_rd = None
-        cold = _ve.apc_is_empty(apc_manager) if b1_cache is not None else False
-        media_ids = _ve.multimodal_token_ids(model, processor)
-        salt_plan = None
-        boundaries = sorted({len(p) for p in shared_prefixes if 0 < len(p) < n})
-        if b1_cache is not None:
-            per_image_keys = tuple((embed_extras or {}).get("_per_image_keys") or ())
-            per_video_keys = tuple((embed_extras or {}).get("_per_video_keys") or ())
-            salt_plan = _ve.build_prefix_media_salt(
-                prompt_list,
-                raw_inputs,
-                model,
-                processor,
-                media_ids=media_ids,
-                per_image_keys=per_image_keys,
-                per_video_keys=per_video_keys,
-            )
-            min_reuse = int(getattr(apc_manager, "exact_cache_min_tokens", 0) or 0)
-            suffix_is_text = (
-                (lambda m: not any(t in media_ids for t in prompt_list[m:]))
-                if media_ids
-                else None
-            )
-            lookup_res = b1_cache.lookup_full(
-                prompt_list,
-                extra_hash=salt_plan.full_salt,
-                extra_hash_fn=salt_plan if salt_plan.allows_media_suffix else None,
-                min_prefix_tokens=max(0, min_reuse - 1),
-                suffix_is_text_only=(
-                    None if salt_plan.allows_media_suffix else suffix_is_text
-                ),
-                boundary_is_valid=(
-                    salt_plan.is_valid_boundary if salt_plan.spans else None
-                ),
-                use_buffered_rotating=False,
-                buffer_size=64,
-            )
-            if lookup_res.layers is not None and lookup_res.matched_tokens > 0:
-                prompt_cache = lookup_res.layers
-                cached = int(lookup_res.matched_tokens)
-                restored_rd = lookup_res.rope_deltas
-        if prompt_cache is None:
-            prompt_cache = _make_model_cache(lm)
-            if hasattr(lm, "_rope_deltas"):
-                lm._rope_deltas = None
-        elif hasattr(lm, "_rope_deltas"):
-            lm._rope_deltas = restored_rd
-        if not cache_layout_supported(prompt_cache):
+        prompt.plan_media()
+        prompt.restore()
+        cached = prompt.cached
+        if not cache_layout_supported(prompt.cache):
             raise InvalidGenerationRequest(
                 f"Model '{model_id or 'unknown'}' cache layout does not support shared-prefix branching."
             )
-        ensure_buffered_rotating_caches(prompt_cache, 64)
-        has_recurrent = cache_has_recurrent(prompt_cache)
-
-        suffix_ids = input_ids[:, cached:]
-        rem_len = n - cached
-        gen_kwargs: dict[str, Any] = dict(data)
-        rem_kwargs: dict[str, Any] = _slice_prompt_kwargs(data, full_len=n, start=cached)
-        suffix_embeds: Optional[mx.array] = None
-        vision_cached_images: Optional[int] = None
-        vision_total_images: Optional[int] = None
-        vision_feature_hits: Optional[int] = None
-        vision_prefix_skipped: Optional[int] = None
-
-        supports_qwen_suffix = model_runtime_capabilities(lm).supports_mrope_suffix_embed
-        if (
-            cached > 0
-            and not has_media
-            and not data
-            and not embed_extras
-            and supports_qwen_suffix
-            and getattr(getattr(lm, "model", None), "embed_tokens", None) is not None
-        ):
-            suffix_embeds = lm.model.embed_tokens(suffix_ids)
-            rd = (
-                restored_rd
-                if restored_rd is not None
-                else mx.zeros((1, 1), dtype=input_ids.dtype)
-            )
-            rem_kwargs = {"rope_deltas": rd}
-            gen_kwargs = {"rope_deltas": rd}
-        elif has_media and hasattr(model, "get_input_embeddings"):
-            clean_extras = {
-                k: v
-                for k, v in (embed_extras or {}).items()
-                if k not in ("_image_key", "_per_image_keys", "_per_video_keys")
-            }
-            embed = model.get_input_embeddings(
-                input_ids,
-                raw_inputs.get("pixel_values"),
-                mask=raw_inputs.get("attention_mask"),
-                **data,
-                **clean_extras,
-            )
-            gen_kwargs = {
-                **data,
-                **{k: v for k, v in embed.to_dict().items() if v is not None},
-            }
-            full_embeds = gen_kwargs.pop("inputs_embeds", None)
-            if full_embeds is None:
-                raise ValueError("get_input_embeddings did not produce inputs_embeds")
-            suffix_embeds = full_embeds[:, cached:, :]
-            rem_kwargs = _slice_prompt_kwargs(gen_kwargs, full_len=n, start=cached)
-
-        if restored_rd is not None:
-            gen_kwargs.setdefault("rope_deltas", restored_rd)
-            rem_kwargs.setdefault("rope_deltas", restored_rd)
-
-        chunk_policy = getattr(lm, "chunked_prefill_policy", None)
-        allow_chunk = True
-        if callable(chunk_policy):
-            policy_extra: dict[str, Any] = {}
-            if _chunk_policy_accepts_span_safe(chunk_policy):
-                policy_extra["span_safe_chunking"] = bool(media_ids)
-            allow_chunk = bool(
-                chunk_policy(
-                    input_ids=suffix_ids,
-                    inputs_embeds=suffix_embeds,
-                    prompt_cache=prompt_cache,
-                    draft_model=None,
-                    draft_kind=None,
-                    prefill_kwargs=dict(rem_kwargs),
-                    **policy_extra,
-                )
-            )
-        step_size = (prefill_step_size or _DEFAULT_PREFILL_STEP_SIZE) if allow_chunk else None
-        chunk_stops, _snap_stops = _plan_chunk_stops(
-            cached=cached,
-            total_len=n,
-            step_size=step_size,
-            boundaries=boundaries,
-            adjust_fn=None,
-            has_recurrent=has_recurrent,
-            apc_manager=apc_manager,
-            salt_plan=salt_plan,
-            min_rotating_window=_min_rotating_window(prompt_cache),
-            trimmable_at_end=(not has_recurrent),
-        )
-
-        pos = cached
-        for stop_pos in chunk_stops:
-            if abort_event is not None and abort_event.is_set():
-                return
-            rel_start = pos - cached
-            rel_end = stop_pos - cached
-            step_kw = _slice_prompt_kwargs(
-                rem_kwargs, full_len=rem_len, start=rel_start, stop=rel_end
-            )
-            call_kw = dict(step_kw)
-            if suffix_embeds is not None:
-                call_kw["inputs_embeds"] = suffix_embeds[:, rel_start:rel_end]
-            lm(suffix_ids[:, rel_start:rel_end], cache=prompt_cache, logits_to_keep=1, **call_kw)
-            mx.async_eval([c.state for c in prompt_cache])
-            pos = stop_pos
-
-        final_rel = pos - cached
-        tail_len = n - pos
-        final_kw = _slice_prompt_kwargs(rem_kwargs, full_len=rem_len, start=final_rel)
-        final_ids = suffix_ids[:, final_rel:]
-        final_embeds = suffix_embeds[:, final_rel:] if suffix_embeds is not None else None
-
-        if has_recurrent and b1_cache is not None and tail_len >= 2:
-            pre_kw = _slice_prompt_kwargs(final_kw, full_len=tail_len, start=0, stop=tail_len - 1)
-            if final_embeds is not None:
-                pre_kw["inputs_embeds"] = final_embeds[:, :-1]
-            lm(final_ids[:, :-1], cache=prompt_cache, logits_to_keep=1, **pre_kw)
-            mx.eval([c.state for c in prompt_cache])
-            b1_cache.store(
-                prompt_list[: n - 1],
-                prompt_cache,
-                extra_hash=salt_plan.salt_for_len(n - 1) if salt_plan is not None else 0,
-                trim_tail=0,
-                rope_deltas=_rope_deltas_for_prefix(lm, gen_kwargs, n - 1, n),
-            )
-            last_kw = _slice_prompt_kwargs(
-                final_kw, full_len=tail_len, start=tail_len - 1, stop=tail_len
-            )
-            if final_embeds is not None:
-                last_kw["inputs_embeds"] = final_embeds[:, -1:]
-            prefill_out = lm(final_ids[:, -1:], cache=prompt_cache, logits_to_keep=1, **last_kw)
-        else:
-            call_kw = dict(final_kw)
-            if final_embeds is not None:
-                call_kw["inputs_embeds"] = final_embeds
-            prefill_out = lm(final_ids, cache=prompt_cache, logits_to_keep=1, **call_kw)
-
+        prefill_out = prompt.prefill()
+        if prefill_out is None:  # stopped: keep what the prefill finished
+            prompt.store_partial()
+            prompt.touch_boundaries()
+            if prompt.store is not None:
+                prompt.store.compact_pending()
+            return
+        rope_deltas = prompt.rope_deltas
         logits_raw = prefill_out.logits if hasattr(prefill_out, "logits") else prefill_out
-        if logits_raw.ndim == 3:
-            first_logits = logits_raw[:, -1, :]
-        else:
-            first_logits = logits_raw
-        rope_deltas = _extract_rope_deltas(lm, gen_kwargs)
-        mx.eval(first_logits, [c.state for c in prompt_cache])
-
-        if b1_cache is not None and n >= 1:
-            b1_cache.store(
-                prompt_list,
-                prompt_cache,
-                extra_hash=salt_plan.full_salt if salt_plan is not None else 0,
-                trim_tail=0,
-                rope_deltas=rope_deltas,
-            )
-            b1_cache.compact_pending()
+        first_logits = logits_raw[:, -1, :] if logits_raw.ndim == 3 else logits_raw
+        mx.eval(first_logits, [c.state for c in prompt.cache])
+        prompt.store_prompt()
+        prompt.touch_boundaries()
+        if prompt.store is not None:
+            prompt.store.compact_pending()
+        prompt.finish()
 
         prefill_elapsed = max(time.perf_counter() - started, 1e-6)
         prompt_tps = (n - cached) / prefill_elapsed if (n - cached) > 0 else 0.0
-        cache_rep = _ve.cache_report(
-            n,
-            cached,
-            cold=cold,
-            has_media=has_media,
-            memory=None,
-            vision_cached_images=vision_cached_images,
-            vision_total_images=vision_total_images,
-            vision_feature_hits=vision_feature_hits,
-            vision_prefix_skipped=vision_prefix_skipped,
-        )
+        cache_rep = prompt.report()
 
         # Fork B=1 cache into B active rows and drop donor references.
         use_shared_prefix = (
             True if shared_prefix_attention is None else bool(shared_prefix_attention)
         )
         prompt_cache = fork_cache(
-            prompt_cache,
+            prompt.cache,
             b_count,
             consume_donor=True,
             shared_prefix=use_shared_prefix,

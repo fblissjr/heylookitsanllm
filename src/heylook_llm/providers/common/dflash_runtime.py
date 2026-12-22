@@ -387,6 +387,13 @@ class DFlashPrefiller:
             return
         _ingest_dflash_context(self.draft, self.draft_cache, captured_layers)
 
+    def chunk_kwargs(self) -> dict[str, Any]:
+        return {"capture_layer_ids": list(self.target_layer_ids)}
+
+    def feed_output(self, chunk_ids: mx.array, out: Any) -> None:
+        del chunk_ids
+        self.feed_chunk(getattr(out, "hidden_states", None))
+
     def eval_extras(self) -> list[Any]:
         return [c.state for c in self.draft_cache if c.state is not None]
 

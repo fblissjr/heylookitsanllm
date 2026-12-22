@@ -122,7 +122,7 @@ def test_runtime_capabilities_and_identity_helpers():
 @pytest.mark.unit
 def test_b1_runner_layout_probe_does_not_mutate_lm_and_detects_span_safe():
     require_metal()
-    from heylook_llm.providers.common import b1_runner
+    from heylook_llm.providers.common import b1_runner, prompt_pass
 
     class _FakeCache:
         def supports_prefix_snapshot(self) -> bool:
@@ -140,13 +140,13 @@ def test_b1_runner_layout_probe_does_not_mutate_lm_and_detects_span_safe():
 
     lm = _FakeLM()
     model = SimpleNamespace(language_model=lm)
-    assert b1_runner.model_prefix_cache_supported(model) is True
-    assert b1_runner.model_has_recurrent_cache(model) is False
+    assert prompt_pass.model_prefix_cache_supported(model) is True
+    assert prompt_pass.model_has_recurrent_cache(model) is False
     assert not hasattr(lm, "_heylook_b1_layout_ok")
     assert not hasattr(lm, "_heylook_b1_has_recurrent")
-    assert b1_runner._chunk_policy_accepts_span_safe(lm.chunked_prefill_policy) is True
-    assert b1_runner._chunk_policy_accepts_span_safe(lambda **kw: True) is True
-    assert b1_runner._chunk_policy_accepts_span_safe(lambda prefill_kwargs=None: True) is False
+    assert prompt_pass._chunk_policy_accepts_span_safe(lm.chunked_prefill_policy) is True
+    assert prompt_pass._chunk_policy_accepts_span_safe(lambda **kw: True) is True
+    assert prompt_pass._chunk_policy_accepts_span_safe(lambda prefill_kwargs=None: True) is False
 
 
 @pytest.mark.unit
@@ -161,7 +161,11 @@ def test_prefix_cache_native_protocol():
         QuantizedKVCache,
         RotatingKVCache,
     )
-    from heylook_llm.providers.common import b1_runner, prefix_cache
+    from heylook_llm.models._primitives.caches import (
+        ensure_buffered_rotating_caches,
+        uniform_cache_offset,
+    )
+    from heylook_llm.providers.common import prefix_cache, prompt_pass
 
     kv = KVCache()
     qkv = QuantizedKVCache()
@@ -205,11 +209,11 @@ def test_prefix_cache_native_protocol():
         ) in (True, False)
         assert 1 in captured
 
-        b1_runner._ensure_buffered_rotating_caches([rot, buf], 16)
+        ensure_buffered_rotating_caches([rot, buf], 16)
         assert isinstance(buf, BufferedRotatingKVCache)
         assert buf.buffer_size == 16
-        assert b1_runner._min_rotating_window([kv, rot]) == 8
-        assert b1_runner._uniform_cache_offset([kv, rot, buf]) == 6
+        assert prompt_pass._min_rotating_window([kv, rot]) == 8
+        assert uniform_cache_offset([kv, rot, buf]) == 6
 
 
 @pytest.mark.unit

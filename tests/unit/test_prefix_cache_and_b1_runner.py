@@ -5,7 +5,7 @@ from typing import Any
 import mlx.core as mx
 import pytest
 
-from heylook_llm.providers.common import b1_runner, vlm_engine
+from heylook_llm.providers.common import b1_runner, prompt_pass, vlm_engine
 from heylook_llm.providers.common.prefix_cache import (
     PrefixCacheStore,
     cache_has_recurrent,
@@ -261,15 +261,15 @@ def test_b1_runner_cache_layout_and_synthesis():
     layers_only_model = SimpleNamespace(
         language_model=SimpleNamespace(layers=[object(), object()])
     )
-    assert b1_runner.model_prefix_cache_supported(layers_only_model) is True
-    synth = b1_runner._make_model_cache(layers_only_model.language_model)
+    assert prompt_pass.model_prefix_cache_supported(layers_only_model) is True
+    synth = prompt_pass._make_model_cache(layers_only_model.language_model)
     assert len(synth) == 2 and all(isinstance(c, KVCache) for c in synth)
 
     # Unsupported cache layout reports prefix caching unsupported.
     bad_cache_model = SimpleNamespace(
         language_model=SimpleNamespace(make_cache=lambda: [BatchKVCache([0])])
     )
-    assert b1_runner.model_prefix_cache_supported(bad_cache_model) is False
+    assert prompt_pass.model_prefix_cache_supported(bad_cache_model) is False
 
     # _OffsetStubCache is natively supported by PrefixCacheStore.
     stub = _OffsetStubCache(offset=4)
@@ -794,7 +794,7 @@ def test_b1_runner_recurrent_uses_capture_lengths_near_end_checkpoints(monkeypat
     monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
     monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 55)
 
-    assert b1_runner._plan_chunk_stops(
+    assert prompt_pass._plan_chunk_stops(
         cached=0,
         total_len=85,
         step_size=1024,
@@ -802,7 +802,7 @@ def test_b1_runner_recurrent_uses_capture_lengths_near_end_checkpoints(monkeypat
         adjust_fn=None,
         has_recurrent=False,
     ) == ([], set())
-    assert b1_runner._plan_chunk_stops(
+    assert prompt_pass._plan_chunk_stops(
         cached=0,
         total_len=85,
         step_size=1024,
@@ -3140,9 +3140,9 @@ def test_b1_runner_uncached_fallback_and_plain_model_make_cache_synthesis():
 def test_plan_chunk_stops_trimmable_boundaries_and_lookup_min_prefix_floor(monkeypatch):
     from heylook_llm.models._primitives.caches import BufferedRotatingKVCache, CacheList, KVCache
 
-    assert b1_runner._min_rotating_window([KVCache(), KVCache()]) is None
+    assert prompt_pass._min_rotating_window([KVCache(), KVCache()]) is None
     assert (
-        b1_runner._min_rotating_window(
+        prompt_pass._min_rotating_window(
             [
                 KVCache(),
                 BufferedRotatingKVCache(max_size=1024, keep=0, buffer_size=64),
@@ -3164,7 +3164,7 @@ def test_plan_chunk_stops_trimmable_boundaries_and_lookup_min_prefix_floor(monke
 
     # Below min_rotating_window (296 <= 1024): drop tiny stub (4 < 16) and same-salt
     # trailing boundaries (262, 291), while keeping salt-changing boundary (120).
-    stops, snaps = b1_runner._plan_chunk_stops(
+    stops, snaps = prompt_pass._plan_chunk_stops(
         cached=0,
         total_len=296,
         step_size=1024,
@@ -3180,7 +3180,7 @@ def test_plan_chunk_stops_trimmable_boundaries_and_lookup_min_prefix_floor(monke
 
     # Same-salt short prompt with only boundary=4 and 262, 291 -> zero splits!
     same_salt = _FakeSaltPlan(split_at=9999)
-    stops_zero, snaps_zero = b1_runner._plan_chunk_stops(
+    stops_zero, snaps_zero = prompt_pass._plan_chunk_stops(
         cached=0,
         total_len=296,
         step_size=1024,
@@ -3196,7 +3196,7 @@ def test_plan_chunk_stops_trimmable_boundaries_and_lookup_min_prefix_floor(monke
 
     # Past min_rotating_window (1200 > 1024): rotating layers cannot trim back to 0,
     # so boundaries >= min_tokens stay as checkpoints (still dropping tiny 4 < 16).
-    stops_long, snaps_long = b1_runner._plan_chunk_stops(
+    stops_long, snaps_long = prompt_pass._plan_chunk_stops(
         cached=0,
         total_len=1200,
         step_size=2048,

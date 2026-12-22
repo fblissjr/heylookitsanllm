@@ -216,6 +216,23 @@ class StatefulDrafterPrefiller:
             step_fn(chunk_ids, paired_h, self.token_dtype)
             self.pending_prev_hidden = chunk_hidden[:, -1:, :]
 
+    def chunk_kwargs(self) -> dict[str, Any]:
+        return {"return_hidden": True} if self.enabled else {}
+
+    def feed_output(self, chunk_ids: mx.array, out: Any) -> None:
+        hidden = getattr(out, "hidden_states", None)
+        if hidden:
+            self.feed_chunk(chunk_ids, hidden[-1])
+
+    def eval_extras(self) -> list[Any]:
+        if not self.enabled:
+            return []
+        d_cache = getattr(self.draft, "draft_cache", getattr(self.draft, "_cache", ()))
+        extras: list[Any] = [c.state for c in d_cache]
+        if self.pending_prev_hidden is not None:
+            extras.append(self.pending_prev_hidden)
+        return extras
+
     def cache_snapshot_args(self) -> dict[str, Any]:
         """Return kwargs for ``PrefixCacheStore.store`` capturing pre-bonus drafter state."""
         if not self.enabled:

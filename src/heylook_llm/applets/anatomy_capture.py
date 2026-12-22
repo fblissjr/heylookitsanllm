@@ -490,7 +490,7 @@ def _greedy_rollout(
     abort_event: Optional[threading.Event],
 ) -> tuple[list[int], list[int], bool]:
     import mlx.core as mx
-    from heylook_llm.providers.common import b1_runner
+    from heylook_llm.providers.common import b1_runner, prompt_pass
 
     if abort_event is not None and abort_event.is_set():
         raise AnatomyCaptureCancelled("Capture cancelled before rollout")
@@ -508,7 +508,7 @@ def _greedy_rollout(
 
     lm = getattr(model, "language_model", model)
     with mx.stream(b1_runner._generation_stream()):
-        cache = b1_runner._make_model_cache(lm)
+        cache = prompt_pass._make_model_cache(lm)
         out = lm(mx.array([pids], dtype=mx.int32), cache=cache)
         logits = out.logits if hasattr(out, "logits") else out
         y = mx.argmax(logits[:, -1, :], axis=-1)

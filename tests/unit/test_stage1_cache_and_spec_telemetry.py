@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from heylook_llm.providers.base import SpecReport
-from heylook_llm.providers.common import b1_runner, vlm_engine
+from heylook_llm.providers.common import prompt_pass, vlm_engine
 from heylook_llm.models._primitives.processor import trim_visual_padding
 from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 from heylook_llm.providers.common.turn_checkpoints import (
@@ -379,5 +379,5 @@ def test_spec_report_tokens_per_round_excludes_prefill_bonus_and_tracks_hit_cap(
     assert vlm_engine.APC_CHECKPOINT_ENTRIES == 64
     store = vlm_engine.make_prefix_cache_store()
     assert store is not None and store.max_entries == 64
-    assert b1_runner.get_or_create_b1_cache(store) is store
-    assert b1_runner.get_or_create_b1_cache(None) is None
+    assert prompt_pass.get_or_create_b1_cache(store) is store
+    assert prompt_pass.get_or_create_b1_cache(None) is None

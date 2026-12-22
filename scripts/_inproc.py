@@ -218,19 +218,12 @@ def collect_runtime_bindings(provider) -> dict:
     cfg = cfg if isinstance(cfg, dict) else {}
 
     draft_block_size = None
-    b1_blocker = None
     try:
         from heylook_llm.providers.common import b1_runner
 
         if draft_model is not None:
             draft_block_size = b1_runner._resolve_draft_block_size(
                 draft_model, cfg.get("draft_block_size"), default=5
-            )
-        if model is not None:
-            b1_blocker = b1_runner.b1_runner_blocker(
-                model=model,
-                apc_manager=getattr(provider, "_apc", None),
-                draft=draft_entry,
             )
     except Exception:  # noqa: BLE001 - safe on minimal/fake environments
         pass
@@ -328,7 +321,6 @@ def collect_runtime_bindings(provider) -> dict:
         "draft_class": type(draft_model).__name__ if draft_model is not None else None,
         "draft_kind": draft_kind,
         "draft_block_size": draft_block_size,
-        "b1_runner_blocker": b1_blocker,
         "root_stamps": dict(sorted(root_stamps.items())),
         "module_stamps": {
             k: dict(sorted(v.items())) for k, v in sorted(module_stamps.items())
@@ -349,8 +341,6 @@ def format_runtime_bindings(bindings: dict) -> list[str]:
         head.append(f"draft={bindings['draft_class']}({dk}, block_size={bs})")
     else:
         head.append("draft=none")
-    blocker = bindings.get("b1_runner_blocker")
-    head.append(f"b1_runner={'yes' if blocker is None else f'no ({blocker})'}")
     lines.append("  " + "  ".join(head))
     if bindings.get("root_stamps"):
         stamps = ", ".join(f"{k}={v}" for k, v in bindings["root_stamps"].items())

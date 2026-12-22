@@ -224,3 +224,21 @@ short-prompt TTFT and peak memory (`ab_Qwen3.5-0.8B-MLX-8bit_20261212-173728.jso
 Skipping the redundant `N - 1` snapshot whenever `pos in snapped_stops and tail_len <= 16 and pos >= 32`
 keeps prefill at two forwards and one snapshot while preserving the exact
 next-turn boundary (`ab_Qwen3.5-0.8B-MLX-8bit_20261212-173900.json`).
+
+### One prompt path for chat and forks (v2.0.580)
+
+- **Two copies drift.** `branch_runner` had its own lookup, embedding and
+  prefill. It missed fixes made to chat's, and discarded the planned
+  snapshots, so after a fork a swapped or removed picture re-ran the whole
+  prompt. Both now use `PromptPass`; a fork differs only after the last
+  prompt token.
+- **Look-ahead feeds the stop token.** The step after a token launches before
+  the token is known to be a stop, so the cache holds one more token than the
+  reply. It is stored that way (the next turn's render closes the reply with
+  the same token), except on recurrent caches, which cannot step back and keep
+  the plain order.
+- **A forced token replaces a draw already made.** Thinking budgets decide
+  after a token is read, when the next one has been sampled. `RequestRNG.rewind`
+  takes that draw back, or every later seeded token would shift.
+- **Penalties look slow the first time.** Each new history length is a new
+  Metal shape. Compare decode loops only after both have run once.

@@ -801,7 +801,7 @@ def observe_mlx_provider(provider: Any):
         model_runtime_capabilities,
         native_model_type,
     )
-    from heylook_llm.providers.common import b1_runner, vlm_engine
+    from heylook_llm.providers.common import b1_runner, prompt_pass, vlm_engine
     from heylook_llm.providers.contract import Observed, Setting
 
     model = getattr(provider, "model", None)
@@ -981,8 +981,8 @@ def observe_mlx_provider(provider: Any):
     vision_strategy = provider._strategies.get("vision") if hasattr(provider, "_strategies") else None
     vc = getattr(vision_strategy, "_vision_cache", None)
     if provider._apc is not None:
-        if b1_runner.model_prefix_cache_supported(model):
-            has_rec = b1_runner.model_has_recurrent_cache(model)
+        if prompt_pass.model_prefix_cache_supported(model):
+            has_rec = prompt_pass.model_has_recurrent_cache(model)
             cache["reuse_mode"] = Fact(
                 value="cow_prefix_recurrent" if has_rec else "cow_prefix",
                 provenance="observed",

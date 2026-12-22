@@ -767,6 +767,13 @@ class RequestRNG:
         self._step = step + 1
         return native_sampling_key(self.seed, step, domain=self._domain)
 
+    def mark(self) -> int:
+        return self._step
+
+    def rewind(self, mark: int) -> None:
+        """Take back the draws since ``mark``: their token was discarded."""
+        self._step = int(mark)
+
     def next_keys(self, n: int) -> list[mx.array]:
         """Return ``n`` independent PRNG keys, preserving ``next_key()`` exactly when ``n == 1``."""
         count = int(n)

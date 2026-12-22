@@ -8,7 +8,7 @@ import mlx.core as mx
 import pytest
 from PIL import Image
 
-from heylook_llm.providers.common import b1_runner, vlm_engine
+from heylook_llm.providers.common import b1_runner, prompt_pass, vlm_engine
 from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 from heylook_llm.providers.common.vision_feature_cache import (
     VisionFeatureCache,
@@ -483,9 +483,9 @@ def test_rope_deltas_for_prefix_isolates_earlier_checkpoints_from_later_images()
     full_rd = mx.array([[13 + 1 - 18]], dtype=mx.int32)  # [[-4]]
     kw = {"position_ids": pos_ids, "rope_deltas": full_rd}
 
-    rd_before_img0 = b1_runner._rope_deltas_for_prefix(SimpleNamespace(), kw, 4, 18)
-    rd_after_img0 = b1_runner._rope_deltas_for_prefix(SimpleNamespace(), kw, 12, 18)
-    rd_full = b1_runner._rope_deltas_for_prefix(SimpleNamespace(), kw, 18, 18)
+    rd_before_img0 = prompt_pass._rope_deltas_for_prefix(SimpleNamespace(), kw, 4, 18)
+    rd_after_img0 = prompt_pass._rope_deltas_for_prefix(SimpleNamespace(), kw, 12, 18)
+    rd_full = prompt_pass._rope_deltas_for_prefix(SimpleNamespace(), kw, 18, 18)
 
     assert int(rd_before_img0.item()) == 0
     assert int(rd_after_img0.item()) == -2
@@ -497,7 +497,7 @@ def test_chunk_stops_never_split_media_spans():
     # Image span sits at (6, 14) inside a 24-token prompt; step_size=8 would land on 8 (mid-span!).
     spans = ((6, 14),)
     adjust = lambda m: vlm_engine.adjust_prefix_outside_media_spans(m, spans, max_prefix_tokens=23)
-    stops, _ = b1_runner._plan_chunk_stops(
+    stops, _ = prompt_pass._plan_chunk_stops(
         cached=0,
         total_len=24,
         step_size=8,
@@ -680,7 +680,7 @@ def test_prefix_cache_store_lookup_respects_extra_hash_fn_and_ranges():
 @pytest.mark.unit
 def test_short_recurrent_suffix_skips_periodic_checkpoint_but_keeps_explicit_boundaries():
     # Turn 4 cues_only crossing 1280 with rem_len=35 <= 64 skips periodic snap at 1280.
-    stops, snaps = b1_runner._plan_chunk_stops(
+    stops, snaps = prompt_pass._plan_chunk_stops(
         cached=1255,
         total_len=1290,
         step_size=1024,
@@ -692,7 +692,7 @@ def test_short_recurrent_suffix_skips_periodic_checkpoint_but_keeps_explicit_bou
     assert snaps == set()
 
     # An explicit boundary strictly inside (cached, total_len - 1) is still preserved.
-    stops_b, snaps_b = b1_runner._plan_chunk_stops(
+    stops_b, snaps_b = prompt_pass._plan_chunk_stops(
         cached=1255,
         total_len=1290,
         step_size=1024,
@@ -704,7 +704,7 @@ def test_short_recurrent_suffix_skips_periodic_checkpoint_but_keeps_explicit_bou
     assert snaps_b == {1270}
 
     # Longer suffixes (> interval=64) still take periodic checkpoints as before.
-    stops_long, snaps_long = b1_runner._plan_chunk_stops(
+    stops_long, snaps_long = prompt_pass._plan_chunk_stops(
         cached=0,
         total_len=85,
         step_size=1024,
@@ -903,3 +903,128 @@ def test_media_salt_distinguishes_aspect_swapped_grids_and_trims_4d_padding():
     assert h_single is not None and h_batched is not None
     assert h_single[0] == h_batched[0]
 
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_recurrent", [False, True])
+def test_a_fork_leaves_what_chat_would_leave(with_recurrent):
+    """Chat and forks share one prompt path, so swapping the picture reuses the
+    same tokens whichever ran first, and a stopped prefill is kept by both."""
+    from heylook_llm.providers.abort import AbortEvent
+    from heylook_llm.providers.common.branch_runner import BranchArmConfig, generate_branches
+
+    head = list(range(10, 58))
+    cam = [VISION_START, IMG_PAD, IMG_PAD, IMG_PAD, IMG_PAD, VISION_END]
+
+    def run(kind, model, apc, fill, key, *, abort=None, step=None):
+        pv, grid = _img_patches(fill)
+        ids = mx.array([head + cam + [40, 41, 42]], dtype=mx.int32)
+        common = dict(
+            model=model, processor=None, apc_manager=apc, input_ids=ids,
+            raw_inputs={"input_ids": ids, "pixel_values": pv,
+                        "image_grid_thw": mx.array([grid], dtype=mx.int32)},
+            embed_extras={"_per_image_keys": (key,)}, stop_tokens=[63],
+            abort_event=abort, prefill_step_size=step,
+        )
+        if kind == "fork":
+            arms = [BranchArmConfig(branch_index=i, max_tokens=1, temperature=0.0) for i in range(2)]
+            return list(generate_branches(arms=arms, detokenizer_factory=_DummyDetok, **common))
+        return list(b1_runner.generate_b1(
+            sampler=None, detokenizer=_DummyDetok(), processors=[], max_tokens=1, greedy=True, **common))
+
+    class StopAfterOneChunk(AbortEvent):
+        def set_prefill_progress(self, processed, total):
+            assert 0 < processed < total
+            self.set()
+
+    reused = {}
+    for kind in ("chat", "fork"):
+        model, _, _ = _make_qwen_like_vlm(with_recurrent=with_recurrent)
+        apc = _make_fake_apc()
+        run(kind, model, apc, 0.2, "a")
+        reused[kind] = run("chat", model, apc, 0.8, "b")[0].cache.cached_tokens
+    assert reused["fork"] == reused["chat"] == len(head)
+
+    kept = {}
+    for kind in ("chat", "fork"):
+        model, _, _ = _make_qwen_like_vlm(with_recurrent=with_recurrent)
+        apc, stop = _make_fake_apc(), StopAfterOneChunk()
+        assert run(kind, model, apc, 0.2, "a", abort=stop, step=16) == []
+        assert stop.is_set()
+        kept[kind] = run("chat", model, apc, 0.2, "a")[0].cache.cached_tokens
+    assert kept["fork"] == kept["chat"] > 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "params,stop_at,force_at",
+    [
+        ({"temperature": 0.0}, None, None),
+        ({"temperature": 9.0, "seed": 3}, None, None),
+        ({"temperature": 9.0, "seed": 3, "repetition_penalty": 1.3, "presence_penalty": 0.8}, None, None),
+        ({"temperature": 9.0, "seed": 3}, 5, None),
+        ({"temperature": 9.0, "seed": 3}, None, 4),
+    ],
+    ids=["greedy", "seeded", "penalties", "stop token", "forced token"],
+)
+def test_look_ahead_decodes_the_same_tokens(params, stop_at, force_at, monkeypatch):
+    """Launching a step before the last token is read changes no token, and the
+    reply it stores is still reusable, stop token included."""
+    from heylook_llm.providers.common.samplers import build as build_sampler
+
+    prompt = list(range(10, 34))
+
+    class ForceOnce:
+        """Budget criteria that put one token in the reply's way."""
+
+        def __init__(self):
+            self.seen, self.forced = 0, None
+
+        def __call__(self, _tok):
+            self.seen += 1
+            self.forced = 9 if self.seen == force_at else None
+
+        def pop_forced_token_id(self):
+            return self.forced
+
+    def run(model, apc, ids, stops=(), max_tokens=12):
+        sampler, processors = build_sampler(params)
+        arr = mx.array([ids], dtype=mx.int32)
+        chunks = list(b1_runner.generate_b1(
+            model=model, processor=None, apc_manager=apc, input_ids=arr,
+            raw_inputs={"input_ids": arr}, sampler=sampler, detokenizer=_DummyDetok(),
+            processors=processors, stop_tokens=stops, max_tokens=max_tokens,
+            greedy=params["temperature"] == 0.0,
+            thinking_budget=ForceOnce() if force_at else None,
+        ))
+        return [c.token for c in chunks if c.token is not None], chunks[-1].finish_reason
+
+    stops = ()
+    if stop_at:
+        monkeypatch.setenv("HEYLOOK_LOOKAHEAD", "0")
+        free, _ = run(_make_qwen_like_vlm(with_recurrent=False)[0], _make_fake_apc(), prompt)
+        stops = (free[stop_at],)
+    results, launches = {}, {}
+    for on in ("0", "1"):
+        monkeypatch.setenv("HEYLOOK_LOOKAHEAD", on)
+        model, calls, _ = _make_qwen_like_vlm(with_recurrent=False)
+        apc = _make_fake_apc()
+        results[on] = run(model, apc, prompt, stops)
+        launches[on] = len(calls)
+        if stop_at:
+            assert results[on][1] == "stop"
+            turn2 = prompt + results[on][0] + [stops[0], 40, 41]
+            arr = mx.array([turn2], dtype=mx.int32)
+            first = next(b1_runner.generate_b1(
+                model=model, processor=None, apc_manager=apc, input_ids=arr,
+                raw_inputs={"input_ids": arr}, sampler=None, detokenizer=_DummyDetok(),
+                processors=[], stop_tokens=(), max_tokens=1, greedy=True,
+            ))
+            assert first.cache.cached_tokens == len(prompt) + len(results[on][0]) + int(on)
+    assert results["1"] == results["0"]
+    # A stop token is the only step look-ahead runs that the plain loop would not.
+    assert launches["1"] - launches["0"] == (1 if stop_at else 0)
+    if force_at:
+        assert results["1"][0][force_at] == 9
+    if params["temperature"]:
+        assert len(set(results["1"][0])) > 3

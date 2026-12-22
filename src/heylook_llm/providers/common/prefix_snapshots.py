@@ -14,7 +14,7 @@ from typing import Any, Dict, Optional
 import mlx.core as mx
 
 from ..abort import AbortEvent
-from . import b1_runner, mlx_stream, vlm_engine
+from . import mlx_stream, prompt_pass, vlm_engine
 from .generation_gate import GenerationCancelled
 from .loader_routing import read_model_type
 from .vlm_inputs import (
@@ -80,7 +80,7 @@ def preload_configured_snapshot(provider: Any) -> Optional[Dict[str, Any]]:
         provider.config.get("model_path"),
     )
     mt, id_hashes, layer_count = snapshot_identity(provider)
-    store = b1_runner.get_or_create_b1_cache(provider._apc)
+    store = prompt_pass.get_or_create_b1_cache(provider._apc)
     if store is None:
         return None
     report = store.import_snapshot(
@@ -113,7 +113,7 @@ def export_prefix_snapshot(provider: Any, out_path: Path | str) -> Dict[str, Any
         provider._gen_gate.acquire()
         try:
             model_type, identity, _ = snapshot_identity(provider)
-            store = b1_runner.get_or_create_b1_cache(provider._apc)
+            store = prompt_pass.get_or_create_b1_cache(provider._apc)
             if store is None:
                 raise KeyError("prefix snapshot export: CoW PrefixCacheStore unavailable")
             exported = store.export_snapshot(
@@ -211,11 +211,11 @@ def warm_and_export_prefix_snapshot(
             )
             try:
                 with mx.stream(vlm_generation_stream):
-                    if not b1_runner.model_prefix_cache_supported(provider.model):
+                    if not prompt_pass.model_prefix_cache_supported(provider.model):
                         raise ValueError(
                             "Prefix snapshot warm: model cache layout is unsupported by PrefixCacheStore"
                         )
-                    caches = b1_runner._make_model_cache(lm)
+                    caches = prompt_pass._make_model_cache(lm)
                     get_embeds = getattr(provider.model, "get_input_embeddings", None)
                     rope_deltas = None
                     if callable(get_embeds):
@@ -239,15 +239,11 @@ def warm_and_export_prefix_snapshot(
                         inp = mx.array([chunk], dtype=mx.int32)
                         if full_embeds is not None:
                             chunk_embeds = full_embeds[:, pos : pos + len(chunk), :]
-                            step_kw = (
-                                b1_runner._slice_prompt_kwargs(
-                                    gen_kwargs,
-                                    full_len=len(prefix_ids),
-                                    start=pos,
-                                    stop=pos + len(chunk),
-                                )
-                                if hasattr(b1_runner, "_slice_prompt_kwargs")
-                                else {}
+                            step_kw = prompt_pass._slice_prompt_kwargs(
+                                gen_kwargs,
+                                full_len=len(prefix_ids),
+                                start=pos,
+                                stop=pos + len(chunk),
                             )
                             lm(inputs=inp, inputs_embeds=chunk_embeds, cache=caches, **step_kw)
                         else:
@@ -255,7 +251,7 @@ def warm_and_export_prefix_snapshot(
                         mx.eval([c.state for c in caches if hasattr(c, "state")])
                         pos += len(chunk)
 
-                    store = b1_runner.get_or_create_b1_cache(provider._apc)
+                    store = prompt_pass.get_or_create_b1_cache(provider._apc)
                     if store is None:
                         raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
                     if not store.store(prefix_ids, caches, extra_hash=extra_hash, rope_deltas=rope_deltas):
@@ -291,7 +287,7 @@ def import_prefix_snapshot(provider: Any, snap_path: Path | str) -> Dict[str, An
             provider._gen_gate.acquire()
             try:
                 with mx.stream(vlm_generation_stream):
-                    store = b1_runner.get_or_create_b1_cache(provider._apc)
+                    store = prompt_pass.get_or_create_b1_cache(provider._apc)
                     if store is None:
                         raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
                     return store.import_snapshot(

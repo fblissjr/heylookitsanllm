@@ -376,6 +376,30 @@ class UnifiedTextStrategy:
         processor,
         abort_event: AbortEvent | None = None,
     ) -> Generator:
+        sampler, processors = _build_sampler_for_model(effective_request, model, processor)
+        yield from vlm_engine.generate(
+            model=model,
+            processor=processor,
+            **self._prepare_prompt(request, effective_request, model, processor),
+            context_length=self.context_length,
+            **_common_vlm_engine_kwargs(
+                owner=self.owner,
+                request=request,
+                effective_request=effective_request,
+                model_id=self.model_id,
+                template_info=self.template_info,
+                tokenizer=getattr(processor, "tokenizer", processor),
+                sampler=sampler,
+                processors=processors,
+                abort_event=abort_event,
+            ),
+        )
+
+    def _prepare_prompt(
+        self, request: ChatRequest, effective_request: dict, model, processor
+    ) -> dict:
+        """What the model is given, for chat and forks alike: token ids, media
+        inputs, and the prefixes a later prompt is expected to share."""
         tokenizer = getattr(processor, "tokenizer", processor)
         from .vlm_inputs import (
             protect_messages_special_tokens,
@@ -405,7 +429,6 @@ class UnifiedTextStrategy:
         if input_ids.ndim == 1:
             input_ids = input_ids[None, :]
             raw = {**raw, "input_ids": input_ids}
-        sampler, processors = _build_sampler_for_model(effective_request, model, processor)
         shared = _system_prefixes(
             self._system_prefixes,
             eff_req,
@@ -443,25 +466,7 @@ class UnifiedTextStrategy:
             )
             if turn_positions:
                 shared = [*shared, *(prompt_list[:p] for p in turn_positions)]
-        yield from vlm_engine.generate(
-            model=model,
-            processor=processor,
-            input_ids=input_ids,
-            raw_inputs=raw,
-            shared_prefixes=shared,
-            context_length=self.context_length,
-            **_common_vlm_engine_kwargs(
-                owner=self.owner,
-                request=request,
-                effective_request=effective_request,
-                model_id=self.model_id,
-                template_info=self.template_info,
-                tokenizer=tokenizer,
-                sampler=sampler,
-                processors=processors,
-                abort_event=abort_event,
-            ),
-        )
+        return {"input_ids": input_ids, "raw_inputs": raw, "shared_prefixes": shared}
 
     def generate_branches(
         self,
@@ -472,49 +477,15 @@ class UnifiedTextStrategy:
         processor,
         abort_event: AbortEvent | None = None,
     ) -> Generator:
+        """Loom forks: the same prepared prompt as ``generate``, then one arm per branch."""
         from . import branch_runner
-        from .vlm_inputs import protect_messages_special_tokens, tokenize_protected_prompt
 
-        tokenizer = getattr(processor, "tokenizer", processor)
-        safe_messages, protected_spans = protect_messages_special_tokens(
-            request.messages, tokenizer
-        )
-        eff_req = (
-            request.model_copy(update={"messages": safe_messages})
-            if protected_spans
-            else request
-        )
-        prep_fn = _resolve_vlm_prepare_inputs()
-        prompt = self.build_prompt(eff_req, effective_request, model, processor)
-        if isinstance(prompt, str):
-            if protected_spans:
-                tok_ids = tokenize_protected_prompt(prompt, protected_spans, tokenizer)
-                raw = {"input_ids": mx.array([tok_ids])}
-            else:
-                raw = prep_fn(processor, prompts=prompt)
-        else:
-            raw = {"input_ids": mx.array([list(prompt)])}
-        input_ids = raw["input_ids"]
-        if input_ids.ndim == 1:
-            input_ids = input_ids[None, :]
-            raw = {**raw, "input_ids": input_ids}
-        shared = _system_prefixes(
-            self._system_prefixes,
-            eff_req,
-            (_resolve_enable_thinking(effective_request), effective_request.get("reasoning_effort")),
-            lambda msgs: self._render_template(msgs, tokenizer, processor, model, effective_request),
-            processor,
-            protected_spans=protected_spans,
-        )
         continuing = request.is_continuation()
-        resume = _thinking_resume(request)
-        prefix = _thinking_prefix(request)
         yield from branch_runner.generate_branches(
             model=model,
             processor=processor,
             apc_manager=getattr(self.owner, "_apc", None),
-            input_ids=input_ids,
-            raw_inputs=raw,
+            **self._prepare_prompt(request, effective_request, model, processor),
             arms=arms,
             detokenizer_factory=lambda: self.owner.streaming_detokenizer(continuing),
             stop_tokens=getattr(self.owner, "_stop_tokens", ()),
@@ -522,9 +493,10 @@ class UnifiedTextStrategy:
             context_length=self.context_length,
             prefill_step_size=effective_request.get("prefill_step_size"),
             model_id=self.model_id,
-            shared_prefixes=shared,
             template_info=self.template_info,
-            resumes_thinking=resume is not None or prefix is not None,
+            resumes_thinking=(
+                _thinking_resume(request) is not None or _thinking_prefix(request) is not None
+            ),
             continuing=continuing,
             cache_prompt=request.cache_prompt,
         )
@@ -627,7 +599,29 @@ class VLMVisionStrategy:
     ) -> Generator:
         sampler, processors = _build_sampler_for_model(effective_request, model, processor)
         mx.reset_peak_memory()
+        yield from vlm_engine.generate(
+            model=model,
+            processor=processor,
+            **self._prepare_prompt(request, effective_request, model, processor),
+            reset_peak=False,
+            **_common_vlm_engine_kwargs(
+                owner=self.owner,
+                request=request,
+                effective_request=effective_request,
+                model_id=self.model_id,
+                template_info=self.template_info,
+                tokenizer=getattr(processor, "tokenizer", processor),
+                sampler=sampler,
+                processors=processors,
+                abort_event=abort_event,
+            ),
+        )
 
+    def _prepare_prompt(
+        self, request: ChatRequest, effective_request: dict, model, processor
+    ) -> dict:
+        """What the model is given, for chat and forks alike: token ids, media
+        inputs, and the prefixes a later prompt is expected to share."""
         resume = _thinking_resume(request)
         prefix = _thinking_prefix(request)
         if resume is not None and prefix is not None:
@@ -852,26 +846,12 @@ class VLMVisionStrategy:
             )
             if turn_positions:
                 shared = [*shared, *(prompt_list[:p] for p in turn_positions)]
-        yield from vlm_engine.generate(
-            model=model,
-            processor=processor,
-            input_ids=input_ids,
-            raw_inputs=raw,
-            embed_extras=embed_extras,
-            shared_prefixes=shared,
-            reset_peak=False,
-            **_common_vlm_engine_kwargs(
-                owner=self.owner,
-                request=request,
-                effective_request=effective_request,
-                model_id=self.model_id,
-                template_info=self.template_info,
-                tokenizer=tokenizer,
-                sampler=sampler,
-                processors=processors,
-                abort_event=abort_event,
-            ),
-        )
+        return {
+            "input_ids": input_ids,
+            "raw_inputs": raw,
+            "embed_extras": embed_extras,
+            "shared_prefixes": shared,
+        }
 
     def generate_branches(
         self,
@@ -882,107 +862,26 @@ class VLMVisionStrategy:
         processor,
         abort_event: AbortEvent | None = None,
     ) -> Generator:
+        """Loom forks: the same prepared prompt as ``generate``, then one arm per branch."""
         from . import branch_runner
-        from .video_input import prepare_video_inputs
-        from .vlm_inputs import (
-            extract_video_parts,
-            protect_messages_special_tokens,
-            splice_protected_vlm_inputs,
-            tokenize_protected_prompt,
-        )
 
-        tokenizer = getattr(processor, "tokenizer", processor)
-        depth = _depth_kwargs(effective_request, self.template_info)
-        resume = _thinking_resume(request)
-        prefix = _thinking_prefix(request)
-        thinking_inject = resume if resume is not None else prefix
-        raw_source_messages = request.messages[:-1] if resume is not None else request.messages
-        source_messages, protected_spans = protect_messages_special_tokens(
-            raw_source_messages, tokenizer
-        )
-        preserve_thinking = effective_request.get("preserve_thinking")
-        images, formatted_prompt, _, _ = self._prepare_vlm_inputs_parallel(
-            source_messages,
-            processor,
-            model.config,
-            enable_thinking=True if thinking_inject is not None else _resolve_enable_thinking(effective_request),
-            depth=depth,
-            preserve_thinking=preserve_thinking,
-            continue_final_message=request.is_continuation() and resume is None,
-            tools=request.tools,
-            tool_choice=request.tool_choice,
-            warm_only=False,
-            open_final_user_turn=False,
-        )
-        if thinking_inject is not None:
-            formatted_prompt = _append_thinking_resume(formatted_prompt, thinking_inject, self.template_info)
-
-        video_parts = extract_video_parts(source_messages)
-        prep_fn = _resolve_vlm_prepare_inputs()
-        image_token_index = getattr(model.config, "image_token_index", None)
-        image_max_tokens = effective_request.get("image_max_tokens")
-        if image_max_tokens is None:
-            image_max_tokens = self.model_config.get("image_max_tokens")
-        budget_kwargs = image_budget_processor_kwargs(processor, image_max_tokens)
-        per_video_keys: list[str] = []
-        with prepare_video_inputs(video_parts, self._batch_vision_processor) as prepared_videos:
-            prep_kwargs: dict = {
-                "images": images if images else None,
-                "prompts": formatted_prompt,
-                "image_token_index": image_token_index,
-                **budget_kwargs,
-            }
-            if prepared_videos:
-                prep_kwargs["videos"] = [pv.value for pv in prepared_videos]
-                fps_list = [pv.fps for pv in prepared_videos]
-                if any(f is not None for f in fps_list):
-                    prep_kwargs["fps"] = fps_list
-                per_video_keys = [pv.content_key for pv in prepared_videos]
-            if not images and not prepared_videos and protected_spans:
-                tok_ids = tokenize_protected_prompt(formatted_prompt, protected_spans, tokenizer)
-                inputs = {"input_ids": mx.array([tok_ids])}
-            else:
-                inputs = prep_fn(processor, **prep_kwargs)
-                if protected_spans:
-                    inputs = splice_protected_vlm_inputs(inputs, protected_spans, tokenizer)
-
-        input_ids = inputs["input_ids"]
-        if input_ids.ndim == 1:
-            input_ids = input_ids[None, :]
-        pixel_values = inputs.get("pixel_values")
-        pixel_values_videos = inputs.get("pixel_values_videos")
-        embed_extras: dict = {}
-        has_pv_img = pixel_values is not None and bool(images)
-        has_pv_vid = pixel_values_videos is not None and bool(per_video_keys)
-        if has_pv_img or has_pv_vid:
-            per_keys = per_image_content_keys(images) if has_pv_img else []
-            all_keys = list(per_keys) + list(per_video_keys if has_pv_vid else ())
-            embed_extras = {
-                "vision_cache": None if request.cache_prompt is False else self._vision_cache,
-                "_image_key": "|".join(all_keys),
-            }
-            if has_pv_img:
-                embed_extras["_per_image_keys"] = per_keys
-            if has_pv_vid:
-                embed_extras["_per_video_keys"] = list(per_video_keys)
-        raw = {**inputs, "input_ids": input_ids}
         continuing = request.is_continuation()
         yield from branch_runner.generate_branches(
             model=model,
             processor=processor,
             apc_manager=getattr(self.owner, "_apc", None),
-            input_ids=input_ids,
-            raw_inputs=raw,
+            **self._prepare_prompt(request, effective_request, model, processor),
             arms=arms,
             detokenizer_factory=lambda: self.owner.streaming_detokenizer(continuing),
             stop_tokens=getattr(self.owner, "_stop_tokens", ()),
-            embed_extras=embed_extras,
             abort_event=abort_event,
             context_length=self.context_length,
             prefill_step_size=effective_request.get("prefill_step_size"),
             model_id=self.model_id,
             template_info=self.template_info,
-            resumes_thinking=thinking_inject is not None,
+            resumes_thinking=(
+                _thinking_resume(request) is not None or _thinking_prefix(request) is not None
+            ),
             continuing=continuing,
             cache_prompt=request.cache_prompt,
         )
