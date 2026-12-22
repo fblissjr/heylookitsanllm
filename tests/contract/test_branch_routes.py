@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+import time
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -181,3 +184,43 @@ def test_messages_branches_validation_and_refusals():
         json={"model": "fake-gguf", "messages": [{"role": "user", "content": "Hi"}], "branches": [{}, {}]},
     )
     assert r5.status_code == 400
+
+
+@pytest.mark.contract
+def test_messages_branches_disconnect_aborts_on_one_worker():
+    """A client leaving mid-prefill stops the run, which stays on one thread."""
+    from heylook_llm.messages_api import _stream_message_branches
+    from heylook_llm.providers.abort import AbortEvent
+
+    abort, started = AbortEvent(), threading.Event()
+    threads, stopped_by_abort = set(), []
+
+    def generation():
+        for _ in range(8):
+            threads.add(threading.get_ident())
+            yield BranchGenerationChunk(branch_index=0, text="x", token=1)
+        started.set()
+        deadline = time.monotonic() + 5
+        while not abort.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stopped_by_abort.append(abort.is_set())
+
+    async def run():
+        async def consume():
+            async for _ in _stream_message_branches(
+                generation(), model="m", n_branches=2, arm_stops=[None, None],
+                request_id="br-test", http_request=None, abort_event=abort,
+                request_start_time=0.0,
+                make_parser=lambda: None,
+            ):
+                pass
+
+        task = asyncio.create_task(consume())
+        await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert stopped_by_abort == [True]
+    assert len(threads) == 1

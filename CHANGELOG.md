@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.577] - 2026-12-22
+
+Batched Loom forks work again, and can no longer leave a wrong prompt state for chat to reuse. Since v2.0.556 they had sent empty text, and image prompts failed unless an image chat had run first.
+
+- **Fork text (`branch_runner.py`):** `hasattr(detokenizer, "last_segment")` ran the property, which consumes what it returns, so the read after it was always empty. It is now read once. The unit test used a stand-in whose `last_segment` was a plain attribute; it now subclasses the real `StreamingDetokenizer` and checks each arm's text.
+- **Token positions (`models/qwen4/language.py`, `models/qwen3_5/language.py`):** both models remembered `_position_ids` from an earlier call. A long text-only prompt forked with nothing cached could then place a later prefill chunk at position 0, answer differently, and store that state in the prefix cache chat reads. The field is gone: positions continue from the cache offset. Gemma 4 and Muse never kept positions on the model.
+- **Images (`mlx_strategies.py`):** the image loader is created with the vision strategy, not on the first chat.
+- **Stop and disconnect (`messages_api.py`):** `/v1/messages/branches` runs on the pinned worker through the same helpers as `/v1/messages`. A client that leaves during prefill now stops the run, and long prefills send keepalives.
+- **Tests:** `test_shared_prefix_batch.py` checks chunked prefill against a one-pass prefill for all five families; `test_branch_routes.py` checks the disconnect and the single worker thread. Each fails on v2.0.576.
+
 ## [2.0.576] - 2026-12-22
 
 A new database now starts with the bundled starter presets. Before, deleting `conversations.db` and restarting left the preset list empty until `heylook presets sync --bundled --apply` was run by hand.

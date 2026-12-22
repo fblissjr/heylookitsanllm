@@ -56,6 +56,14 @@ Four invariants that break if undone:
 
 Verify changes with `scripts/vlm_parity_probe.py`.
 
+### No per-request state on the model
+
+(v2.0.577) Qwen models kept the last call's `_position_ids`. Chat passes positions
+explicitly and never noticed; forks of a text prompt do not, so a later prefill
+chunk restarted at position 0 and the result entered the shared prefix cache.
+Derive positions from the cache offset. `_rope_deltas` is still held on the model:
+a runner must set it (or `None`) whenever it starts or restores a cache.
+
 ### Penalty scope
 
 (v2.0.60, owner decision) MLX penalties count generated tokens only, enforced in

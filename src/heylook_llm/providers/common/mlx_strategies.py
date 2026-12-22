@@ -612,7 +612,8 @@ class VLMVisionStrategy:
         self.template_info = template_info
         self.model_id = model_id
         self.context_length = context_length
-        self._batch_vision_processor = None
+        # Its thread pool starts threads only when images arrive.
+        self._batch_vision_processor = BatchVisionProcessor(max_workers=4)
         self._vision_cache = VisionFeatureCache(max_entries=20)
         self._system_prefixes: dict = {}
 
@@ -626,9 +627,6 @@ class VLMVisionStrategy:
     ) -> Generator:
         sampler, processors = _build_sampler_for_model(effective_request, model, processor)
         mx.reset_peak_memory()
-
-        if self._batch_vision_processor is None:
-            self._batch_vision_processor = BatchVisionProcessor(max_workers=4)
 
         resume = _thinking_resume(request)
         prefix = _thinking_prefix(request)

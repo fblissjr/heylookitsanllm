@@ -754,8 +754,6 @@ class DFlashSession:
 
         if self.rope_deltas is not None:
             self.model._rope_deltas = self.rope_deltas
-        if hasattr(self.model, "_position_ids"):
-            self.model._position_ids = None
 
         tx = None
         try:

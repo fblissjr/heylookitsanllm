@@ -484,7 +484,6 @@ class SpeculativeSession:
         )
         if self.rope_deltas is not None:
             self.model._rope_deltas = self.rope_deltas
-            self.model._position_ids = None
 
         verify = None
         draft_kw = mtp_draft_kwargs(self.draft, self.greedy, self.proxy_sampler)

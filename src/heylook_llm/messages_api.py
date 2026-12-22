@@ -1327,8 +1327,10 @@ async def _non_stream_message_branches(
                 if chunk.finish_reason is not None:
                     finish_reasons[bi] = chunk.finish_reason
 
+    from heylook_llm.streaming_utils import run_on_pinned_worker
+
     try:
-        await asyncio.to_thread(consume)
+        await run_on_pinned_worker(consume, abort_event=abort_event)
     except Exception as e:
         return map_provider_error(e, log_prefix="[BRANCHES]")
 
@@ -1420,56 +1422,52 @@ async def _stream_message_branches(
     for bi, tr in enumerate(translators):
         yield _tag_branch_sse_event(tr.message_start_event(), bi)
 
-    def _next_chunk(it):
-        try:
-            return (True, next(it))
-        except StopIteration:
-            return (False, None)
+    from heylook_llm.streaming_utils import async_generator_with_abort, control_frame
 
-    it = iter(generator)
     try:
-        while True:
-            if http_request is not None and await http_request.is_disconnected():
-                abort_event.set()
-                break
-            has_item, chunk = await asyncio.to_thread(_next_chunk, it)
-            if not has_item:
-                break
-            telemetry.absorb(chunk)
-            bi = int(chunk.branch_index)
-            tr = translators[bi]
-            if chunk.prompt_tokens:
-                prompt_tokens = int(chunk.prompt_tokens)
-                tr.prompt_tokens = prompt_tokens
-            if chunk.generation_tokens:
-                tr.completion_tokens = int(chunk.generation_tokens)
-            if closed[bi]:
-                continue
-            if chunk.text:
-                for ev in tr.process_chunk(chunk.text, token_id=chunk.token):
-                    yield _tag_branch_sse_event(ev, bi)
-            if tr.stop_sequence is not None:
-                tr.stop_reason = "stop_sequence"
-                for ev in tr.flush():
-                    yield _tag_branch_sse_event(ev, bi)
-                yield _tag_branch_sse_event(tr.message_delta_event(), bi)
-                yield _tag_branch_sse_event(
-                    tr.message_stop_event(telemetry, request_start_time=request_start_time), bi
-                )
-                closed[bi] = True
-            elif chunk.finish_reason is not None:
-                tr.stop_reason = (
-                    "max_tokens"
-                    if (chunk.finish_reason == "abort" or abort_event.is_set())
-                    else to_stop_reason(chunk.finish_reason)
-                )
-                for ev in tr.flush():
-                    yield _tag_branch_sse_event(ev, bi)
-                yield _tag_branch_sse_event(tr.message_delta_event(), bi)
-                yield _tag_branch_sse_event(
-                    tr.message_stop_event(telemetry, request_start_time=request_start_time), bi
-                )
-                closed[bi] = True
+        async with aclosing(async_generator_with_abort(
+                generator, http_request, abort_event,
+                log_prefix=f"[BRANCHES {request_id[:12]}] ")) as chunk_stream:
+            async for chunk in chunk_stream:
+                frame = control_frame(chunk)
+                if frame:
+                    yield frame
+                    continue
+                telemetry.absorb(chunk)
+                bi = int(chunk.branch_index)
+                tr = translators[bi]
+                if chunk.prompt_tokens:
+                    prompt_tokens = int(chunk.prompt_tokens)
+                    tr.prompt_tokens = prompt_tokens
+                if chunk.generation_tokens:
+                    tr.completion_tokens = int(chunk.generation_tokens)
+                if closed[bi]:
+                    continue
+                if chunk.text:
+                    for ev in tr.process_chunk(chunk.text, token_id=chunk.token):
+                        yield _tag_branch_sse_event(ev, bi)
+                if tr.stop_sequence is not None:
+                    tr.stop_reason = "stop_sequence"
+                    for ev in tr.flush():
+                        yield _tag_branch_sse_event(ev, bi)
+                    yield _tag_branch_sse_event(tr.message_delta_event(), bi)
+                    yield _tag_branch_sse_event(
+                        tr.message_stop_event(telemetry, request_start_time=request_start_time), bi
+                    )
+                    closed[bi] = True
+                elif chunk.finish_reason is not None:
+                    tr.stop_reason = (
+                        "max_tokens"
+                        if (chunk.finish_reason == "abort" or abort_event.is_set())
+                        else to_stop_reason(chunk.finish_reason)
+                    )
+                    for ev in tr.flush():
+                        yield _tag_branch_sse_event(ev, bi)
+                    yield _tag_branch_sse_event(tr.message_delta_event(), bi)
+                    yield _tag_branch_sse_event(
+                        tr.message_stop_event(telemetry, request_start_time=request_start_time), bi
+                    )
+                    closed[bi] = True
     except Exception as exc:
         logging.error("[BRANCHES %s] stream error: %s", request_id[:12], exc, exc_info=True)
         yield StreamingEventTranslator._sse(
@@ -1477,13 +1475,6 @@ async def _stream_message_branches(
             {"type": "error", "error": {"type": "server_error", "code": "generation_failed", "message": str(exc)}},
         )
         return
-    finally:
-        close_fn = getattr(generator, "close", None)
-        if callable(close_fn):
-            try:
-                await asyncio.to_thread(close_fn)
-            except Exception:
-                pass
 
     for bi, tr in enumerate(translators):
         if not closed[bi]:

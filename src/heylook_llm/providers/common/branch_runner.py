@@ -162,7 +162,6 @@ class _ArmState:
     budget_criteria: Any
     generated_tokens: list[int] = field(default_factory=list)
     emitted_count: int = 0
-    last_text_len: int = 0
     pending_forced: Optional[int] = None
     finished: bool = False
     finish_reason: Optional[str] = None
@@ -403,23 +402,14 @@ def _sample_branch_batch(
 
 
 def _step_detokenizer(state: _ArmState, tok: int) -> str:
+    # ``last_segment`` consumes what it returns: read it once per token.
     state.detokenizer.add_token(tok)
-    if hasattr(state.detokenizer, "last_segment"):
-        return state.detokenizer.last_segment
-    cur = state.detokenizer.text
-    delta = cur[state.last_text_len :]
-    state.last_text_len = len(cur)
-    return delta
+    return state.detokenizer.last_segment
 
 
 def _finalize_detokenizer(state: _ArmState) -> str:
     state.detokenizer.finalize()
-    if hasattr(state.detokenizer, "last_segment"):
-        return state.detokenizer.last_segment
-    cur = state.detokenizer.text
-    delta = cur[state.last_text_len :]
-    state.last_text_len = len(cur)
-    return delta
+    return state.detokenizer.last_segment
 
 
 def generate_branches(

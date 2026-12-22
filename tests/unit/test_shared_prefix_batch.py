@@ -367,6 +367,22 @@ def test_shared_prefix_b4_matches_b1_all_five_families(family: str):
     model.eval()
     _assert_shared_prefix_parity(model, prefix, branch_steps, atol=atol)
 
+    # Chunked prefill must place later chunks after the cache, whatever an earlier
+    # request left on the model. Runners clear only ``_rope_deltas`` between them.
+    long = mx.concatenate([prefix, branch_steps[:, 0][None]], axis=1)
+    split = prefix.shape[1]
+    tails = []
+    for _ in range(3):
+        if hasattr(model, "_rope_deltas"):
+            model._rope_deltas = None
+        cache = model.make_cache()
+        model(long[:, :split], cache=cache)
+        tails.append(model(long[:, split:], cache=cache).logits)
+        mx.eval(tails)
+    whole = model(long, cache=model.make_cache()).logits[:, split:]
+    for tail in tails:
+        assert mx.max(mx.abs(tail - whole)).item() <= atol
+
 
 @pytest.mark.unit
 def test_select_cache_rows_compacts_all_native_cache_types():
@@ -440,21 +456,25 @@ def test_branch_runner_seeded_parity_early_eos_compaction_and_warm_cache():
     mx = require_metal("Metal required")
     from types import SimpleNamespace
     from heylook_llm.models._primitives.caches import KVCache
+    from heylook_llm.models._primitives.detokenizer import StreamingDetokenizer
     from heylook_llm.providers.common import branch_runner
     from heylook_llm.providers.common.branch_runner import BranchArmConfig, generate_branches
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 
-    class _FakeDetok:
+    # The real base class: reading its ``last_segment`` consumes the text.
+    class _TagDetok(StreamingDetokenizer):
         def __init__(self):
-            self.tokens: list[int] = []
-            self.last_segment = ""
+            self.reset()
 
-        def add_token(self, tok: int):
-            self.tokens.append(int(tok))
-            self.last_segment = f"<{int(tok)}>"
+        def reset(self):
+            self.offset, self.text, self.tokens = 0, "", []
+
+        def add_token(self, token):
+            self.tokens.append(int(token))
+            self.text += f"<{int(token)}>"
 
         def finalize(self):
-            self.last_segment = ""
+            pass
 
     class _ToyLM:
         def __init__(self, vocab: int = 32):
@@ -498,7 +518,7 @@ def test_branch_runner_seeded_parity_early_eos_compaction_and_warm_cache():
             input_ids=prompt,
             raw_inputs={"input_ids": prompt},
             arms=arms,
-            detokenizer_factory=_FakeDetok,
+            detokenizer_factory=_TagDetok,
             stop_tokens=(31,),
         )
     )
@@ -517,6 +537,9 @@ def test_branch_runner_seeded_parity_early_eos_compaction_and_warm_cache():
     assert len(toks1[1]) == 5
     assert len(toks1[2]) == 4
     assert fins1 == {0: "length", 1: "length", 2: "length"}
+    for i, toks in toks1.items():
+        text = "".join(ch.text for ch in out1 if ch.branch_index == i)
+        assert text == "".join(f"<{t}>" for t in toks)
 
     # Second run hits PrefixCacheStore AND reproduces exact seeded sequences.
     out2 = list(
@@ -527,7 +550,7 @@ def test_branch_runner_seeded_parity_early_eos_compaction_and_warm_cache():
             input_ids=prompt,
             raw_inputs={"input_ids": prompt},
             arms=arms,
-            detokenizer_factory=_FakeDetok,
+            detokenizer_factory=_TagDetok,
             stop_tokens=(31,),
         )
     )
@@ -548,7 +571,7 @@ def test_branch_runner_seeded_parity_early_eos_compaction_and_warm_cache():
                 input_ids=prompt,
                 raw_inputs={"input_ids": prompt},
                 arms=[BranchArmConfig(branch_index=0)],
-                detokenizer_factory=_FakeDetok,
+                detokenizer_factory=_TagDetok,
             )
         )
     assert branch_runner.MAX_BRANCH_BATCH == 8

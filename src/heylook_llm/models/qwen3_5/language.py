@@ -436,7 +436,6 @@ class Qwen3_5LanguageModel(nn.Module):
         self.config = config
         self.model_type = args.model_type
         self.model = Qwen3_5Model(args)
-        self._position_ids: Optional[mx.array] = None
         self._rope_deltas: Optional[mx.array] = None
 
         if not args.tie_word_embeddings:
@@ -694,41 +693,19 @@ class Qwen3_5LanguageModel(nn.Module):
         if rope_mask is not None and rope_mask.ndim != 2:
             return None
 
-        if (
-            (cache is not None and cache_offset == 0)
-            or self._rope_deltas is None
-            or cache is None
-        ):
-            if self._position_ids is not None:
-                if (
-                    self._position_ids.ndim == 3
-                    and self._position_ids.shape[1] == batch_size
-                    and self._position_ids.shape[-1] >= cache_offset + seq_length
-                ):
-                    return self._position_ids[
-                        :, :, cache_offset : cache_offset + seq_length
-                    ]
-                if (
-                    self._position_ids.ndim == 2
-                    and self._position_ids.shape[0] == batch_size
-                    and self._position_ids.shape[-1] >= cache_offset + seq_length
-                ):
-                    return self._position_ids[
-                        :, cache_offset : cache_offset + seq_length
-                    ]
+        if cache_offset == 0:
             position_ids, rope_deltas = self.get_rope_index(
                 inputs, image_grid_thw, video_grid_thw, rope_mask
             )
             if image_grid_thw is None and video_grid_thw is None:
                 rope_deltas = mx.zeros((batch_size, 1), dtype=rope_deltas.dtype)
             self._rope_deltas = rope_deltas
-            self._position_ids = position_ids
             return position_ids
 
-        rope_deltas_src = (
-            rope_deltas_kw if rope_deltas_kw is not None else self._rope_deltas
-        )
-        delta = mx.array(cache_offset + rope_deltas_src if cache is not None else 0)
+        # Positions continue from the cache offset, never from an earlier call:
+        # a remembered copy put later prompt chunks at position 0.
+        rope_deltas_src = self._rope_deltas if self._rope_deltas is not None else 0
+        delta = mx.array(cache_offset + rope_deltas_src)
         if delta.ndim == 0:
             delta = mx.expand_dims(delta, axis=0)
         if delta.shape[0] < batch_size:
@@ -737,9 +714,7 @@ class Qwen3_5LanguageModel(nn.Module):
             delta = delta[:batch_size]
         pos = mx.broadcast_to(mx.arange(seq_length).reshape(1, -1), (batch_size, seq_length))
         pos = mx.add(pos, delta)
-        if rope_deltas_kw is not None or (
-            self._position_ids is not None and self._position_ids.ndim == 3
-        ):
+        if rope_deltas_kw is not None:
             pos = mx.broadcast_to(pos[None, ...], (3, batch_size, seq_length))
         return pos
 
@@ -772,7 +747,6 @@ class Qwen3_5LanguageModel(nn.Module):
             mask = attention_mask
         if pixel_values is not None:
             self._rope_deltas = None
-            self._position_ids = None
         if rope_deltas_kw is not None:
             self._rope_deltas = rope_deltas_kw
 
