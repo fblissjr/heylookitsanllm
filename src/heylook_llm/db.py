@@ -68,7 +68,8 @@ _PRESET_V8_COLUMNS: frozenset[str] = _PRESET_COLUMNS - {"description"}
 # and the UPDATE silently drop it -- the repo's named defect class, on the
 # widest table in the store. One name, two consumers.
 UPDATABLE_CONVERSATION_FIELDS: frozenset[str] = frozenset(
-    {"title", "model_id", "system_prompt", "system_media", "params", "applied_preset_id", "applied_preset_ids"}
+    {"title", "model_id", "system_prompt", "system_media", "params", "params_patch",
+     "applied_preset_id", "applied_preset_ids"}
 )
 
 UPDATABLE_MESSAGE_FIELDS: frozenset[str] = frozenset({"content", "thinking"})
@@ -1327,10 +1328,16 @@ async def update_conversation(
     Pass only the fields to change. Supports explicit ``None`` to clear nullable
     columns (model_id, system_prompt, system_media). Allowed fields: title,
     model_id, system_prompt, system_media, params, applied_preset_id.
+    ``params`` replaces the stored bag; ``params_patch`` merges into it (null
+    clears a key), read and written in one store operation.
     """
     updates = {k: v for k, v in fields.items() if k in UPDATABLE_CONVERSATION_FIELDS}
     if not updates:
         return None
+    # A null patch changes nothing, like an empty one.
+    params_patch = updates.pop("params_patch", None)
+    if params_patch is not None and "params" in updates:
+        raise ValueError("send params or params_patch, not both")
     if "title" in updates:
         raw_title = updates["title"]
         if not isinstance(raw_title, str) or not raw_title.strip():
@@ -1369,6 +1376,10 @@ async def update_conversation(
         if row is None:
             return None
         existing = _conv_row_to_dict(row)
+        if params_patch is not None:
+            merged = {**(existing.get("params") or {}), **params_patch}
+            updates["params"] = {k: v for k, v in merged.items() if v is not None}
+            sql_updates["params"] = _encode_params(updates["params"])
         if sql_updates:
             set_clause = ", ".join(f"{k}=?" for k in sql_updates)
             values = list(sql_updates.values()) + [now, conv_id]

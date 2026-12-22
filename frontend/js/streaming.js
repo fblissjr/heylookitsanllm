@@ -44,7 +44,7 @@ function sleep(ms, signal) {
 // for every consumer. Anything onEvent throws propagates to the caller's
 // catch (that is how streamMessages turns an in-band error event into
 // onError while streamGenerate deliberately keeps reading past one).
-export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRetryWait, onEvent }) {
+export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRetryWait, onEvent, onActivity }) {
   let reader = null;
   try {
     let res;
@@ -67,6 +67,7 @@ export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRe
       throw err;
     }
 
+    onActivity?.(); // headers count; from here the server pings every few seconds
     reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -97,6 +98,7 @@ export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRe
         if (buf.trim()) dispatchBlock(buf);
         break;
       }
+      onActivity?.();
       buf += decoder.decode(value, { stream: true });
 
       let cursor = 0;
@@ -177,6 +179,7 @@ export async function streamMessages(body, {
         } else if (eventType === 'error') {
           const err = new Error(data.error?.message || 'Generation failed');
           err.code = data.error?.type ?? null;
+          err.inBand = true;
           throw err; // ends the stream -> outer catch -> onError
         }
       },
@@ -307,6 +310,7 @@ export async function streamGenerate(convId, body, {
   onRetryWait,
   onSaved,
   onProgress,
+  onActivity,
   onComplete,
   onError,
 } = {}) {
@@ -320,6 +324,7 @@ export async function streamGenerate(convId, body, {
     const { aborted } = await streamTypedSSE(`/v1/conversations/${convId}/generate`, body, {
       signal,
       onRetryWait,
+      onActivity,
       onEvent: (eventType, data) => {
         if (eventType === 'content_block_delta') {
           const d = data.delta ?? {};

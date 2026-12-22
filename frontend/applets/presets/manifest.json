@@ -7,7 +7,7 @@
   "entry": "./index.js",
   "styles": ["./presets.css"],
   "layout": "workspace",
-  "keepAlive": false,
+  "keepAlive": true,
   "requiresCapabilities": [],
   "description": "System prompts & sampler presets"
 }

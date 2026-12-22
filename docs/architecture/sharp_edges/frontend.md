@@ -86,8 +86,8 @@ invalidation points: document select, and resume (`ctx.onResume` ->
 a run the page is not subscribed to, below), and re-clicking the active
 conversation deliberately does not refetch. Resume exists because iOS Safari
 brings a backgrounded tab back with the heap it had, and every write the page
-makes is whole-value from that mirror (prompt keystroke PUT, params PUT,
-preset Save snapshot), so a stale mirror re-plays old state over newer edits.
+makes is whole-value from that mirror (prompt keystroke PUT, preset Save
+snapshot; params send changed keys only), so a stale mirror re-plays old state.
 
 The lifecycle edges are `createPage`'s `ctx.onHide` / `ctx.onResume`, each of
 which binds both event spellings. Every debounced writer owns its hide flush
@@ -668,3 +668,15 @@ deletes only its own entry.
   (dashed accent) and gate Chat's streaming cursor on
   `.message-content:not(:empty)::after` so cold loads and thinking-only phases
   do not blink an orphan cursor.
+
+### Unsaved work and dropped connections (v2.0.578)
+
+- **A failed load must not be saved over.** A conversation that failed to load
+  left the panel on defaults, and the next slider change PUT the whole bag over
+  the stored one. The Models watch-folder box did the same to its list.
+- **A dead socket can look like a live reply.** After iOS suspends the page the
+  request may neither deliver nor fail. The server pings for the whole stream,
+  so silence is the evidence, and the grace must stay above
+  `KEEPALIVE_INTERVAL_S` or a healthy stream is dropped.
+- **`keepAlive` pages stay in the DOM.** `document.querySelector` for a shared
+  widget can match the hidden Presets page: scope it, in tests as well.

@@ -79,6 +79,13 @@ test('weave: tree CRUD, splitNodeAt reparenting, and deleteSubtree', () => {
   assert.equal(deleteSubtree(w, w.rootId), false);
 });
 
+test('weave: its prompt, presets and samplers are saved with it, and an older file has none', () => {
+  const w = createWeave({ text: 'Scene' });
+  assert.equal(deserializeWeave(serializeWeave(w)).settings, null);
+  w.settings = { systemPrompt: 'Write clipped noir.', presetIds: ['p1'], params: { min_p: 0.07 } };
+  assert.deepEqual(deserializeWeave(JSON.stringify(serializeWeave(w))).settings, w.settings);
+});
+
 test('weave: media deduplication, reticles, and text-only fallback serialization', () => {
   const w = createWeave({ text: 'Scene' });
   const ref1 = ensureMedia(w, SAMPLE_IMG);

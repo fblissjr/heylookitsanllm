@@ -18,7 +18,7 @@ import {
   createWeave, nodeText, setNodeText, nodeImages, getPath, getChildren, getSiblings,
   buildChildrenMap, addImageBlock, removeImageBlock, setImageRole, addReticle, removeReticle,
   appendNode, splitNodeAt, toggleStar, getWeaveStats, deleteSubtree,
-  serializeWeave, deserializeWeave,
+  deserializeWeave,
 } from './weave.js';
 import {
   SUBSTRATES, availableForkLenses, resolveArmOverride,
@@ -30,7 +30,7 @@ import {
 import { renderLeftPane, patchLeftPaneNodesInPlace } from './tree-pane.js';
 import {
   hasWeaveContent, hasUnsavedWeaveChanges, markWeaveDirty, renderSaveState,
-  exportWeaveJson, refreshSavedWeaves, saveCurrentWeave,
+  exportWeaveJson, refreshSavedWeaves, replaceWeave, saveCurrentWeave,
 } from './weaves-io.js';
 import {
   attachPopoverPositioner, renderActionBar, renderArmPopovers,
@@ -58,6 +58,7 @@ export default createApplet({
       setHoverSibling: (id) => setHoverSibling(ctx, id),
       startFork: (opts) => startFork(ctx, opts),
       stopRun: () => stopRun(ctx),
+      adoptSettings: (settings) => adoptWeaveSettings(ctx, settings),
       isPhoneViewport: () => isPhoneViewport(ctx),
       shortModelName,
       selectedModelRow: () => selectedModelRow(ctx),
@@ -100,6 +101,7 @@ export default createApplet({
       getModelRow: () => selectedModelRow(ctx),
       getPrompt: () => s.systemPrompt || null,
       setPrompt: (v) => {
+        noteSettingsEdit(ctx);
         s.systemPrompt = v ?? '';
         s.promptSection?.setValue(s.systemPrompt);
       },
@@ -108,6 +110,7 @@ export default createApplet({
       onStatus: (text, isError) => showStatus(ctx, text, isError),
     });
     s.settingsBag = s.docSettings.bag;
+    s.settingsBag.onChange(() => noteSettingsEdit(ctx));
     s.presetBar = s.docSettings.presetBar;
     s.carriedBar = s.docSettings.carriedBar;
 
@@ -116,7 +119,7 @@ export default createApplet({
     s.promptSection = createPromptSection(ctx, {
       owner: () => s.weave.id,
       get: () => s.systemPrompt,
-      set: (v) => { s.systemPrompt = v ?? ''; },
+      set: (v) => { s.systemPrompt = v ?? ''; noteSettingsEdit(ctx); },
       persist: () => {},
       onEdit: () => s.presetBar.updateProvenance(),
       label: 'System prompt override for /loom',
@@ -196,9 +199,13 @@ export default createApplet({
   async activate(ctx, intent, { wasActive = false } = {}) {
     if (!wasActive) {
       try {
-        const modelsList = await ctx.server.getModels({ signal: ctx.signal });
-        if (!ctx.alive) return;
         const s = ctx.state;
+        const [modelsList] = await Promise.all([
+          ctx.server.getModels({ signal: ctx.signal }),
+          s.presetBar.refresh(),
+        ]);
+        if (!ctx.alive) return;
+        s.presets = [...s.presetBar.getPresets()];
         const prev = s.modelId;
         s.models = s.modelPicker.setModels(modelsList, { preferValue: prev });
         s.modelId = s.modelSelect.value || '';
@@ -238,6 +245,30 @@ function reconcileArmLensesForModel(ctx) {
 function reconcileForModel(ctx) {
   ctx.state.docSettings.reconcile(selectedRowModel(ctx));
   drawer.requestRebuild({ force: true });
+}
+
+// The weave's own settings count as its content once it has any: editing the
+// prompt of a saved weave leaves something to save.
+function noteSettingsEdit(ctx) {
+  const s = ctx.state;
+  if (!s.adoptingSettings && s.weave && hasWeaveContent(s.weave)) markWeaveDirty(ctx);
+}
+
+// Null settings (a weave saved before they were stored) clear the prompt and
+// presets, which belong to a document, and leave the samplers alone.
+function adoptWeaveSettings(ctx, settings) {
+  const s = ctx.state;
+  s.adoptingSettings = true;
+  try {
+    s.systemPrompt = settings?.systemPrompt ?? '';
+    s.promptSection?.setValue(s.systemPrompt);
+    s.appliedPresetIds = [...(settings?.presetIds ?? [])];
+    if (settings) s.settingsBag.hydrate({ params: settings.params });
+    reconcileForModel(ctx);
+    s.presetBar.syncIndicator();
+  } finally {
+    s.adoptingSettings = false;
+  }
 }
 
 function applyHandoffIntent(ctx, intent) {
@@ -365,18 +396,7 @@ function buildShell(ctx) {
     s.importInput.value = '';
     if (!file) return;
     try {
-      const text = await file.text();
-      if (s.running) stopRun(ctx);
-      s.weave = deserializeWeave(text);
-      s.carriedBar?.clear?.();
-      s.savedWeaveId = null;
-      s.weaveDirty = false;
-      s.splitTarget = null;
-      s.editingAncId = null;
-      s.hoverSiblingId = null;
-      s.collapsedIds.clear();
-      s.canvasCtrl?.resetFit();
-      renderAll(ctx);
+      replaceWeave(ctx, deserializeWeave(await file.text()));
       showStatus(ctx, `Imported "${s.weave.title}".`);
     } catch (err) {
       showStatus(ctx, `Import failed: ${err.message}`, true);
@@ -447,21 +467,20 @@ function buildShell(ctx) {
   attachPopoverPositioner(s.weavesPopover, weavesTrigger, 'below');
 
   const onNewWeave = () => {
-    if (s.running) stopRun(ctx);
+    // As in chat's New: a stamped preset carries over, an ad-hoc prompt does
+    // not, and a recipe or stack keeps the text it composed.
     const preset = s.presetBar.presetForNewDoc();
+    const composed = s.appliedPresetIds.length > 1 || preset?.kind === 'recipe';
     const basePresetParams = preset?.params ? { ...preset.params } : {};
-    const carried = s.docSettings.carryForNewDoc({ basePresetParams, showBar: false });
-    s.weave = createWeave();
-    s.savedWeaveId = null;
-    s.weaveDirty = false;
-    s.splitTarget = null;
-    s.editingAncId = null;
-    s.hoverSiblingId = null;
-    s.collapsedIds.clear();
-    s.activeImageKey = null;
-    s.canvasCtrl?.resetFit();
+    const carried = s.docSettings.carryForNewDoc({ basePresetParams, showBar: false, apply: false });
+    replaceWeave(ctx, createWeave(), {
+      settings: {
+        systemPrompt: (composed ? s.systemPrompt : preset?.system_prompt) || '',
+        presetIds: composed ? s.appliedPresetIds : (preset?.id ? [preset.id] : []),
+        params: carried.params,
+      },
+    });
     s.weavesPopover.hidePopover?.();
-    renderAll(ctx);
     s.docSettings.showCarriedBar(carried, basePresetParams);
     showStatus(ctx, 'Started new weave.');
   };
@@ -479,15 +498,22 @@ function buildShell(ctx) {
       refreshSavedWeaves(ctx);
     } else {
       newWeaveBtn.disarm?.();
+      importWeaveBtn.disarm?.();
       for (const btn of s.savedWeavesListEl.querySelectorAll('button')) {
         btn.disarm?.();
       }
     }
   });
-  importWeaveBtn.addEventListener('click', () => {
-    s.weavesPopover.hidePopover?.();
-    s.importInput.click();
-  });
+  armedConfirm(
+    importWeaveBtn,
+    () => {
+      s.weavesPopover.hidePopover?.();
+      s.importInput.click();
+    },
+    'Replace this weave?',
+    () => hasUnsavedWeaveChanges(s),
+    () => s.weave.id,
+  );
   exportWeaveBtn.addEventListener('click', () => {
     s.weavesPopover.hidePopover?.();
     exportWeaveJson(ctx);
@@ -860,6 +886,8 @@ function setPhonePane(ctx, pane) {
   s.phonePane = pane;
   s.splitEl.dataset.phonePane = pane;
   renderPhoneSwitch(ctx);
+  // Typing in Write skips the hidden Explore pane (syncEditMirrors).
+  if (pane === 'explore') renderLeftPane(ctx);
   if (pane === 'explore' && s.leftTab === 'canvas') {
     requestAnimationFrame(() => s.canvasCtrl?.fit());
   }
@@ -1565,6 +1593,12 @@ async function startFork(ctx, {
   };
 
   const createdIds = [];
+  const emptyFork = usedSpeaker ? `@${usedSpeaker}:` : '';
+  // A fork that never produced text leaves nothing to read or continue.
+  const dropEmptyFork = (id) => {
+    const node = s.weave.nodes[id];
+    if (node && id !== parentId && nodeText(node).trim() === emptyFork) deleteSubtree(s.weave, id);
+  };
   let wasAborted = false;
   let okCount = 0;
   let errCount = 0;
@@ -1657,12 +1691,16 @@ async function startFork(ctx, {
           }
           if (thinking) s.weave.nodes[id].meta.thinking = thinking;
           s.weave.nodes[id].meta.usage = usage;
+          if (aborted && !content && !thinking) dropEmptyFork(id);
         }
         renderLeftPane(ctx);
       },
       onErrorArm: (i, err) => {
         const id = createdIds[i];
-        if (id) s.streamingNodeIds.delete(id);
+        if (id) {
+          s.streamingNodeIds.delete(id);
+          dropEmptyFork(id);
+        }
         errCount += 1;
         showStatus(ctx, `Fork ${i + 1} failed: ${err.message}`, true);
       },

@@ -40,8 +40,37 @@ export function renderSaveState(ctx) {
 }
 
 
+// Every way of putting another weave on screen (New, Open, Import) goes through
+// here, so none of them can leave the last weave's prompt or selection behind.
+export function replaceWeave(ctx, weave, { savedId = null, settings = weave.settings } = {}) {
+  const s = ctx.state;
+  if (s.running) ctx.loomApi.stopRun();
+  s.weave = weave;
+  s.carriedBar?.clear?.();
+  s.savedWeaveId = savedId;
+  s.weaveDirty = false;
+  s.weaveRev = (s.weaveRev ?? 0) + 1;
+  s.splitTarget = null;
+  s.editingAncId = null;
+  s.hoverSiblingId = null;
+  s.collapsedIds.clear();
+  s.activeImageKey = null;
+  s.canvasCtrl?.resetFit();
+  ctx.loomApi.adoptSettings(settings);
+  ctx.loomApi.renderAll();
+}
+
+function captureSettings(s) {
+  s.weave.settings = {
+    systemPrompt: s.systemPrompt || '',
+    presetIds: [...s.appliedPresetIds],
+    params: s.settingsBag.snapshot(),
+  };
+}
+
 export function exportWeaveJson(ctx) {
   const s = ctx.state;
+  captureSettings(s);
   const payload = JSON.stringify(serializeWeave(s.weave, { includeMedia: true }), null, 2);
   const blob = new Blob([payload], { type: 'application/json' });
   const filename = `${(s.weave.title || 'weave').replace(/[^a-z0-9_-]+/gi, '_')}.loom.json`;
@@ -129,6 +158,7 @@ export async function saveCurrentWeave(ctx) {
   const startId = s.weave.id;
   const startRev = s.weaveRev ?? 0;
   try {
+    captureSettings(s);
     const payload = serializeWeave(s.weave, { includeMedia: true });
     await api.saveLoomWeave(
       startId,
@@ -156,20 +186,9 @@ export async function openSavedWeave(ctx, id) {
   try {
     const res = await api.getLoomWeave(id, { signal: ctx.signal });
     if (!ctx.alive || s.openWeaveSeq !== seq) return;
-    if (s.running) ctx.loomApi.stopRun();
-    s.weave = deserializeWeave(res.weave);
-    s.carriedBar?.clear?.();
-    s.savedWeaveId = res.id || s.weave.id;
-    s.weaveDirty = false;
-    s.weaveRev = (s.weaveRev ?? 0) + 1;
-    s.splitTarget = null;
-    s.editingAncId = null;
-    s.hoverSiblingId = null;
-    s.collapsedIds.clear();
-    s.activeImageKey = null;
-    s.canvasCtrl?.resetFit();
+    const weave = deserializeWeave(res.weave);
+    replaceWeave(ctx, weave, { savedId: res.id || weave.id });
     s.weavesPopover.hidePopover?.();
-    ctx.loomApi.renderAll();
     ctx.loomApi.showStatus(`Opened "${s.weave.title}".`);
   } catch (err) {
     if (ctx.alive) ctx.loomApi.showStatus(`Open failed: ${err.message}`, true);

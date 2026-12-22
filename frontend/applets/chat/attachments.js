@@ -227,7 +227,8 @@ async function addPendingFiles(ctx, files, kind, target = composerTarget(ctx)) {
   pending.push(...staged);
   target.render();
   if (kind.key === 'image' && pending === ctx.state.pendingImages) priceStagedImages(ctx);
-  const shrunk = staged.filter((e) => e.resized).length;
+  // `resized` is also true for a HEIC converted at its own size.
+  const shrunk = staged.filter((e) => e.resized && Math.max(e.sourceWidth, e.sourceHeight) > MAX_EDGE_PX).length;
   if (shrunk) {
     ctx.chat.showStatus(`${shrunk === 1 ? 'Image' : `${shrunk} images`} scaled down to ${MAX_EDGE_PX}px for upload.`);
   }

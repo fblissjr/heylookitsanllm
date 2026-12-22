@@ -18,7 +18,7 @@ at send for any other client.
 
 from typing import Annotated, Any
 
-from pydantic import AfterValidator, ConfigDict, ValidationError, WithJsonSchema, create_model
+from pydantic import AfterValidator, ConfigDict, TypeAdapter, ValidationError, WithJsonSchema, create_model
 
 from heylook_llm.config import ChatRequest
 from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS
@@ -60,3 +60,29 @@ def make_params_bag(model_cls: Any, fields: tuple[str, ...] | list[str], name: s
 
 
 _Bag, SamplerParams = make_params_bag(ChatRequest, REQUEST_SAMPLER_FIELDS, "SamplerParams")
+
+
+def validate_params_patch(value: dict[str, Any]) -> dict[str, Any]:
+    """Validate a partial params write: a value sets its key, null clears it.
+
+    Same bag, same messages, as a whole write -- except that the nulls survive,
+    because here they are instructions rather than absent settings.
+    """
+    known = _Bag.model_fields
+    unknown = [k for k in value if k not in known]
+    if unknown:
+        raise ValueError("; ".join(f"unknown key {k!r}" for k in unknown))
+    checked = TypeAdapter(SamplerParams).validate_python(
+        {k: v for k, v in value.items() if v is not None})
+    return {**{k: None for k, v in value.items() if v is None}, **checked}
+
+
+SamplerParamsPatch = Annotated[
+    dict[str, Any],
+    AfterValidator(validate_params_patch),
+    WithJsonSchema({
+        "type": "object",
+        "description": "Sampler keys to change. A value sets the key, null clears it, "
+                       "and a key left out keeps its stored value.",
+    }),
+]

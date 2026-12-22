@@ -9,11 +9,12 @@ import * as drawer from '../../core/drawer.js';
 import { stopChatSpeech, cancelChatRecording, speakChatMessage } from './voice.js';
 import { ATTACH_KINDS, buildContentBlocks, renderAttachStrip } from './attachments.js';
 import {
-  buildThinkingEl, formatThinkingSummary, renderMessages, scrollMessages, followingTail, pinToTail,
+  buildThinkingEl, formatThinkingSummary, renderMessages, scrollMessages, followingTail, pinToTail, syncJumpBottomBtn,
 } from './thread.js';
 
 const LAST_CONV_KEY = STORAGE_KEYS.CHAT_LAST_CONVERSATION;
 export const GENERATING_PREFIX = 'Still generating on the server';
+const INTERRUPTED = 'Connection interrupted';
 export const isGeneratingNote = (text) => text.startsWith(GENERATING_PREFIX);
 
 export const ABANDON = Object.freeze({
@@ -31,6 +32,44 @@ const ABANDON_RANK = Object.freeze({
 export function isCold(ctx, id) {
   const s = ctx.state;
   return Boolean(s.loadedKnown && id && !s.loadedIds.has(id));
+}
+
+// A held stream with no bytes for this long is a dead connection: the server
+// pings every few seconds from the response headers on (KEEPALIVE_INTERVAL_S).
+const SILENT_STREAM_MS = 30000;
+const PING_GRACE_MS = 7000; // longer than one ping interval, so a live stream always answers
+const LAST_BYTES_MS = 1500; // the run is known to be over: only bytes in flight are left
+
+// Give up on the CONNECTION, never on the run: finishGenerate then asks the
+// server, which has the reply or is still writing it.
+function dropConnection(ctx, stream) {
+  if (ctx.state.stream !== stream || !stream.launched) return;
+  stream.controller.abort();
+}
+
+// Drop `stream` unless something arrives on it within the grace.
+export function dropIfSilent(ctx, stream, graceMs = PING_GRACE_MS) {
+  if (!stream.activity || stream.graceTimer) return;
+  const seen = stream.activity;
+  stream.graceTimer = setTimeout(() => {
+    stream.graceTimer = null;
+    if (stream.activity === seen) dropConnection(ctx, stream);
+  }, graceMs);
+}
+
+function watchSilence(ctx, stream) {
+  let seen = -1;
+  let since = 0;
+  stream.silenceTimer = setInterval(() => {
+    // Nothing before the headers (a cold model load) and nothing while hidden:
+    // a background tab is allowed to be paused.
+    if (!stream.activity || document.visibilityState === 'hidden' || stream.activity !== seen) {
+      seen = stream.activity;
+      since = performance.now();
+      return;
+    }
+    if (performance.now() - since >= SILENT_STREAM_MS) dropConnection(ctx, stream);
+  }, 5000);
 }
 
 function abandonNote() {
@@ -79,7 +118,8 @@ export async function send(ctx) {
 
   const title = (text || (video.length ? 'Video message' : audio.length ? 'Audio message' : 'Image message')).slice(0, 50);
   s.textarea.value = '';
-  s.composerDrafts.delete(s.activeId);
+  s.composerDrafts.delete(s.activeId ?? ctx.chat.NO_DOC);
+  ctx.chat.saveComposerDrafts();
   autoGrow(s.textarea);
   s.pendingImages = [];
   s.pendingAudio = [];
@@ -142,6 +182,7 @@ export async function send(ctx) {
       ctx.chat.adoptPresetIds(conv);
       s.systemMedia = conv.system_media ?? [];
       s.activeId = conv.id;
+      s.settingsBag.markStored(draftCreate.params);
       lsWrite(LAST_CONV_KEY, conv.id);
       s.messages = [];
       if (s.systemPrompt !== promptBeforeCreate) {
@@ -188,6 +229,7 @@ export async function send(ctx) {
     }
     if ((s.activeId ?? null) !== home) {
       if (text) s.composerDrafts.set(home ?? ctx.chat.NO_DOC, text);
+      ctx.chat.saveComposerDrafts();
       revokeAll();
       const kept = text ? ' Its text is back in that conversation\'s draft.' : '';
       const lost = (images.length || audio.length || video.length) ? ' Its attachments were not kept.' : '';
@@ -197,6 +239,7 @@ export async function send(ctx) {
     if (text) {
       s.textarea.value = s.textarea.value ? `${text}\n${s.textarea.value}` : text;
       autoGrow(s.textarea);
+      ctx.chat.saveComposerDrafts();
     }
     const mergeMedia = (failed, current, max) => {
       const combined = [...failed, ...current];
@@ -259,6 +302,7 @@ export function startStream(ctx, opts = {}) {
     controller,
     targetConvId,
     launched: false,
+    activity: 0,
     continueMsg,
     baseContent,
     baseThinking: continueMsg?.thinking ?? '',
@@ -301,6 +345,7 @@ export function startStream(ctx, opts = {}) {
   const launch = () => streamGenerate(stream.targetConvId,
     { mode, message_id: messageId, overrides }, {
     signal: controller.signal,
+    onActivity: () => { stream.activity += 1; },
     onToken: (_, full) => { firstDelta(); stream.sawEvent = true; stream.content = full; stream.contentDirty = true; if (ctx.alive) s.paint(); },
     onThinking: (_, full) => { firstDelta(); stream.sawEvent = true; stream.thinking = full; stream.thinkingDirty = true; if (ctx.alive) s.paint(); },
     onSaved: () => { stream.sawEvent = true; },
@@ -337,6 +382,7 @@ export function startStream(ctx, opts = {}) {
   ]).then(() => {
     if (ctx.alive && s.stream === stream) {
       stream.launched = true;
+      watchSilence(ctx, stream);
       launch();
     }
   });
@@ -372,6 +418,7 @@ export function paintStream(ctx) {
     }
   }
   if (following) pinToTail(ctx);
+  else syncJumpBottomBtn(ctx); // the reply grows without a scroll event
 }
 
 export async function stopStream(ctx) {
@@ -398,6 +445,9 @@ export async function stopStream(ctx) {
       stream.controller.abort();
       return;
     }
+    // The server has no run for this conversation but the stream is still
+    // held: take the last bytes if they come, otherwise let the page go.
+    if (status === 404 && ctx.state.stream === stream) dropIfSilent(ctx, stream, LAST_BYTES_MS);
     if (status === null && ctx.state.stream === stream) {
       ctx.chat.showStatus('Could not reach the server to stop it — still generating.', true);
     }
@@ -409,6 +459,8 @@ export async function stopStream(ctx) {
 function releaseStream(ctx, stream) {
   const s = ctx.state;
   stream.controller.abort();
+  clearInterval(stream.silenceTimer);
+  clearTimeout(stream.graceTimer);
   if (s.stream !== stream) return;
   s.stream = null;
   if (!stream.launched) ctx.chat.noteRunState(stream.targetConvId, false);
@@ -495,6 +547,8 @@ async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, 
     ctx.chat.showStatus(abandonNote());
   } else if (aborted && !saved && serverState !== 'idle') {
     ctx.chat.showStatus(abandonNote());
+  } else if (aborted && !saved) {
+    ctx.chat.showStatus(''); // the connection was dropped; the rows above are the server's
   } else if (!content && thinking && !stream.baseContent) {
     ctx.chat.showStatus(`Reasoning used the whole ${usage?.output_tokens ?? ''} token `
       + `budget, so there is no answer text. Raise Max tokens and send again.`, true);
@@ -539,14 +593,22 @@ function handleStreamError(ctx, stream, err) {
   const transportDrop = !err?.status && !err?.inBand;
   ctx.chat.showStatus(
     transportDrop
-      ? `Connection interrupted (${err.message}) — checking server…`
+      ? `${INTERRUPTED} (${err.message}) — checking server…`
       : `Generation failed: ${err.message}`,
     true,
   );
   const runCheck = async (delay, attemptsLeft) => {
     const state = await ctx.chat.resyncMessages(stream.targetConvId);
     if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
-    if (state === 'generating' || state === 'idle') return;
+    if (state === 'generating' || state === 'idle') {
+      // The rows on screen are now the server's own, so the note is answered.
+      // setRemoteGenerating wrote the "still generating" one itself.
+      if (state === 'idle' && s.statusEl.textContent.startsWith(INTERRUPTED)) {
+        const replied = s.messages.at(-1)?.role === 'assistant';
+        ctx.chat.showStatus(replied ? '' : 'The connection dropped and no reply was saved.', !replied);
+      }
+      return;
+    }
     if (transportDrop && state === 'unknown' && attemptsLeft > 0) {
       clearTimeout(s.recoveryTimer);
       s.recoveryTimer = setTimeout(() => {

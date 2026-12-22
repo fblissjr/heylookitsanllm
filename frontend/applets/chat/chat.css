@@ -104,6 +104,14 @@
       .conv-item__delete,
       .conv-item__clone,
       .conv-item__edit { visibility: visible; }
+      /* Three 44px buttons leave the title under half the row on a phone. */
+      .conv-item__title {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
     }
 
     .chat__thread {
@@ -988,7 +996,7 @@
       }
     }
     :scope[data-compact] .chat__messages { padding: var(--space-4) var(--space-3) var(--space-2); }
-    :scope[data-compact] .chat__status:not(.error-note) {
+    :scope[data-compact] .chat__status:not(.chat__status--error, .chat__switch-host) {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;

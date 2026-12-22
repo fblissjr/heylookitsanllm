@@ -179,6 +179,9 @@ Response bodies are typed in `/openapi.json` (`Preset`, `PresetList`, `PresetDel
   reads as "no stamp". Note this is deliberately NOT carried inside
   `params`: that object is the sampler bag and everything in it reaches the
   model, so non-sampler state may never live there.
+- `params_patch` (conversation PUT only, v2.0.578) changes only the keys it names: a value
+  sets the key, `null` removes it, and stored keys it does not name are kept. Validated like
+  `params`; sending both is a **400**.
 - `params` (conversations and presets, on create and update) is validated on write
   since v2.0.184 (`schema/sampler_params.py`): the keys are the request's sampler fields
   (`samplers.REQUEST_SAMPLER_FIELDS`, which `PARAM_META` in `frontend/js/settings.js` must

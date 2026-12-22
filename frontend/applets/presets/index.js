@@ -222,10 +222,9 @@ export default createApplet({
       s.assistAbort = null;
     });
 
-    // Another tab or device may have written while this one was away. Cards
-    // with an open editor are left alone: their typed text is the user's, and
-    // Save's own re-read is what protects the store from it.
-    ctx.onResume(() => { if (!s.openEditors.size) load(ctx); });
+    // Another tab or device may have written while this one was away. load()
+    // leaves a card with an open editor alone.
+    ctx.onResume(() => load(ctx));
     registerPageHotkeys(ctx, {
       onEscape: () => {
         const openMenu = ctx.el.querySelector('.preset-export[open]');
@@ -260,8 +259,11 @@ export default createApplet({
     if (ctx.alive) applyIntent(ctx, ctx.intent);
   },
 
-  activate(ctx, intent) {
-    applyIntent(ctx, intent);
+  // keepAlive, so an edit survives a visit to another applet. Coming back
+  // refreshes everything that is not being edited.
+  async activate(ctx, intent, { wasActive = false } = {}) {
+    if (!wasActive) await load(ctx);
+    if (ctx.alive) applyIntent(ctx, intent);
   },
 });
 
@@ -322,10 +324,12 @@ async function load(ctx) {
     return;
   }
   if (!ctx.alive) return;
-  s.cards.clear();
-  s.openEditors.clear();
-  s.dirtyEditors.clear();
-  s.setUnloadGuard(false);
+  // A card being edited keeps its element, and so its typed text: only Save or
+  // Cancel ends an edit. Save re-reads the row, so a stale base is refused.
+  const editing = new Map(s.presets.filter((p) => s.openEditors.has(p.id) && s.cards.has(p.id))
+    .map((p) => [p.id, s.cards.get(p.id)]));
+  s.cards = new Map(editing);
+  for (const id of [...s.openEditors]) if (!editing.has(id)) setEditing(ctx, id, false);
   updateToolbar(ctx);
   renderFilterBar(ctx);
   if (!s.presets.length) {
@@ -336,7 +340,7 @@ async function load(ctx) {
     ]));
     return;
   }
-  s.listEl.replaceChildren(...s.presets.map((p) => buildCard(ctx, p)));
+  s.listEl.replaceChildren(...s.presets.map((p) => editing.get(p.id) ?? buildCard(ctx, p)));
   applyFilter(ctx);
 }
 

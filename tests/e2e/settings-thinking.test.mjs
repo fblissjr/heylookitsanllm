@@ -492,8 +492,9 @@ test('Wave F2: switching thinking dropdown to Off clears stale reasoning_effort 
   );
 });
 
-test('Wave F2: SettingsBag.bindDocument serializes PUTs and aborts in-flight PUT on hide keepalive flush', async () => {
+test('SettingsBag.bindDocument sends only what changed, and an aborted PUT rides with the hide flush', async () => {
   const bag = createSettingsBag();
+  bag.hydrate({ params: { top_k: 40, min_p: 0.05 } });
   const calls = [];
   const errors = [];
   let onHideCb = null;
@@ -504,7 +505,7 @@ test('Wave F2: SettingsBag.bindDocument serializes PUTs and aborts in-flight PUT
     onHide: (cb) => { onHideCb = cb; return () => { onHideCb = null; }; },
     onError: (err) => errors.push(err),
     updateDoc: (id, body, opts) => {
-      calls.push({ id, params: body.params, keepalive: Boolean(opts?.keepalive), signal: opts?.signal });
+      calls.push({ id, body, keepalive: Boolean(opts?.keepalive), signal: opts?.signal });
       if (!opts?.keepalive) {
         return new Promise((_res, rej) => {
           opts?.signal?.addEventListener('abort', () => {
@@ -525,12 +526,18 @@ test('Wave F2: SettingsBag.bindDocument serializes PUTs and aborts in-flight PUT
     assert.equal(calls[0].keepalive, false);
     assert.equal(calls[0].signal.aborted, false);
 
-    bag.set('temperature', 0.9);
+    assert.deepEqual(calls[0].body, { params_patch: { temperature: 0.5 } });
+
+    bag.set('min_p', null);
     await onHideCb();
     assert.equal(calls[0].signal.aborted, true, 'in-flight non-keepalive PUT must be aborted on keepalive flush');
     assert.equal(calls.length, 2);
     assert.equal(calls[1].keepalive, true);
-    assert.equal(calls[1].params.temperature, 0.9);
+    assert.deepEqual(calls[1].body, { params_patch: { temperature: 0.5, min_p: null } });
+
+    bag.set('temperature', 0.9);
+    await onHideCb();
+    assert.deepEqual(calls[2].body, { params_patch: { temperature: 0.9 } }, 'an answered change is not resent');
     assert.deepEqual(errors, []);
   } finally {
     teardown();

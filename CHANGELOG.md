@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.578] - 2026-12-22
+
+The UI no longer loses or overwrites work after a failed load, a dropped connection or a page change.
+
+- **Settings saves (`conversation_api.py`, `db.py`, `settings.js`):** a conversation PUT takes `params_patch`, which changes only the keys it names. Before, a conversation that failed to load showed defaults, and the next slider change stored them over everything. A conversation that failed to load now offers Retry and refuses Send.
+- **Dropped connections (`chat/stream.js`):** Chat could stay on "generating" after iOS dropped the socket, with Stop doing nothing. A stream silent for longer than the server's ping interval is dropped and the stored reply loaded. The "Connection interrupted" note clears once the reply is back.
+- **Unsaved work:** unsent Chat text is kept per conversation and survives a reload; dictation goes to the conversation it was spoken in; Presets keeps open editors when another card changes and when you leave the page; Loom asks before Import replaces an unsaved weave; a recording that hits the length cap is kept.
+- **Loom:** a weave stores its system prompt, presets and sampler settings (`weave.js`); one failed fork no longer stops the ones after it; Explore shows the current text when opened.
+- **Models:** the watch-folder box is disabled until it has loaded, so Save cannot erase the list, and the page refreshes when the phone wakes.
+- **Phone:** conversation titles use two lines, and an error status is no longer cut to one.
+- **Tests:** a new live check breaks a conversation load and confirms that nothing is erased, Retry works and unsent text survives a reload. Two older live checks assumed no bundled presets and no hidden Presets page.
+
 ## [2.0.577] - 2026-12-22
 
 Batched Loom forks work again, and can no longer leave a wrong prompt state for chat to reuse. Since v2.0.556 they had sent empty text, and image prompts failed unless an image chat had run first.

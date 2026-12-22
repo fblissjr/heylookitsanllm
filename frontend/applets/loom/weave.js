@@ -117,6 +117,7 @@ export function createWeave({ title = 'Untitled weave', text = '' } = {}) {
     activeId: root.id,
     nodes: { [root.id]: root },
     media: {},
+    settings: null,
     updatedAt: Date.now(),
   };
 }
@@ -513,7 +514,20 @@ export function serializeWeave(weave, { includeMedia = true } = {}) {
     activeId: weave.activeId,
     nodes,
     media,
+    ...(weave.settings ? { settings: weave.settings } : {}),
     updatedAt: weave.updatedAt,
+  };
+}
+
+// The document settings a weave was written with: its system prompt, the
+// presets applied to it and its sampler overrides. Null on a weave saved
+// before they were stored, which is different from "none set".
+function readWeaveSettings(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    systemPrompt: typeof raw.systemPrompt === 'string' ? raw.systemPrompt : '',
+    presetIds: Array.isArray(raw.presetIds) ? raw.presetIds.filter((p) => typeof p === 'string' && p) : [],
+    params: safeShallowObj(raw.params),
   };
 }
 
@@ -565,6 +579,7 @@ export function deserializeWeave(raw) {
     activeId,
     nodes,
     media,
+    settings: readWeaveSettings(obj.settings),
     updatedAt: Number(obj.updatedAt) || Date.now(),
   };
 }

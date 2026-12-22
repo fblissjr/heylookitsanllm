@@ -12,6 +12,7 @@ export const LS_PREFIX = 'heylook.';
 
 export const STORAGE_KEYS = Object.freeze({
   CHAT_DRAFT_PROMPT: 'chat.draft-prompt',
+  CHAT_COMPOSER_DRAFTS: 'chat.composer-drafts',
   CHAT_LAST_CONVERSATION: 'chat.last-conversation',
   RETIRED_SWEEP: 'storage.retired-sweep',
 });
@@ -24,6 +25,13 @@ export const STORAGE_REGISTRY = Object.freeze([
     fullKey: `${LS_PREFIX}${STORAGE_KEYS.CHAT_DRAFT_PROMPT}`,
     feature: 'chat',
     holds: 'System-prompt draft typed before any conversation exists',
+  }),
+  Object.freeze({
+    kind: 'localStorage',
+    key: STORAGE_KEYS.CHAT_COMPOSER_DRAFTS,
+    fullKey: `${LS_PREFIX}${STORAGE_KEYS.CHAT_COMPOSER_DRAFTS}`,
+    feature: 'chat',
+    holds: 'Unsent message text, per conversation (text only, never attachments)',
   }),
   Object.freeze({
     kind: 'localStorage',

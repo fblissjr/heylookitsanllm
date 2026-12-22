@@ -78,6 +78,12 @@ export default createApplet({
     // Non-fatal, like the option schema: the watch-folder editor is a
     // convenience over heylook.toml's [scan], and the model list must render without it.
     loadWatchFolders(ctx);
+    // Loaded state and rows move while the phone sleeps. An open config panel
+    // is left alone: the refresh would rebuild it under the reader.
+    ctx.onResume(() => {
+      if (!s.foldersLoaded) loadWatchFolders(ctx);
+      if (!s.configOpenId) fetchModels(ctx, { keepStatus: true });
+    });
     await Promise.all([
       s.optionsPromise,
       fetchModels(ctx, { force: false, skipRender: true }),
@@ -136,6 +142,12 @@ function buildScanControls(ctx) {
   });
   s.foldersSaveBtn = createEl('button', { class: 'btn btn--sm' }, ['Save watch folders']);
   s.foldersSaveBtn.addEventListener('click', () => saveWatchFolders(ctx));
+  // Save writes the whole list, so neither control works until the stored list
+  // is in the box: saving a box that failed to load would erase it.
+  s.foldersInput.disabled = true;
+  s.foldersSaveBtn.disabled = true;
+  s.foldersRetryBtn = createEl('button', { class: 'btn btn--sm', hidden: true }, ['Retry']);
+  s.foldersRetryBtn.addEventListener('click', () => loadWatchFolders(ctx));
   // role=status: the saved-count line is the only feedback that a folder took
   // effect, and it must reach a screen reader (DESIGN.md §7).
   s.foldersNote = createEl('div', { class: 'muted small', role: 'status' }, ['']);
@@ -145,7 +157,7 @@ function buildScanControls(ctx) {
       createEl('label', { for: 'scan-folders' }, ['Watch folders (served automatically)']),
       s.foldersInput,
     ]),
-    createEl('div', { class: 'scan-controls__row' }, [s.foldersSaveBtn, s.foldersNote]),
+    createEl('div', { class: 'scan-controls__row' }, [s.foldersSaveBtn, s.foldersRetryBtn, s.foldersNote]),
     createEl('div', { class: 'muted small' }, [
       'One per line, read on the SERVER. Every model under a watch folder is '
       + 'served. Its settings live in its own folder (model.heylook.toml), '
@@ -160,11 +172,18 @@ async function loadWatchFolders(ctx) {
     const cfg = await api.adminScanConfig({ signal: ctx.signal });
     if (!ctx.alive) return;
     s.foldersInput.value = (cfg.folders || []).join('\n');
+    s.foldersLoaded = true;
+    s.foldersInput.disabled = false;
+    s.foldersSaveBtn.disabled = false;
+    s.foldersRetryBtn.hidden = true;
+    s.foldersNote.textContent = '';
     if (cfg.scan_interval_seconds === 0) {
       s.foldersNote.textContent = 'Discovery is off (scan_interval_seconds = 0).';
     }
   } catch (err) {
-    if (ctx.alive) s.foldersNote.textContent = `Could not read watch folders: ${err.message}`;
+    if (!ctx.alive) return;
+    s.foldersNote.textContent = `Could not read watch folders: ${err.message}`;
+    s.foldersRetryBtn.hidden = false;
   }
 }
 

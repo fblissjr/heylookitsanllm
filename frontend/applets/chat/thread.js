@@ -106,6 +106,18 @@ export function renderMessages(ctx) {
     ctx.chat.paintReadout();
     return;
   }
+  if (s.loadFailedId === s.activeId) {
+    cleanupActiveEditor(ctx);
+    s.msgNodes = new Map();
+    const retry = createEl('button', { type: 'button', class: 'btn chat__retry-load' }, ['Retry']);
+    retry.addEventListener('click', () => ctx.chat.retryLoad());
+    s.messagesInner.replaceChildren(createEl('div', { class: 'empty-state' }, [
+      createEl('p', {}, ['This conversation could not be loaded. Nothing on the server was changed.']),
+      retry,
+    ]));
+    ctx.chat.paintReadout();
+    return;
+  }
   const prev = s.msgNodes ?? new Map();
   const next = new Map();
   const capsKey = ctx.chat.currentCaps().join('|');

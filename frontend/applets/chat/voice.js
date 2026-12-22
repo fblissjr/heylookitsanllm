@@ -115,6 +115,7 @@ export async function toggleChatMic(ctx) {
       s.micTimer = null;
     }
     const rec = s.micRecorder;
+    const spokenIn = s.activeId;
     s.micRecorder = null;
     s.micBtn.setAttribute('aria-pressed', 'false');
     s.micBtn.classList.remove('btn--recording');
@@ -137,12 +138,19 @@ export async function toggleChatMic(ctx) {
         });
         if (!ctx.alive) return;
         const transcript = (res.text || '').trim();
-        if (transcript) {
+        if (transcript && s.activeId !== spokenIn) {
+          const key = spokenIn ?? ctx.chat.NO_DOC;
+          const held = s.composerDrafts.get(key);
+          s.composerDrafts.set(key, held ? `${held} ${transcript}` : transcript);
+          ctx.chat.saveComposerDrafts();
+          ctx.chat.showStatus('Transcribed into the draft of the conversation you left.');
+        } else if (transcript) {
           const existing = s.textarea.value;
           s.textarea.value = existing
             ? `${existing}${/\s$/.test(existing) ? '' : ' '}${transcript}`
             : transcript;
           autoGrow(s.textarea);
+          ctx.chat.saveComposerDrafts();
           s.textarea.focus();
           const ms = res.performance?.latency_ms != null ? ` (${Math.round(res.performance.latency_ms)} ms)` : '';
           ctx.chat.showStatus(`Transcribed${ms}.`);

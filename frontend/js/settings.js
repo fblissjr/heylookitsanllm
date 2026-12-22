@@ -196,7 +196,7 @@ export function unrepresentableNote(report, noun) {
   const lost = [...(report?.unusable ?? []), ...(report?.unknown ?? [])];
   if (!lost.length) return null;
   return `This ${noun} stores settings this panel cannot show (${lost.join(', ')}). `
-    + 'Changing a setting here will drop them.';
+    + 'They stay stored until you change them.';
 }
 
 export function defaultText(v) {
@@ -438,6 +438,7 @@ export function toMessagesParams(bagParams) {
 
 export function createSettingsBag(initial = null) {
   let cache = initial ? mergeKnown(initial).values : emptySettings();
+  let stored = {}; // what the open document holds; see bindDocument
   const listeners = new Set();
 
   function fire() {
@@ -479,14 +480,26 @@ export function createSettingsBag(initial = null) {
     return () => listeners.delete(cb);
   }
 
+  // Saves send what CHANGED (`params_patch`), never the whole bag: a page whose
+  // load failed holds an empty bag, and a whole-bag write from it erased every
+  // stored setting. `stored` is what the document holds as far as this bag
+  // knows; `unsaved` collects each document's changes until the server has
+  // answered for them, so an aborted or failed PUT rides along with the next.
   function bindDocument({ activeId, updateDoc, onError, onHide, delay = 400 }) {
     let timer = null;
-    let pending = null;
+    let pendingId = null;
     let chain = null;
     let seq = 0;
+    const unsaved = new Map(); // docId -> { key: value | null }
     const keepaliveSeqByDoc = new Map();
     let activePut = null;
-    const dispatch = (id, params, { keepalive = false } = {}) => {
+    const settle = (id, patch) => {
+      const held = unsaved.get(id);
+      if (!held) return;
+      for (const [k, v] of Object.entries(patch)) if (Object.is(held[k], v)) delete held[k];
+      if (!Object.keys(held).length) unsaved.delete(id);
+    };
+    const dispatch = (id, { keepalive = false } = {}) => {
       const mySeq = ++seq;
       if (keepalive) {
         keepaliveSeqByDoc.set(id, mySeq);
@@ -496,14 +509,19 @@ export function createSettingsBag(initial = null) {
         }
       }
       const put = () => {
-        if (keepalive) return Promise.resolve(updateDoc(id, { params }, { keepalive: true }));
-        if ((keepaliveSeqByDoc.get(id) ?? 0) > mySeq) return Promise.resolve();
+        if (!keepalive && (keepaliveSeqByDoc.get(id) ?? 0) > mySeq) return Promise.resolve();
+        const patch = { ...unsaved.get(id) };
+        if (!Object.keys(patch).length) return Promise.resolve();
+        const sent = (res) => { settle(id, patch); return res; };
+        if (keepalive) {
+          return Promise.resolve(updateDoc(id, { params_patch: patch }, { keepalive: true })).then(sent);
+        }
         const ctrl = new AbortController();
         const entry = { docId: id, ctrl };
         activePut = entry;
         return Promise.resolve(
-          updateDoc(id, { params }, { keepalive: false, signal: ctrl.signal }),
-        ).finally(() => {
+          updateDoc(id, { params_patch: patch }, { keepalive: false, signal: ctrl.signal }),
+        ).then(sent).finally(() => {
           if (activePut === entry) activePut = null;
         });
       };
@@ -517,16 +535,24 @@ export function createSettingsBag(initial = null) {
     const flush = (opts = {}) => {
       clearTimeout(timer);
       timer = null;
-      if (!pending) return Promise.resolve();
-      const { id, params } = pending;
-      pending = null;
-      return dispatch(id, params, opts);
+      if (!pendingId) return Promise.resolve();
+      const id = pendingId;
+      pendingId = null;
+      return dispatch(id, opts);
     };
     const unsub = onChange(() => {
       const id = activeId();
       if (!id) return;
-      if (pending && pending.id !== id) flush();
-      pending = { id, params: snapshot() };
+      const now = snapshot();
+      const patch = {};
+      for (const key of Object.keys(PARAM_META)) {
+        if (!Object.is(now[key], stored[key])) patch[key] = now[key] ?? null;
+      }
+      stored = now;
+      if (!Object.keys(patch).length) return;
+      if (pendingId && pendingId !== id) flush();
+      unsaved.set(id, { ...unsaved.get(id), ...patch });
+      pendingId = id;
       clearTimeout(timer);
       timer = setTimeout(flush, delay);
     });
@@ -552,7 +578,13 @@ export function createSettingsBag(initial = null) {
     },
     snapshot,
     apply,
-    hydrate: (doc) => apply(doc?.params ?? {}, { silent: true }),
+    hydrate(doc) {
+      const report = apply(doc?.params ?? {}, { silent: true });
+      stored = snapshot();
+      return report;
+    },
+    // A document was just created holding `params`; the bag keeps its values.
+    markStored(params) { stored = { ...params }; },
     reconcile,
     samplerParams: bagSamplerParams,
     messagesParams: (model = null) => toMessagesParams(bagSamplerParams(model)),

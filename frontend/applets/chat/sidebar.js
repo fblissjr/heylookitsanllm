@@ -10,7 +10,7 @@ import { unrepresentableNote } from '../../js/settings.js';
 import { stopChatSpeech, cancelChatRecording } from './voice.js';
 import { clearPendingAttachments } from './attachments.js';
 import { renderMessages, scrollMessages, cleanupActiveEditor } from './thread.js';
-import { ABANDON, GENERATING_PREFIX, isGeneratingNote, abortStream } from './stream.js';
+import { ABANDON, GENERATING_PREFIX, isGeneratingNote, abortStream, dropIfSilent } from './stream.js';
 import { refreshLoadBtn, clearSwitchWarning, refreshThinkBtn, currentModel } from './model-bar.js';
 
 export const LAST_CONV_KEY = STORAGE_KEYS.CHAT_LAST_CONVERSATION;
@@ -187,6 +187,7 @@ export async function deleteConversation(ctx, convId) {
   if (!ctx.alive) return;
   s.conversations = s.conversations.filter((c) => c.id !== convId);
   s.composerDrafts.delete(convId);
+  s.scheduleDraftSave?.();
   if (s.activeId === convId) {
     abortStream(ctx, ABANDON.DELETE);
     s.textarea.value = '';
@@ -200,6 +201,7 @@ export async function deleteConversation(ctx, convId) {
     s.systemMedia = [];
     if (s.conversations.length) await selectConversation(ctx, s.conversations[0].id);
     else {
+      setRemoteGenerating(ctx, false);
       ctx.chat.setLocalPresetStack([]);
       s.docSettings.clearNoDocument();
       refreshThinkBtn(ctx);
@@ -251,6 +253,7 @@ export async function selectConversation(ctx, convId, { preserveAttachments = fa
   ctx.chat.stashComposerDraft();
   s.activeId = convId;
   s.loadingId = convId;
+  s.loadFailedId = null;
   lsWrite(LAST_CONV_KEY, convId);
   ctx.chat.restoreComposerDraft();
   stopRemoteWatch(ctx);
@@ -308,6 +311,7 @@ export async function selectConversation(ctx, convId, { preserveAttachments = fa
     if (notes.length) ctx.chat.showStatus(notes.join(' '));
   } catch (err) {
     if (ctx.alive && s.activeId === convId) {
+      s.loadFailedId = convId;
       ctx.chat.showStatus(`Could not load conversation: ${err.message}`, true);
       s.messages = [];
       adoptConversationMeta(ctx, {});
@@ -409,7 +413,13 @@ export function stopRemoteWatch(ctx) {
 export function setRemoteGenerating(ctx, on) {
   const s = ctx.state;
   if (s.activeId) ctx.chat.noteRunState(s.activeId, on);
-  if (s.stream && s.stream.targetConvId === s.activeId) return;
+  if (s.stream && s.stream.targetConvId === s.activeId) {
+    // The server says this run is over while a stream is still held: either
+    // the last bytes are in flight, or iOS froze the connection and they never
+    // arrive. dropIfSilent tells the two apart.
+    if (!on) dropIfSilent(ctx, s.stream);
+    return;
+  }
   if (s.remoteGenerating !== on) {
     s.remoteGenerating = on;
     ctx.chat.notifyChatActivity();
@@ -467,6 +477,10 @@ export async function refreshAfterResume(ctx) {
   s.resumeSync = true;
   try {
     const convId = s.activeId;
+    if (convId && s.loadFailedId === convId) {
+      await selectConversation(ctx, convId, { preserveAttachments: true });
+      if (!ctx.alive) return;
+    }
     const [presetsChanged, list] = await Promise.all([
       s.presetBar.refresh(),
       api.listConversations({ signal: ctx.signal }).catch(() => null),
@@ -499,6 +513,7 @@ export async function refreshAfterResume(ctx) {
         if (!ctx.alive) return;
         if (conv && s.activeId === convId) {
           docChanged = true;
+          s.loadFailedId = null;
           const typingPrompt = document.activeElement?.classList.contains('sysprompt-input') ?? false;
           const stackEditedInFlight = (s.presetStackVersion || 0) !== stackVerBefore;
           adoptConversationMeta(ctx, conv, { keepPrompt: typingPrompt, keepPresetStack: stackEditedInFlight });

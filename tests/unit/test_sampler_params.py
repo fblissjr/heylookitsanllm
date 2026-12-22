@@ -64,3 +64,23 @@ async def test_every_params_write_validates_the_bag(client, route):
     if "params" in body:
         assert body["params"] == {"temperature": 1.0, "enable_thinking": True,
                                   "reasoning_effort": "low", "thinking_budget_tokens": 3}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_a_params_patch_changes_only_the_keys_it_names(client):
+    """A page that never loaded the document must not be able to erase it: the
+    patch merges, null clears, and a refused patch leaves the row alone."""
+    cid = (await client.post("/v1/conversations", json={
+        "params": {"temperature": 0.7, "top_k": 40}})).json()["id"]
+    url = f"/v1/conversations/{cid}"
+
+    r = await client.put(url, json={"params_patch": {"temperature": None, "min_p": 0.05}})
+    assert r.status_code == 200, r.text
+    assert r.json()["params"] == {"top_k": 40, "min_p": 0.05}
+
+    for bad, status in [({"params_patch": {"made_up": None}}, 422),
+                        ({"params_patch": {"top_p": 1.5}}, 422),
+                        ({"params_patch": {"top_k": 1}, "params": {}}, 400)]:
+        assert (await client.put(url, json=bad)).status_code == status, bad
+    assert (await client.get(url)).json()["params"] == {"top_k": 40, "min_p": 0.05}

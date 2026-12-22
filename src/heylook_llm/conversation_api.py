@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from heylook_llm import db
 from heylook_llm.db import get_db as _get_db
-from heylook_llm.schema.sampler_params import SamplerParams
+from heylook_llm.schema.sampler_params import SamplerParams, SamplerParamsPatch
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,10 @@ class ConversationUpdate(BaseModel):
     system_prompt: str | None = None
     system_media: list[dict] | None = Field(default=None)
     params: SamplerParams | None = None
+    # The same column written key by key. A client that has not loaded the
+    # document (a failed fetch, another device's newer edit) cannot erase
+    # settings it never saw, which a whole-bag `params` write does.
+    params_patch: SamplerParamsPatch | None = None
     # Which preset(s) this conversation is running. EXPLICIT stamps only (an
     # Apply or a Save writes it); a document whose state merely happens to
     # match a preset is labelled by live client-side inference and never

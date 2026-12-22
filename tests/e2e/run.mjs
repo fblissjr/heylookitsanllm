@@ -523,7 +523,9 @@ async function main() {
         assert(dialogText.includes('E2E Zip Alpha') && dialogText.includes('E2E Zip Beta'),
           `import dialog missing ZIP entries: ${dialogText}`);
 
-        await clickText(page, '.preset-import-dialog .preset-import__foot button', 'Import and apply');
+        // The bundled starter presets are unchanged and so unticked, which makes
+        // the button name a count instead of "Import and apply".
+        await page.js(() => document.querySelector('.preset-import-dialog .preset-import__foot .btn--primary').click());
         await page.waitFor(() => !document.querySelector('.preset-import-dialog[open]'), 'import dialog to close');
         await page.waitFor(() => {
           const names = [...document.querySelectorAll('.preset-card__name')].map((el) => el.textContent);
@@ -1287,6 +1289,46 @@ async function main() {
       await typeComposer(page, '');
     });
 
+    await suite.check('a failed load erases nothing, offers Retry, and unsent text survives a reload', async () => {
+      const conv = await api('POST', '/v1/conversations', {
+        title: 'G guarded', model_id: MODEL, system_prompt: 'Keep me.', params: { ...PARAMS, top_k: 7 },
+      });
+      await page.reload();
+      await route(page, 'chat');
+      await selectConv(page, convA);
+      // Fail this conversation's body once, the way a dropped connection does.
+      await page.js((suffix) => {
+        const real = window.fetch;
+        window.fetch = (url, init) => {
+          if (String(url).endsWith(suffix) && (init?.method ?? 'GET') === 'GET') {
+            window.fetch = real;
+            return Promise.reject(new TypeError('network down'));
+          }
+          return real(url, init);
+        };
+      }, `/v1/conversations/${conv.id}`);
+      await clickText(page, '.conv-item__title', conv.title);
+      await page.waitFor(() => Boolean(document.querySelector('.chat__retry-load')), 'the Retry button');
+      await typeComposer(page, 'unsent words');
+      await clickSend(page);
+      assert(await composerValue(page) === 'unsent words', 'a send to an unloaded conversation is refused, text kept');
+      let stored = await api('GET', `/v1/conversations/${conv.id}`);
+      assert(stored.params.top_k === 7 && stored.system_prompt === 'Keep me.' && !stored.messages.length,
+        `expected the stored document untouched, got ${JSON.stringify(stored)}`);
+
+      await page.js(() => document.querySelector('.chat__retry-load').click());
+      await page.waitFor(() => !document.querySelector('.chat__retry-load'), 'the retried load');
+      await page.js(() => new Promise((r) => setTimeout(r, 600))); // past the draft debounce
+      await page.reload();
+      await route(page, 'chat');
+      await page.waitFor(() => document.querySelector('.chat__composer textarea').value === 'unsent words',
+        'the unsent text after a reload');
+      await typeComposer(page, '');
+      await page.js(() => new Promise((r) => setTimeout(r, 600)));
+      await api('DELETE', `/v1/conversations/${conv.id}`);
+      await installHold(page);
+    });
+
     // The switch-model warning is a pending decision with its own buttons. It
     // used to live inside the status line, where any status write deleted it
     // and its Cancel. A status write is simulated the way the app makes one
@@ -1535,13 +1577,13 @@ async function main() {
         await route(page, 'chat');
         await selectConv(page, conv);
         await page.js(() => document.querySelector('.chat__sysprompt-chip')?.click());
-        await page.waitFor(() => Boolean(document.querySelector('.sysprompt__thumb img')),
+        await page.waitFor(() => Boolean(document.querySelector('.drawer .sysprompt__thumb img')),
           'chat drawer system_media thumbnail');
         const uiState = await page.js(() => {
           const note = document.querySelector('.sysprompt__media-note');
           const chip = document.querySelector('.chat__sysprompt-chip')?.textContent ?? '';
           return {
-            thumbCount: document.querySelectorAll('.sysprompt__thumb').length,
+            thumbCount: document.querySelectorAll('.drawer .sysprompt__thumb').length,
             noteVisible: Boolean(note && !note.hidden),
             noteText: note?.textContent ?? '',
             chip,
@@ -1563,8 +1605,8 @@ async function main() {
         }
 
         // Remove thumbnail from drawer and confirm server clears system_media
-        await page.js(() => document.querySelector('.sysprompt__thumb-rm')?.click());
-        await page.waitFor(() => document.querySelectorAll('.sysprompt__thumb').length === 0,
+        await page.js(() => document.querySelector('.drawer .sysprompt__thumb-rm')?.click());
+        await page.waitFor(() => document.querySelectorAll('.drawer .sysprompt__thumb').length === 0,
           'removed system_media thumbnail');
         await sleep(150);
         const after = await api('GET', `/v1/conversations/${conv.id}`);

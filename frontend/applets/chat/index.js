@@ -51,7 +51,8 @@ import {
 
 const DRAFT_PROMPT_KEY = STORAGE_KEYS.CHAT_DRAFT_PROMPT;
 const PAINT_INTERVAL_MS = 66;
-const NO_DOC = Symbol('composer draft with no conversation yet');
+const DRAFTS_KEY = STORAGE_KEYS.CHAT_COMPOSER_DRAFTS;
+const NO_DOC = ''; // composer draft with no conversation yet; a string, so the map stores as JSON
 const MAX_COMPOSER_DRAFTS = 32;
 
 function stashComposerDraft(ctx) {
@@ -68,6 +69,36 @@ function stashComposerDraft(ctx) {
       s.composerDrafts.delete(oldest);
     }
   }
+}
+
+// iOS discards a background tab without warning, so unsent text is mirrored to
+// browser storage as it is typed and on hide.
+function saveComposerDrafts(ctx) {
+  const s = ctx.state;
+  stashComposerDraft(ctx);
+  lsWrite(DRAFTS_KEY, s.composerDrafts.size ? JSON.stringify([...s.composerDrafts]) : null);
+}
+
+function readComposerDrafts() {
+  try {
+    const rows = JSON.parse(lsRead(DRAFTS_KEY) ?? '[]');
+    return new Map(rows.filter((r) => typeof r?.[0] === 'string' && typeof r?.[1] === 'string'));
+  } catch {
+    return new Map();
+  }
+}
+
+// The open document's id for a WRITE: none while its load has failed, since
+// what the page shows is then a blank and not the document.
+function savableId(ctx) {
+  const s = ctx.state;
+  return s.loadFailedId && s.loadFailedId === s.activeId ? null : s.activeId;
+}
+
+function refuseUnloaded(ctx, docId) {
+  if (!docId || ctx.state.loadFailedId !== docId) return false;
+  showStatus(ctx, 'This conversation did not load, so nothing was saved to it. Press Retry first.', true);
+  return true;
 }
 
 function restoreComposerDraft(ctx) {
@@ -126,7 +157,8 @@ export default createApplet({
     s.stream = null;
     s.editingId = null;
     s.msgNodes = new Map();
-    s.composerDrafts = new Map();
+    s.composerDrafts = readComposerDrafts();
+    s.loadFailedId = null;
     s.docSettings = createDocumentSettings(ctx, {
       noun: 'conversation',
       docId: () => s.activeId,
@@ -169,6 +201,8 @@ export default createApplet({
       cancelDraftPromptWrite: () => scheduleDraftPromptWrite.cancel(),
       stashComposerDraft: () => stashComposerDraft(ctx),
       restoreComposerDraft: () => restoreComposerDraft(ctx),
+      saveComposerDrafts: () => saveComposerDrafts(ctx),
+      retryLoad: () => selectConversation(ctx, s.activeId, { preserveAttachments: true }),
       setLocalPresetStack: (ids) => setLocalPresetStack(ctx, ids),
       extractPresetIds,
       putSystemPrompt: (docId, value, opts) => putSystemPrompt(ctx, docId, value, opts),
@@ -191,6 +225,7 @@ export default createApplet({
       onError: (msg) => showStatus(ctx, msg, true),
     });
     s.paint = ctx.throttleTime(() => paintStream(ctx), PAINT_INTERVAL_MS);
+    s.scheduleDraftSave = debounce(() => saveComposerDrafts(ctx), 400);
     s.setUnloadGuard = createUnloadGuard(ctx);
 
     const unregisterSettings = ctx.shell.registerDrawer({
@@ -240,7 +275,7 @@ export default createApplet({
     ctx.onTeardown(unregisterSettings);
 
     s.paramsBinder = s.settingsBag.bindDocument({
-      activeId: () => ctx.state.activeId,
+      activeId: () => savableId(ctx),
       updateDoc: (id, body, opts) => api.updateConversation(id, body, opts),
       onError: (err) => showStatus(ctx, `Settings save failed: ${err.message}`, true),
       onHide: ctx.onHide,
@@ -248,6 +283,8 @@ export default createApplet({
     ctx.onTeardown(s.paramsBinder);
     ctx.onTeardown(() => {
       scheduleDraftPromptWrite.flush();
+      s.scheduleDraftSave.cancel();
+      saveComposerDrafts(ctx);
       clearTimeout(s.recoveryTimer);
       clearTimeout(s.resyncTimer);
       clearTimeout(s.thinkEchoTimer);
@@ -276,6 +313,8 @@ export default createApplet({
 
     ctx.onHide(() => {
       scheduleDraftPromptWrite.flush();
+      s.scheduleDraftSave.cancel();
+      saveComposerDrafts(ctx);
       stopRemoteWatch(ctx);
       clearTimeout(s.recoveryTimer);
       s.recoveryTimer = null;
@@ -336,6 +375,9 @@ export default createApplet({
       const remembered = lsRead(LAST_CONV_KEY);
       const target = s.conversations.some((c) => c.id === remembered)
         ? remembered : s.conversations[0].id;
+      // Text typed before any conversation existed: put it back first, so the
+      // select below carries it along instead of clearing it.
+      restoreComposerDraft(ctx);
       await selectConversation(ctx, target);
     } else if (!convList.failed) {
       s.systemPrompt = readDraftPrompt();
@@ -347,6 +389,7 @@ export default createApplet({
       refreshThinkBtn(ctx);
     }
     paintSysPromptChip(ctx);
+    if (!s.activeId) restoreComposerDraft(ctx);
     if (ctx.intent?.draftText || ctx.intent?.draftFiles?.length) {
       applyChatHandoff(ctx, ctx.intent);
     }
@@ -536,7 +579,7 @@ function buildSkeleton(ctx) {
     enterkeyhint: isTouch ? 'enter' : 'send',
     placeholder: isTouch ? 'Message…' : 'Message… (Enter to send)',
   });
-  s.textarea.addEventListener('input', () => autoGrow(s.textarea));
+  s.textarea.addEventListener('input', () => { autoGrow(s.textarea); s.scheduleDraftSave?.(); });
   s.textarea.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
     if (ctx.shell.isTouch()) return;
@@ -707,7 +750,7 @@ function buildSkeleton(ctx) {
   s.sysPromptChip.addEventListener('click', () => {
     ctx.shell.openDrawer(s.sysPromptChip, { tab: 'prompt' });
     queueMicrotask(() => {
-      const target = document.querySelector('.sysprompt-card__preview') || document.querySelector('.sysprompt-input');
+      const target = document.querySelector('.drawer .sysprompt-card__preview') || document.querySelector('.drawer .sysprompt-input');
       target?.focus();
       target?.scrollIntoView({ block: 'nearest' });
     });
@@ -906,6 +949,7 @@ function currentCaps(ctx) {
 // ---------------------------------------------------------------------------
 
 function putSystemPrompt(ctx, docId, value, opts) {
+  if (refuseUnloaded(ctx, docId)) return Promise.resolve();
   return ctx.state.docWriter.putSystemPrompt(docId, value, opts);
 }
 
@@ -930,7 +974,7 @@ function setSystemMedia(ctx, blocks, ownerId = ctx.state.activeId) {
     s.promptSection?.refreshMedia?.();
     paintSysPromptChip(ctx);
   }
-  if (!ownerId) return;
+  if (!ownerId || refuseUnloaded(ctx, ownerId)) return;
   putSystemMedia(ctx, ownerId, next);
 }
 
@@ -950,7 +994,7 @@ function setAppliedPresetStack(ctx, ids) {
   const s = ctx.state;
   s.presetStackVersion = (s.presetStackVersion || 0) + 1;
   setLocalPresetStack(ctx, ids);
-  if (!s.activeId) return;
+  if (!s.activeId || refuseUnloaded(ctx, s.activeId)) return;
   s.docWriter.setAppliedPreset(s.activeId, s.appliedPresetIds);
 }
 
@@ -1007,9 +1051,15 @@ function showStatus(ctx, text, isError = false) {
     s.thinkEchoText = null;
   }
   setStatus(s.statusEl, text, isError);
+  // Compact layout keeps status to one line; an error keeps all of its text.
+  s.statusEl.classList.toggle('chat__status--error', Boolean(isError && text));
 }
 
 function refuseWhileStreaming(ctx) {
+  if (ctx.state.activeId && ctx.state.loadFailedId === ctx.state.activeId) {
+    showStatus(ctx, 'This conversation did not load. Press Retry before sending.', true);
+    return true;
+  }
   if (ctx.state.loadingId) {
     showStatus(ctx, 'This conversation is still loading — try again in a moment.');
     return true;

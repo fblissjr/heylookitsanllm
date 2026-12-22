@@ -445,6 +445,7 @@ export async function startMicRecorder({
   const chunks = [];
   let totalSamples = 0;
   let maxSamples = Infinity;
+  let rate = 48000; // kept here: teardown at the length cap drops audioCtx before stop() runs
   let closed = false;
   let hitMax = false;
   let flushResolve = null;
@@ -489,7 +490,7 @@ export async function startMicRecorder({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
     });
     await ensureAudioRunning(audioCtx);
-    const rate = audioCtx.sampleRate || 48000;
+    rate = audioCtx.sampleRate || 48000;
     if (Number.isFinite(maxDurationS) && maxDurationS > 0) {
       maxSamples = Math.round(rate * maxDurationS);
     }
@@ -556,7 +557,6 @@ export async function startMicRecorder({
       await teardown();
     },
     async stop() {
-      const rate = audioCtx.sampleRate || 48000;
       // Flush any trailing <4096-sample partial buffer from the AudioWorklet
       // before closing the AudioContext so the last ~85 ms is never clipped.
       if (!closed && processor?.port) {

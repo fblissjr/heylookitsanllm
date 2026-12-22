@@ -571,7 +571,8 @@ test('body-mounted cfg-tmpl-sheet lives in app.css and Chat/Loom clear carriedBa
   // Chat delete-last-conversation (no-document state) clears carriedBar via docSettings.
   assert.match(chatJs, /s\.docSettings\.clearNoDocument\(\);/);
   const loomWeavesJs = readFileSync(new URL('../../frontend/applets/loom/weaves-io.js', import.meta.url), 'utf8');
-  // Loom import and openSavedWeave both clear carriedBar after replacing s.weave.
-  assert.match(loomJs, /s\.weave = deserializeWeave\(text\);\s*s\.carriedBar\?\.clear\?\.\(\);/);
-  assert.match(loomWeavesJs, /s\.weave = deserializeWeave\(res\.weave\);\s*s\.carriedBar\?\.clear\?\.\(\);/);
+  // New, Open and Import replace the weave through one reset, which clears carriedBar.
+  assert.match(loomWeavesJs, /s\.weave = weave;\s*s\.carriedBar\?\.clear\?\.\(\);/);
+  assert.equal((loomJs.match(/\bs\.weave = /g) ?? []).length, 1, 'index.js assigns s.weave once, at setup');
+  assert.equal((loomWeavesJs.match(/\bs\.weave = /g) ?? []).length, 1);
 });

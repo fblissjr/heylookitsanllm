@@ -196,6 +196,8 @@ def test_frontend_applets_have_no_unregistered_polling_intervals():
         "frontend/applets/audio/stt.js": 1,
         "frontend/applets/audio/voices.js": 1,
         "frontend/applets/chat/voice.js": 1,
+        # local clock on an open reply (watchSilence); asks the server nothing
+        "frontend/applets/chat/stream.js": 1,
     }
     actual: dict[str, int] = {}
     for js_file in sorted((FRONTEND_ROOT / "applets").rglob("*.js")):
