@@ -245,6 +245,31 @@ nested shape, so it is the one that works everywhere.
 
 `data` is raw base64 with **no `data:` URI prefix**.
 
+**How much detail to spend on one image** (v2.0.586): put `max_tokens` beside `source`.
+
+```json
+{ "type": "image", "max_tokens": 560, "source": { "type": "base64",
+  "media_type": "image/jpeg", "data": "..." } }
+```
+
+- It is that image's own vision-token budget, a whole number from 16 to 16384 (anything
+  else is a 422). It has nothing to do with the request's `max_tokens`, which limits the reply.
+- **Gemma 4** takes the largest of `engine.vision.supported_soft_tokens` at or below it
+  (`[70, 140, 280, 560, 1120]`). Shrinking the picture yourself saves nothing there: every
+  picture is resized, up or down, to fill its step.
+- **Other MLX models** shrink an image that would cost more, on their patch grid. A smaller
+  one is left alone. **gguf** ignores it.
+- **Left out**, the image gets the model's default: `engine.vision.max_soft_tokens`, which the
+  owner sets per model with `image_max_tokens`.
+- Lower is a faster first token; higher reads smaller print. 280 suits a general look at a
+  picture and 560 text in it. 1120 costs the most and read no better in our check on Gemma 4 31B.
+- Send the same value for an image on every later turn. Another value is another picture to
+  the cache, and the prompt is read again from there.
+- To show the cost first, send `budgets` (one per size, or null) to
+  `POST /v1/models/{id}/image-plan`.
+- A server before v2.0.586 ignores the field and answers 200, so check `server_version` in
+  `GET /v1/capabilities` before offering the choice.
+
 **Sending the flat fields as explicit `null` alongside `source` is fine**
 (v1.79.41). A client generated from `/openapi.json`, or any pydantic client
 calling `model_dump()` without `exclude_none`, serializes every unset
@@ -506,7 +531,9 @@ read again. If the app knows the next prompt before the user sends it (a setting
 changed, a conversation opened, a picture attached), post the same `system`,
 `messages`, `thinking`, `reasoning_effort` and `preserve_thinking` to
 `/v1/cache/warm` with `background: true` and ignore the answer. End `messages`
-with the last assistant turn; the next user turn then continues from there. It
+with the last assistant turn; the next user turn then continues from there. For
+pictures attached but not sent, end with a `user` message holding only those image
+blocks and add `open_final_user_turn: true`; then send the text after them. It
 runs only while the model is loaded and idle, and the real request takes over
 and keeps what was finished (v2.0.582).
 

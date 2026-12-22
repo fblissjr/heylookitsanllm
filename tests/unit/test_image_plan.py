@@ -352,3 +352,31 @@ def test_a_picture_keeps_its_own_budget_beside_others():
     assert full.size == already.size == (1206, 2622)
     assert small.size[0] % 32 == small.size[1] % 32 == 0
     assert 400 < small.size[0] * small.size[1] // 1024 <= 512
+
+
+def test_the_plan_prices_auto_at_the_models_configured_default(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    import mlx.core as mx
+
+    from heylook_llm import image_plan
+    from heylook_llm.models.gemma4.processor import Gemma4ImageProcessor
+    from heylook_llm.providers.common import vlm_inputs
+
+    ip = Gemma4ImageProcessor(patch_size=16, pooling_kernel_size=3, max_soft_tokens=280)
+
+    def prepare(processor, *, prompts, images=None, max_soft_tokens=280, **_):
+        n = ip.preprocess(images, max_soft_tokens=max_soft_tokens)[1][0] if images else 0
+        return {"input_ids": mx.zeros((1, 10 + n), dtype=mx.int32)}
+
+    monkeypatch.setattr(vlm_inputs, "vlm_prepare_inputs", prepare)
+    monkeypatch.setattr(vlm_inputs, "vlm_apply_chat_template", lambda *a, **k: "x")
+
+    def auto_and_140(config):
+        provider = NS(provider_name="mlx", model_id="g", is_vlm=True, config=config,
+                      model=NS(config=NS(image_token_id=1)), processor=NS(image_processor=ip))
+        rows = image_plan.plan(provider, [[1536, 2048]] * 2, budgets=[None, 140])["images"]
+        return [r["tokens"] for r in rows]
+
+    assert auto_and_140({}) == [ip.preprocess([image_plan._synthetic(1536, 2048)])[1][0], 130]
+    assert auto_and_140({"image_max_tokens": 560}) == [540, 130]

@@ -38,6 +38,7 @@ from typing import Any, Callable
 from .providers.base import InvalidGenerationRequest
 from .providers.common.vision_resize import (
     apply_image_budgets,
+    image_budget_processor_kwargs,
     size_within_budget,
     snap_to_tier,
     solve_aligned_size_for_budget,
@@ -452,6 +453,9 @@ def _plan_mlx(provider, sizes, *, max_tokens: int | None = None, budgets: list) 
     messages = [{"role": "user", "content": "x"}]
     patch = getattr(getattr(processor, "image_processor", None), "patch_size", None)
     geom = _provider_vision_geometry(provider) if max_tokens is not None else {}
+    # The model's own default, as a request gets it.
+    default_budget = image_budget_processor_kwargs(
+        processor, (getattr(provider, "config", None) or {}).get("image_max_tokens"))
 
     def work():
         # On a pinned MLX thread in the generation stream: prepare_inputs
@@ -472,7 +476,7 @@ def _plan_mlx(provider, sizes, *, max_tokens: int | None = None, budgets: list) 
                     extra = (
                         {"max_soft_tokens": int(soft_tokens)}
                         if soft_tokens is not None
-                        else {}
+                        else default_budget
                     )
                     out = vlm_prepare_inputs(
                         processor,
