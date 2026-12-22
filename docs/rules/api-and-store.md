@@ -23,7 +23,7 @@
 ## SQLite (WAL) store & observability
 
 - `db.py` holds `conversations`, `messages`, `media_blobs`, `presets`, `message_stats`, `system_media`, `voices`, `schema_meta` (stdlib `sqlite3`, WAL, `foreign_keys=ON`, single serialized worker, `data/conversations.db` / `HEYLOOK_DB_PATH`). Loom weaves live separately in lazy `data/loom.db`.
-- Gate dynamic SQL fields with `_UPDATABLE_*_FIELDS` / `UPDATABLE_CONVERSATION_FIELDS`. Schema lifecycle uses `PRAGMA user_version` (`_SCHEMA_VERSION`) clean recreate (zero `ALTER TABLE`; `presets`/`voices` survive bumps when matching).
+- Gate dynamic SQL fields with `_UPDATABLE_*_FIELDS` / `UPDATABLE_CONVERSATION_FIELDS`. Schema lifecycle uses `PRAGMA user_version` (`_SCHEMA_VERSION`) clean recreate (zero `ALTER TABLE`; `presets`/`voices` survive bumps when matching). Creating the default store seeds the bundled starter presets (`_seed_bundled_presets`); an existing store or an explicit `path` is never seeded.
 - Stored `params` uses `schema.sampler_params.SamplerParams` (`422` on unknown/invalid). Write `applied_preset_ids` only on explicit Apply/Update/Save-as-new.
 - **Observability:** Single path `record_event(type, *, tier, min_level, source, fields=<dict>)` in `observability.py` (never raises; `metrics.jsonl` is content-free). Controlled by `heylook.toml` `[settings]` `observability_level` (default `off`). `HEYLOOK_READONLY_MODEL_CONFIG` holds config writes in memory only.
 

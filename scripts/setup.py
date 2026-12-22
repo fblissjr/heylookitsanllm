@@ -16,7 +16,7 @@ What it does:
   2. Creates ``heylook.toml`` (never overwriting an existing config unless
      asked) with ``[scan].folders`` pointing at your models directory.
   3. Runs ``uv sync --no-dev`` (or ``uv sync`` with ``--dev``).
-  4. Seeds the bundled starter presets (``heylook presets sync --bundled --apply``).
+  4. Syncs the bundled starter presets (``heylook presets sync --bundled --apply``).
   5. Optionally stages bleeding-edge overlays (``scripts/build_mlx.py``),
      builds ``llama-server`` (``scripts/build_llama.py``), or installs the
      background LaunchAgent / systemd service (``heylookllm service install``).
@@ -909,7 +909,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-presets",
         action="store_true",
-        help="Skip seeding the bundled starter presets.",
+        help="Skip syncing the bundled starter presets (a new database still gets them when it is created).",
     )
     parser.add_argument(
         "--mlx-overlay",

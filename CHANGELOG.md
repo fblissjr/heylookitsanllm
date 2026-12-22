@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.576] - 2026-12-22
+
+A new database now starts with the bundled starter presets. Before, deleting `conversations.db` and restarting left the preset list empty until `heylook presets sync --bundled --apply` was run by hand.
+
+- **Seeding (`db.py`):** `get_connection` inserts them, in one transaction, when it creates the default store, so the server and the CLI's local fallback behave the same. An existing store is never seeded, so a deleted starter preset stays deleted; neither is a schema-version recreate or an explicit path (`--db`). A failure is logged and the store still opens.
+- **Setup (`scripts/setup.py`):** `--skip-presets` now skips only the sync into an existing database; its help says so.
+- **Docs:** the README drops the manual seeding step, whose preset count was out of date.
+- **Test (`test_preset_store.py`):** a new default store holds exactly the bundled names, stays empty on reopen after they are deleted, and an explicit path is not seeded.
+
 ## [2.0.575] - 2026-12-21
 
 API docs and field descriptions now match what the server does on three points that client apps had copied wrong: the busy code on `POST /v1/cache/clear`, when `/v1/cache/warm` accepts `thinking.prefix`, and what `cache_prompt: false` does on gguf. No behavior change.

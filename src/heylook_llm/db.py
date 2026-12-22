@@ -771,6 +771,9 @@ class Store:
                 ).fetchall()
             }
             user_version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            # True only for a store built from nothing, never for a version
+            # recreate: get_connection seeds the starter presets off this.
+            self.created = not existing_tables
             if not existing_tables:
                 self._create_schema()
                 self._set_user_version(_SCHEMA_VERSION)
@@ -1026,6 +1029,10 @@ class Store:
 async def get_connection(path: Path | str | None = None) -> Store:
     """Open (or create) the database and return the store.
 
+    Creating the DEFAULT store (``path`` omitted) also seeds the bundled starter
+    presets. An explicit ``path`` is opened as is. An existing store is never
+    seeded, so a starter preset the user deleted stays deleted.
+
     Caller is responsible for closing the store. ``:memory:`` is supported.
     """
     if isinstance(path, str) and path == ":memory:":
@@ -1037,7 +1044,46 @@ async def get_connection(path: Path | str | None = None) -> Store:
 
     store = await asyncio.to_thread(Store, resolved)
     logger.info("Database ready at %s (schema v%d, SQLite WAL)", resolved, _SCHEMA_VERSION)
+    if path is None and store.created:
+        await _seed_bundled_presets(store)
     return store
+
+
+async def _seed_bundled_presets(store: Store) -> None:
+    """Insert the bundled starter presets into a new store, all or none.
+
+    A failure is logged, not raised: presets are optional, opening the store
+    is not.
+    """
+    # Lazy: preset_io imports this module.
+    from heylook_llm.data.presets import bundled_presets_dir
+    from heylook_llm.preset_io import load_presets_from_paths
+
+    try:
+        records = load_presets_from_paths([bundled_presets_dir()])
+        await apply_preset_sync_batch(store, [
+            {
+                "op": "create",
+                "kwargs": {
+                    "name": rec.name,
+                    "description": rec.description,
+                    "system_prompt": rec.system_prompt,
+                    "params": rec.params,
+                    "external_key": rec.external_key,
+                    "prompt_mode": rec.prompt_mode or "replace",
+                    "composition": list(rec.composition) if rec.composition else None,
+                    "tags": list(rec.tags) if rec.tags else None,
+                },
+            }
+            for rec in records
+        ])
+    except Exception:
+        logger.warning(
+            "Could not seed the starter presets; run `heylook presets sync --bundled --apply`",
+            exc_info=True,
+        )
+        return
+    logger.info("New database: seeded %d starter presets", len(records))
 
 
 def get_db(request):

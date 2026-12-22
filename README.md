@@ -46,9 +46,10 @@ Manual setup:
 ```bash
 uv sync                                         # runtime + dev tooling (or `uv sync --no-dev`)
 # copy heylook.example.toml -> heylook.toml and set [scan].folders
-uv run heylook presets sync --bundled --apply   # optional: seed the 13 starter presets
 uv run heylookllm --log-level INFO
 ```
+
+A new database starts with the bundled starter presets. To add ones shipped later to an existing database, run `uv run heylook presets sync --bundled --apply`.
 
 Background service (macOS LaunchAgent / Linux systemd):
 

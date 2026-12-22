@@ -285,3 +285,31 @@ class TestPresetMetadataAndAdditiveColumns:
             assert reset_preset["description"] == "Back to model defaults"
         finally:
             await store.close()
+
+
+class TestStarterPresetSeeding:
+    @pytest.mark.asyncio
+    async def test_only_creating_the_default_store_seeds(self, tmp_path, monkeypatch):
+        """Seeded once, at creation: a deleted starter preset must stay deleted."""
+        from heylook_llm.data.presets import bundled_presets_dir
+        from heylook_llm.preset_io import load_presets_from_paths
+
+        async def names(path=None):
+            store = await db.get_connection(path=path)
+            try:
+                return {p["name"]: p["id"] for p in await db.list_presets(store)}
+            finally:
+                await store.close()
+
+        monkeypatch.setenv("HEYLOOK_DB_PATH", str(tmp_path / "default.db"))
+        bundled = {r.name for r in load_presets_from_paths([bundled_presets_dir()])}
+        seeded = await names()
+        assert bundled and set(seeded) == bundled
+
+        store = await db.get_connection()
+        for preset_id in seeded.values():
+            await db.delete_preset(store, preset_id)
+        await store.close()
+        assert await names() == {}
+
+        assert await names(tmp_path / "explicit.db") == {}
