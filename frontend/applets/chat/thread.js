@@ -730,6 +730,7 @@ function buildEditEl(ctx, msg) {
       } else {
         renderMessages(ctx);
         keepRowInView(ctx, msg);
+        if (Object.keys(changes).length) ctx.chat.warmSoon();
       }
     } catch (err) {
       if (ctx.alive) ctx.chat.showStatus(`Save failed: ${err.message}`, true);

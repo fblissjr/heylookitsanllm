@@ -16,6 +16,10 @@ capacity check and simply queue.
 thread -- the streaming layer acquires on the thread that first drives the
 generator and releases from the generator's ``finally`` on the pinned worker
 thread. The implementation therefore does not rely on lock ownership.
+
+A background holder (``acquire(on_wanted=...)``, a cache warm nobody is waiting
+for) is the one exception to "no preemption": it takes the slot only when no
+request wants it, and is asked to stop the moment one does.
 """
 import collections
 import threading
@@ -30,6 +34,12 @@ __all__ = ["GenerationGate", "ModelBusyError", "GenerationCancelled", "get_proce
 # 200 with nothing cleared (2026-12-21). A running generation is not waited
 # for: it answers busy at once.
 CLEAR_CACHE_WAIT_S = 2.0
+
+# How long a background warm waits out a holder that is not a background one.
+# The keep-alive pulse follows every request, so without the wait a warm sent
+# right after a reply (or after the warm it replaces) found the gate "busy"
+# with nothing running.
+BACKGROUND_WAIT_S = 1.0
 
 # ONE gate for the process -- one GPU. Every provider that generates shares
 # it, so MLX chat and a llama-server subprocess never run
@@ -100,6 +110,8 @@ class GenerationGate:
         self._busy = False
         self._waiting = 0
         self._ticket_seq = 0
+        # Set while a background holder has the slot: asks it to stop.
+        self._on_wanted = None
 
     @property
     def waiting(self) -> int:
@@ -143,7 +155,8 @@ class GenerationGate:
         cap -- acceptable for a soft backpressure limit.
         """
         with self._cv:
-            in_system = (1 if self._busy else 0) + self._waiting
+            holding = self._busy and self._on_wanted is None
+            in_system = (1 if holding else 0) + self._waiting
             if in_system >= 1 + self.max_waiting:
                 raise ModelBusyError(
                     f"MODEL_BUSY: {self._waiting} request(s) queued behind an "
@@ -158,7 +171,34 @@ class GenerationGate:
             self._busy = True
             return True
 
-    def acquire(self, cancel_check=None) -> None:
+    def ask_to_yield(self) -> bool:
+        """Ask a background holder to stop. True when there was one: the slot
+        frees shortly, so the caller may proceed as if nothing were running."""
+        with self._cv:
+            if self._on_wanted is None:
+                return False
+            self._on_wanted()
+            return True
+
+    def _acquire_background(self, cancel_check, on_wanted) -> None:
+        with self._cv:
+            patience = BACKGROUND_WAIT_S
+            while self._busy:
+                if self._queue or patience <= 0 or (cancel_check and cancel_check()):
+                    raise GenerationCancelled()
+                if self._on_wanted is not None:
+                    self._on_wanted()  # a newer warm replaces an older one
+                    self._cv.wait(timeout=0.25)
+                else:
+                    waited_from = time.monotonic()
+                    self._cv.wait(timeout=min(0.25, patience))
+                    patience -= time.monotonic() - waited_from
+            if self._queue:
+                raise GenerationCancelled()
+            self._busy = True
+            self._on_wanted = on_wanted
+
+    def acquire(self, cancel_check=None, on_wanted=None) -> None:
         """Block until it is this caller's turn to generate (strict FIFO).
 
         If *cancel_check* is provided, it is polled while waiting; when it
@@ -167,7 +207,13 @@ class GenerationGate:
         has already disconnected leave the queue instead of waiting its turn to
         do (now-pointless) work. Without *cancel_check* the wait is unbounded
         (for an internal caller with no client to lose).
+
+        *on_wanted* makes this a background holder: it never queues behind a
+        request (:class:`GenerationCancelled` instead), and *on_wanted* is
+        called, possibly more than once, when someone else wants the slot.
         """
+        if on_wanted is not None:
+            return self._acquire_background(cancel_check, on_wanted)
         with self._cv:
             ticket = self._ticket_seq
             self._ticket_seq += 1
@@ -177,6 +223,8 @@ class GenerationGate:
                 while self._busy or self._queue[0] != ticket:
                     if cancel_check is not None and cancel_check():
                         raise GenerationCancelled()
+                    if self._on_wanted is not None:
+                        self._on_wanted()
                     # Poll when cancellable so the cancel_check is re-evaluated
                     # even without a release/notify; block otherwise.
                     self._cv.wait(timeout=0.25 if cancel_check is not None else None)
@@ -211,4 +259,5 @@ class GenerationGate:
         """Release the slot and wake the next waiter. Safe from any thread."""
         with self._cv:
             self._busy = False
+            self._on_wanted = None
             self._cv.notify_all()

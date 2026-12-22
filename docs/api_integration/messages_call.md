@@ -496,6 +496,17 @@ it when thinking resolves off for that model (switch off, or an off depth).
 Chat's own stream does open with it, and its saved thinking starts with it
 (v2.0.565).
 
+**Starting a reply sooner.** Reading the prompt is most of the wait on a long
+conversation, and only the part before the first change is reused. A new system
+prompt or a thinking toggle sits at the front on many templates, so all of it is
+read again. If the app knows the next prompt before the user sends it (a setting
+changed, a conversation opened, a picture attached), post the same `system`,
+`messages`, `thinking`, `reasoning_effort` and `preserve_thinking` to
+`/v1/cache/warm` with `background: true` and ignore the answer. End `messages`
+with the last assistant turn; the next user turn then continues from there. It
+runs only while the model is loaded and idle, and the real request takes over
+and keeps what was finished (v2.0.582).
+
 `preserve_thinking` (v2.0.541, bool) says whether earlier assistant turns'
 thinking is replayed into the prompt. Absent follows the model's template
 default; `/v1/cache/warm` accepts it so a warm matches the request that

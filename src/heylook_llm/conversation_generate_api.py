@@ -75,7 +75,10 @@ from heylook_llm.perf_collector import (
 from heylook_llm.providers.abort import AbortEvent
 from heylook_llm.providers.base import InvalidGenerationRequest
 from heylook_llm.busy_response import map_provider_error, model_busy_response
+from heylook_llm.cache_warm import background_provider, run_warm, skipped
 from heylook_llm.providers.common.generation_gate import ModelBusyError
+from heylook_llm.request_registry import resolve_request_id, track_request
+from heylook_llm.schema.messages import CacheWarmResponse
 from heylook_llm.reasoning_parser import (
     merge_presplit_thinking,
     parse_reasoning,
@@ -600,6 +603,47 @@ def _build_chat_request(conv: dict, rows: list[dict], caps: list[str],
     )
 
 
+def _conversation_model(router, conv: dict, overrides: dict):
+    """(model id, its config) a conversation runs on, or a 400 saying why not."""
+    model_id = overrides.get("model") or conv.get("model_id")
+    if not model_id:
+        raise HTTPException(status_code=400, detail="Conversation has no model; pick one")
+    model_config = router.app_config.get_model_config(model_id)
+    if model_config is None:
+        raise HTTPException(status_code=400, detail=f"Unknown or disabled model: {model_id}")
+    return model_id, model_config
+
+
+async def _request_from_store(conn, conv: dict, rows: list[dict], model_config,
+                              overrides: dict, *, continuing: bool,
+                              dropped: dict) -> ChatRequest:
+    """The request ``rows`` would send. Generate, preview and warm all build it
+    here, so a preview shows and a warm caches exactly what a send feeds."""
+    caps = effective_capabilities(model_config)
+    # Blob bytes for the wire (schema v7): resolved HERE, before any stream
+    # starts, so a missing blob is a clean 500 rather than an in-band error
+    # mid-stream. Cap-excluded media never fetches.
+    media = await db.get_media_blobs(conn, conv["id"], _media_ids_for_wire(rows, caps))
+    sys_media_blobs = await db.get_system_media_blobs(
+        conn, "conversation", conv["id"], _system_media_ids_for_wire(conv, caps))
+    controls = thinking_controls(model_config)
+    try:
+        return _build_chat_request(
+            conv, rows, caps, model_config.id, overrides,
+            continuing=continuing, dropped=dropped, media=media,
+            thinking=controls,
+            thinking_defaults=thinking_unset(
+                config_dict(model_config.config), thinking_capable="thinking" in caps,
+                thinking=controls),
+            system_media_blobs=sys_media_blobs)
+    except ValidationError as e:
+        bad = "; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
+                        for err in e.errors())
+        raise HTTPException(status_code=400, detail=f"Invalid sampler setting: {bad}")
+    except ValueError as e:  # referenced blob missing = store corruption
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 def _strip_history_specials(request: ChatRequest, provider) -> None:
     """Remove the model's DECLARED specials from replayed ASSISTANT text.
 
@@ -718,13 +762,7 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
         if conv is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
 
-        model_id = body.overrides.get("model") or conv.get("model_id")
-        if not model_id:
-            raise HTTPException(status_code=400, detail=(
-                "Conversation has no model; pick one"))
-        model_config = router.app_config.get_model_config(model_id)
-        if model_config is None:
-            raise HTTPException(status_code=400, detail=f"Unknown or disabled model: {model_id}")
+        model_id, model_config = _conversation_model(router, conv, body.overrides)
         caps = effective_capabilities(model_config)
 
         # -- resolve mode against the stored rows --------------------------
@@ -775,29 +813,9 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
                 continue_row = anchor
 
         dropped = {"images": 0, "audio": 0}
-        # Blob bytes for the wire (schema v7): resolved HERE, before any
-        # stream starts, so a missing blob is a clean 500 rather than an
-        # in-band error mid-stream. Cap-excluded media never fetches.
-        media = await db.get_media_blobs(
-            conn, conv_id, _media_ids_for_wire(prompt_rows, caps))
-        sys_media_blobs = await db.get_system_media_blobs(
-            conn, "conversation", conv_id, _system_media_ids_for_wire(conv, caps))
-        controls = thinking_controls(model_config)
-        try:
-            chat_request = _build_chat_request(
-                conv, prompt_rows, caps, model_id, body.overrides,
-                continuing=continue_row is not None, dropped=dropped, media=media,
-                thinking=controls,
-                thinking_defaults=thinking_unset(
-                    config_dict(model_config.config), thinking_capable="thinking" in caps,
-                    thinking=controls),
-                system_media_blobs=sys_media_blobs)
-        except ValidationError as e:
-            bad = "; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
-                            for err in e.errors())
-            raise HTTPException(status_code=400, detail=f"Invalid sampler setting: {bad}")
-        except ValueError as e:  # referenced blob missing = store corruption
-            raise HTTPException(status_code=500, detail=str(e))
+        chat_request = await _request_from_store(
+            conn, conv, prompt_rows, model_config, body.overrides,
+            continuing=continue_row is not None, dropped=dropped)
 
         # -- provider, capacity, and generator BEFORE committing user_content --
         provider = None
@@ -891,13 +909,7 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
     conv = await db.get_conversation(conn, conv_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    model_id = body.overrides.get("model") or conv.get("model_id")
-    if not model_id:
-        raise HTTPException(status_code=400, detail=(
-            "Conversation has no model; pick one"))
-    model_config = router.app_config.get_model_config(model_id)
-    if model_config is None:
-        raise HTTPException(status_code=400, detail=f"Unknown or disabled model: {model_id}")
+    model_id, model_config = _conversation_model(router, conv, body.overrides)
     caps = effective_capabilities(model_config)
 
     msgs: list[dict] = list(conv.get("messages") or [])
@@ -959,23 +971,9 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
             continue_row = anchor
 
     dropped = {"images": 0, "audio": 0}
-    media = await db.get_media_blobs(conn, conv_id, _media_ids_for_wire(prompt_rows, caps))
-    sys_media_blobs = await db.get_system_media_blobs(
-        conn, "conversation", conv_id, _system_media_ids_for_wire(conv, caps))
-    controls = thinking_controls(model_config)
-    try:
-        chat_request = _build_chat_request(
-            conv, prompt_rows, caps, model_id, body.overrides,
-            continuing=continue_row is not None, dropped=dropped, media=media,
-            thinking=controls,
-            thinking_defaults=thinking_unset(
-                config_dict(model_config.config), thinking_capable="thinking" in caps,
-                thinking=controls),
-            system_media_blobs=sys_media_blobs)
-    except ValidationError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    chat_request = await _request_from_store(
+        conn, conv, prompt_rows, model_config, body.overrides,
+        continuing=continue_row is not None, dropped=dropped)
 
     # Resident only. router.get_provider would LOAD the model, and a preview
     # that costs a multi-GB load (and possibly evicts the resident one) is a
@@ -1026,6 +1024,57 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
         markers=sorted((t for t in provider.added_tokens() if t in prompt),
                        key=lambda t: (-len(t), t)),
     )
+
+
+class ConversationWarmRequest(BaseModel):
+    # The overrides the next generate will carry (same allowlist and gates).
+    overrides: dict = Field(default_factory=dict)
+
+
+@generate_router.post(
+    "/{conv_id}/warm",
+    summary="Warm A Conversation",
+    response_model=CacheWarmResponse,
+    description="Prefill this conversation as the next send would feed it, so the "
+                "reply starts sooner after its prompt, thinking setting or history "
+                "changed. Always a background warm (see POST /v1/cache/warm): it "
+                "answers `skipped` unless the model is loaded and idle, and any real "
+                "request stops it and continues from what it finished. Persists nothing.",
+)
+async def warm_conversation(conv_id: str, request: Request, body: ConversationWarmRequest):
+    started = time.perf_counter()
+    conn = _get_db(request)
+    router = request.app.state.router_instance
+    request_id = resolve_request_id(request.headers.get("x-request-id"), prefix="warm")
+
+    conv = await db.get_conversation(conn, conv_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    model_id, model_config = _conversation_model(router, conv, body.overrides)
+    provider, reason = background_provider(router, model_id)
+    if provider is None:
+        return skipped(request_id, model_id, reason)
+    if is_generating(conv_id):
+        return skipped(request_id, model_id, "busy")
+    rows: list[dict] = conv.get("messages") or []
+    if not rows and not conv.get("system_prompt") and not conv.get("system_media"):
+        return skipped(request_id, model_id, "nothing_to_warm")
+
+    chat_request = await _request_from_store(
+        conn, conv, rows, model_config, body.overrides,
+        continuing=False, dropped={"images": 0, "audio": 0})
+    chat_request.warm_only = True
+    chat_request.background = True
+    if not rows or rows[-1]["role"] != "user":
+        chat_request.thinking_prefix = None  # opens a reply; the next turn is the user's
+    _strip_history_specials(chat_request, provider)
+
+    abort_event = AbortEvent()
+    try:
+        with track_request(request_id, abort_event):
+            return await run_warm(provider, chat_request, request_id, abort_event, started=started)
+    except Exception as e:
+        return map_provider_error(e, provider=provider, log_prefix="[CONV-WARM]")
 
 
 @generate_router.get(

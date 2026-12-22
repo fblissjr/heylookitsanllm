@@ -24,6 +24,7 @@ from fastapi.responses import Response, StreamingResponse
 from heylook_llm.providers.abort import AbortEvent
 from heylook_llm.providers.base import GenerationFailed, InvalidGenerationRequest
 from heylook_llm.busy_response import map_provider_error, model_busy_response
+from heylook_llm.cache_warm import background_provider, run_warm, skipped
 from heylook_llm.providers.common.generation_gate import ModelBusyError
 from heylook_llm import json_codec
 from heylook_llm.request_registry import resolve_request_id, track_request, tracked_stream
@@ -428,7 +429,9 @@ def _refuse_unoffered_depth(router, chat_request) -> None:
         "`system`), open trailing user turns (`open_final_user_turn: true`, "
         "checkpointing right after `<|vision_end|>` or user prefix text so "
         "recurrent/DeltaNet caches overlap visual prefill with parallel STT), "
-        "and cooperative cancellation via `X-Request-ID` + `DELETE /v1/requests/{id}`."
+        "and cooperative cancellation via `X-Request-ID` + `DELETE /v1/requests/{id}`. "
+        "`background: true` makes it opportunistic: it runs only on a loaded, idle "
+        "model and gives way to any real request."
     ),
     response_model=CacheWarmResponse,
 )
@@ -484,59 +487,17 @@ async def _warm_cache(
 
     provider = None
     try:
-        provider = await asyncio.to_thread(router.get_provider, chat_request.model)
-        provider.check_capacity()
-        generator = await asyncio.to_thread(
-            provider.create_chat_completion, chat_request, abort_event
-        )
-    except ModelBusyError as e:
-        return model_busy_response(e, provider)
+        if warm_request.background:
+            provider, reason = background_provider(router, chat_request.model)
+            if provider is None:
+                return skipped(request_id, chat_request.model, reason)
+        else:
+            provider = await asyncio.to_thread(router.get_provider, chat_request.model)
+            provider.check_capacity()
+        resp = await run_warm(provider, chat_request, request_id, abort_event, started=started)
     except Exception as e:
         return map_provider_error(e, provider=provider, log_prefix="[CACHE WARM]")
 
-    telemetry = ChunkTelemetry()
-
-    def consume():
-        with closing(generator):
-            for chunk in generator:
-                telemetry.absorb(chunk)
-
-    from heylook_llm.streaming_utils import run_on_pinned_worker
-
-    try:
-        await run_on_pinned_worker(consume, abort_event=abort_event)
-    except InvalidGenerationRequest as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except GenerationFailed as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-    cache_rep = telemetry.cache
-    prompt_tokens = int(getattr(cache_rep, "prompt_tokens", None) or telemetry.prompt_tokens or 0)
-    cached_tokens = int(getattr(cache_rep, "cached_tokens", 0) or 0)
-    processed_tokens = (
-        int(cache_rep.processed_tokens)
-        if cache_rep is not None
-        else max(0, prompt_tokens - cached_tokens)
-    )
-    outcome = (
-        cache_rep.outcome
-        if cache_rep is not None
-        else ("reused" if cached_tokens > 0 else "cold")
-    )
-    resp = CacheWarmResponse(
-        status="aborted" if abort_event.is_set() else "warmed",
-        model=chat_request.model or getattr(provider, "model_id", "unknown"),
-        request_id=request_id,
-        prompt_tokens=prompt_tokens,
-        cached_tokens=cached_tokens,
-        processed_tokens=processed_tokens,
-        outcome=outcome,
-        vision_cached_images=getattr(cache_rep, "vision_cached_images", None),
-        vision_total_images=getattr(cache_rep, "vision_total_images", None),
-        elapsed_ms=elapsed_ms,
-        open_final_user_turn=bool(warm_request.open_final_user_turn),
-    )
     return Response(
         content=resp.model_dump_json(),
         media_type="application/json",

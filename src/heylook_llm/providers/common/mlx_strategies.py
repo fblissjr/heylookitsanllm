@@ -36,6 +36,9 @@ from .vlm_inputs import (
     vlm_prepare_inputs,
 )
 
+# Prefill step of a background warm; the default step otherwise.
+BACKGROUND_PREFILL_STEP = 512
+
 __all__ = [
     "UnifiedTextStrategy",
     "VLMVisionStrategy",
@@ -965,6 +968,10 @@ def apply_mlx_model_defaults_with_sampling(
         if key not in merged_config and key in provider.config:
             merged_config[key] = provider.config[key]
 
+    if request.background:
+        # A stop lands between steps, so the step is how long a send can wait.
+        merged_config["prefill_step_size"] = min(
+            BACKGROUND_PREFILL_STEP, merged_config.get("prefill_step_size") or BACKGROUND_PREFILL_STEP)
     if request.warm_only:
         merged_config["max_tokens"] = 0
         sampling_values["max_tokens"] = 0

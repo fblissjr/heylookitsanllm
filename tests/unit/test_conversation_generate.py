@@ -1240,3 +1240,50 @@ class TestPreviewNamesUnrenderableMedia:
         body = res.json()
         assert body["dropped_media"]["images"] == 1
         assert body["unrendered_media"] == {}
+
+
+@pytest.mark.unit
+class TestWarm:
+    """POST /{id}/warm prefills what the next generate feeds, and only when idle."""
+
+    @pytest.mark.asyncio
+    async def test_it_feeds_the_provider_what_generate_would(self, ctx):
+        client, store, provider = ctx
+        provider.background_warm = True
+        conv, _ = await make_conv(
+            store, ("user", "hi"), ("assistant", "yo"), system_prompt="Be kind.",
+            params={"enable_thinking": True, "thinking_prefix": "Plan:"})
+        url = f"/v1/conversations/{conv['id']}"
+        over = {"overrides": {"model": "fake-capable"}}
+
+        body = (await client.post(f"{url}/warm", json=over)).json()
+        assert body["status"] == "warmed" and body["model"] == "fake-capable"
+        warmed = provider.last_request
+        assert warmed.warm_only and warmed.background
+        assert warmed.thinking_prefix is None  # the next turn is the user's
+
+        await client.post(f"{url}/generate", json={"user_content": "next", **over})
+        sent = provider.last_request
+        assert [m.model_dump() for m in sent.messages[:-1]] == [m.model_dump() for m in warmed.messages]
+        assert sent.enable_thinking == warmed.enable_thinking is True
+        assert len((await client.get(url)).json()["messages"]) == 4  # the warm stored nothing
+
+    @pytest.mark.asyncio
+    async def test_it_is_skipped_rather_than_loading_or_queueing(self, ctx):
+        client, store, provider = ctx
+        conv, _ = await make_conv(store, ("user", "hi"))
+        empty, _ = await make_conv(store)
+
+        async def reason(cid):
+            body = (await client.post(f"/v1/conversations/{cid}/warm", json={})).json()
+            assert body["status"] == "skipped" and provider.last_request is None
+            return body["reason"]
+
+        assert await reason(conv["id"]) == "unsupported"
+        provider.background_warm = True
+        assert await reason(empty["id"]) == "nothing_to_warm"
+        _ACTIVE[conv["id"]] = _Run(AbortEvent())
+        assert await reason(conv["id"]) == "busy"
+        _ACTIVE.clear()
+        client._transport.app.state.router_instance.loaded_ids = set()
+        assert await reason(conv["id"]) == "not_loaded"

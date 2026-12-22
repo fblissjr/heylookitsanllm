@@ -242,3 +242,11 @@ next-turn boundary (`ab_Qwen3.5-0.8B-MLX-8bit_20261212-173900.json`).
   takes that draw back, or every later seeded token would shift.
 - **Penalties look slow the first time.** Each new history length is a new
   Metal shape. Compare decode loops only after both have run once.
+
+**A background warm meets the keep-alive pulse (v2.0.582).** The Metal
+keep-alive takes the generation gate for a moment after every request. A warm
+that gave up on any busy gate was skipped right after a reply, which is when it
+is most useful. It waits out a short hold (`generation_gate.BACKGROUND_WAIT_S`)
+and gives up only if the holder stays or a request queues. Teardown paths ask
+`router._blocks_teardown`, which stops a warm; the idle unload asks
+`_is_generating`, which does not.

@@ -405,6 +405,16 @@ class ModelRouter:
         # mocked provider as permanently generating and un-unloadable.
         return isinstance(count, int) and count > 0
 
+    def _blocks_teardown(self, model_id: str) -> bool:
+        """Is this model running something a teardown must refuse for?
+
+        A background warm is not: it is asked to stop here, and the drain in
+        the provider's own unload waits for it. The idle unload asks
+        `_is_generating` instead, because it has no reason to stop a warm."""
+        if not self._is_generating(model_id):
+            return False
+        return self.providers[model_id].yield_background() is not True
+
     def _provider_kind(self, model_id: str) -> Optional[str]:
         """The engine family holding ``model_id``'s weights, or None."""
         return getattr(self.providers.get(model_id), "_heylook_provider_kind", None)
@@ -439,7 +449,7 @@ class ModelRouter:
         if not foreign:
             return False
 
-        busy = [m for m in foreign if self._is_generating(m)]
+        busy = [m for m in foreign if self._blocks_teardown(m)]
         if busy:
             from heylook_llm.providers.common.generation_gate import ModelBusyError
             raise ModelBusyError(
@@ -479,7 +489,7 @@ class ModelRouter:
         evict_id = None
         blocked_by_generation = []
         for model_id in self.providers:
-            if self._is_generating(model_id):
+            if self._blocks_teardown(model_id):
                 blocked_by_generation.append(model_id)
                 continue
             evict_id = model_id
@@ -729,7 +739,7 @@ class ModelRouter:
     def clear_cache(self):
         """Clear all loaded models from cache."""
         with self.cache_lock:
-            busy = [mid for mid in self.providers if self._is_generating(mid)]
+            busy = [mid for mid in self.providers if self._blocks_teardown(mid)]
             if busy:
                 from heylook_llm.providers.common.generation_gate import ModelBusyError
                 raise ModelBusyError(
@@ -906,7 +916,7 @@ class ModelRouter:
         Raises RuntimeError if the model is generating and force=False.
         """
         with self.cache_lock:
-            if self._is_generating(model_id) and not force:
+            if self._blocks_teardown(model_id) and not force:
                 raise RuntimeError(
                     f"Model '{model_id}' is generating. "
                     f"Stop the generation, or use force=True to override."

@@ -271,6 +271,7 @@ export async function loadModelNow(ctx) {
   }
   if (!ctx.alive) return;
   await refreshLoadedIds(ctx, { force: true });
+  if (ctx.alive) ctx.chat.warmSoon();
   const running = contextRunning(s.adminRows.get(id));
   if (summary && running && ctx.alive) ctx.chat.showStatus(`${summary} Context ${formatTokens(running)}.`);
 }
@@ -347,6 +348,7 @@ export function commitModelSwitch(ctx, to) {
   if (s.activeId) {
     const convId = s.activeId;
     api.updateConversation(convId, { model_id: to })
+      .then(() => { if (ctx.alive && s.activeId === convId) ctx.chat.warmSoon(); })
       .catch((err) => {
         console.warn('model_id save failed', err);
         if (ctx.alive && s.activeId === convId) {

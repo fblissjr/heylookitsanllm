@@ -17,6 +17,7 @@ Route modules in src/heylook_llm/:
 ├── auth_api.py                  # Browser session sign-in & logout: GET/POST /login, POST /logout
 ├── audio_api.py                 # Isolated MLX + CoreAI ANE STT (with stateless WAV acoustics via audio_acoustics.py), streaming PCM16 TTS, and model-agnostic named voices (`voice_store.py`): /v1/audio/{transcriptions,speech,voices}
 ├── embeddings_api.py            # Multimodal embeddings: POST /v1/embeddings
+├── cache_warm.py                # Runs one prefill-only warm for /v1/cache/warm and /v1/conversations/{id}/warm
 ├── messages_api.py              # THE inference wire: POST /v1/messages, POST /v1/cache/warm
 ├── conversation_generate_api.py # Server-owned generation: POST /v1/conversations/{id}/generate, DELETE .../generate, POST .../generate/reasoning-end
 ├── conversation_api.py          # Conversation & message CRUD: /v1/conversations/*

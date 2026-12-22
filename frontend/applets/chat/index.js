@@ -48,6 +48,7 @@ import {
   LAST_CONV_KEY, renderConvList, newConversation, selectConversation,
   resyncMessages, stopRemoteWatch, stopRemote, refreshAfterResume,
 } from './sidebar.js';
+import { cancelWarm, touchesPrompt, warmSoon } from './warm.js';
 
 const DRAFT_PROMPT_KEY = STORAGE_KEYS.CHAT_DRAFT_PROMPT;
 const PAINT_INTERVAL_MS = 66;
@@ -212,6 +213,7 @@ export default createApplet({
       paintSendBtn,
       setSendButton: (remoteGenerating) => setSendButton(s, remoteGenerating),
       refreshLoadedIds: (opts) => refreshLoadedIds(ctx, opts),
+      warmSoon: () => warmSoon(ctx),
       adoptSavedRows: (rows) => adoptSavedRows(ctx, rows),
       adoptPresetIds: (conv) => setLocalPresetStack(ctx, extractPresetIds(conv)),
     };
@@ -220,8 +222,13 @@ export default createApplet({
 
     s.presetBar.refresh().then(() => { if (ctx.alive) s.presetBar.syncIndicator(); });
 
+    const saveConversation = async (id, body, opts) => {
+      const saved = await api.updateConversation(id, body, opts);
+      if (ctx.alive && s.activeId === id && touchesPrompt(body)) warmSoon(ctx);
+      return saved;
+    };
     s.docWriter = createDocumentWriter({
-      update: api.updateConversation,
+      update: saveConversation,
       onError: (msg) => showStatus(ctx, msg, true),
     });
     s.paint = ctx.throttleTime(() => paintStream(ctx), PAINT_INTERVAL_MS);
@@ -276,7 +283,7 @@ export default createApplet({
 
     s.paramsBinder = s.settingsBag.bindDocument({
       activeId: () => savableId(ctx),
-      updateDoc: (id, body, opts) => api.updateConversation(id, body, opts),
+      updateDoc: saveConversation,
       onError: (err) => showStatus(ctx, `Settings save failed: ${err.message}`, true),
       onHide: ctx.onHide,
     });
@@ -285,6 +292,7 @@ export default createApplet({
       scheduleDraftPromptWrite.flush();
       s.scheduleDraftSave.cancel();
       saveComposerDrafts(ctx);
+      cancelWarm(ctx);
       clearTimeout(s.recoveryTimer);
       clearTimeout(s.resyncTimer);
       clearTimeout(s.thinkEchoTimer);
@@ -1142,6 +1150,7 @@ async function deleteMessage(ctx, msg) {
     if (s.statusEl.textContent.startsWith('Delete failed:')) showStatus(ctx, '');
     s.messages = s.messages.filter((m) => m.id !== msg.id);
     renderMessages(ctx);
+    warmSoon(ctx);
   } catch (err) {
     if (ctx.alive) showStatus(ctx, `Delete failed: ${err.message}`, true);
     if (ctx.alive) resyncMessages(ctx, convId);

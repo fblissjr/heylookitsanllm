@@ -128,6 +128,42 @@ class TestGenerationGateCancel:
 
 
 @pytest.mark.unit
+class TestGenerationGateBackground:
+    """A background holder (a cache warm) never makes anyone else wait long."""
+
+    @staticmethod
+    def _hold_until_asked(gate):
+        asked = threading.Event()
+        gate.acquire(on_wanted=asked.set)
+        threading.Thread(target=lambda: (asked.wait(5), gate.release())).start()
+        return asked
+
+    @pytest.mark.parametrize("newcomer", [
+        pytest.param({}, id="a_request"),
+        pytest.param({"cancel_check": lambda: False}, id="a_cancellable_request"),
+        pytest.param({"on_wanted": lambda: None}, id="a_newer_background_holder"),
+    ])
+    def test_it_gives_way(self, newcomer):
+        gate = GenerationGate(max_waiting=0)
+        asked = self._hold_until_asked(gate)
+        gate.check_capacity()  # does not count as a running generation
+        assert not asked.is_set()
+        gate.acquire(**newcomer)
+        assert asked.is_set() and gate.busy
+        gate.release()
+
+    def test_it_never_waits_out_a_request_but_does_a_passing_pulse(self):
+        gate = GenerationGate()
+        gate.acquire()
+        with pytest.raises(GenerationCancelled):
+            gate.acquire(on_wanted=lambda: None)
+        assert gate.waiting == 0 and gate.ask_to_yield() is False
+        threading.Timer(0.1, gate.release).start()  # a keep-alive pulse ending
+        gate.acquire(on_wanted=lambda: None)
+        gate.release()
+
+
+@pytest.mark.unit
 class TestGenerationGateSnapshot:
     # snapshot/busy/waiting track acquire, queue and release; capacity is
     # max_waiting + 1. Every row also checks the gate is idle after release.

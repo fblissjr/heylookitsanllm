@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.582] - 2026-12-22
+
+Chat reads a changed prompt before you press Send, so the reply no longer waits for it.
+
+- **`POST /v1/conversations/{id}/warm`:** prefills the stored conversation as the next send would feed it. Generate, prompt preview and warm now build their request in one function (`_request_from_store`).
+- **`background: true` on `POST /v1/cache/warm`:** the same behaviour for apps that hold their own history. A background warm runs only on a loaded, idle MLX model. A real request, a newer warm, a model switch or an unload stops it, and the finished part is kept. gguf answers `skipped`.
+- **Generation gate:** background holders (`acquire(on_wanted=...)`). They never queue, and they do not count toward the busy limit.
+- **Chat (`warm.js`):** warms after opening a conversation, a finished reply, a model load, a message edit or delete, and a change to the system prompt, thinking or model. Sampler changes do not warm. Nothing is shown and failures are ignored.
+- **`cache_warm.py`:** runs the warm for both routes; it was inline in `messages_api.py`.
+- **Checked live** on Gemma 4 31B (4-bit): send after a warm, send during a warm in the same chat and in another, a newer warm, an unload during a warm. `media_matrix.py images` rerun on Gemma 4 26B with the MLX build from 2.0.581.
+
 ## [2.0.581] - 2026-12-22
 
 Gemma 4 speculative decoding: draft sizes that fit each target, and the fast attention kernel kept on the newest MLX.

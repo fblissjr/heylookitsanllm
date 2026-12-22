@@ -33,7 +33,8 @@ def test_router_evict_foreign_providers_reloops_capacity_check_and_clear_cache_b
     router.app_config = cfg
 
     # Busy provider refuses router.clear_cache()
-    busy_provider = SimpleNamespace(active_generations=1, unload=lambda: None)
+    busy_provider = SimpleNamespace(active_generations=1, unload=lambda: None,
+                                    yield_background=lambda: False)
     router.providers["busy"] = busy_provider
     with pytest.raises(ModelBusyError):
         router.clear_cache()

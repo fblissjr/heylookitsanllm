@@ -148,6 +148,9 @@ const ROUTES = {
   // Same mode/message_id/overrides vocabulary as generate; persists nothing;
   // 409 when the model is not resident (a preview never loads a model).
   previewPrompt:     ['POST', (id) => `/v1/conversations/${id}/prompt`, true],
+  // Prefill what the next send would feed, in the background. Best effort:
+  // answers `skipped` when the model is not loaded or busy.
+  warmConversation:  ['POST', (id) => `/v1/conversations/${id}/warm`, true],
   // Is a run going for this conversation? One small answer, no store read.
   generationStatus:  ['GET', (id) => `/v1/conversations/${id}/generate`],
   deleteMessage:     ['DELETE', (id, msgId) => `/v1/conversations/${id}/messages/${msgId}`],

@@ -283,6 +283,7 @@ def warm_to_chat_request(request: CacheWarmRequest) -> ChatRequest:
         tools=anthropic_tools_to_openai(request.tools),
         tool_choice=anthropic_tool_choice_to_openai(request.tool_choice),
         warm_only=True,
+        background=request.background,
         open_final_user_turn=bool(request.open_final_user_turn),
     )
 

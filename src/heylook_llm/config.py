@@ -431,6 +431,11 @@ class ChatRequest(BaseModel):
         description="Internal flag set by POST /v1/cache/warm: run prefill and "
                     "populate prefix caches with zero generated tokens.",
     )
+    background: bool = Field(
+        default=False,
+        description="Internal flag, warm_only requests only: run when nothing "
+                    "else wants the model and stop as soon as something does.",
+    )
     open_final_user_turn: bool = Field(
         default=False,
         description="When warm_only=True, omit the closing delimiter of the "

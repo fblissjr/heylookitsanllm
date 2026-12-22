@@ -90,6 +90,7 @@ class MLXProvider(BaseProvider):
     """MLX inference provider over native ``B=1`` modules and optional ``mlx-lm``."""
 
     provider_name = "mlx"
+    background_warm = True
 
     def __init__(self, model_id: str, config: Dict, verbose: bool):
         super().__init__(model_id, config, verbose)
@@ -262,7 +263,8 @@ class MLXProvider(BaseProvider):
 
         queue_wait_start = time.perf_counter()
         try:
-            self._gen_gate.acquire(cancel_check=abort_event.is_set)
+            on_wanted = abort_event.set if request.background else None
+            self._gen_gate.acquire(cancel_check=abort_event.is_set, on_wanted=on_wanted)
         except GenerationCancelled:
             return
         queue_wait_ms = (time.perf_counter() - queue_wait_start) * 1000.0

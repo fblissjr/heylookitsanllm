@@ -392,6 +392,17 @@ class TestOneEngineFamilyResident(unittest.TestCase):
             r.get_provider('m-gguf')
         assert set(r.providers) == {'m-mlx-a'}
 
+        # A background warm is not such a request: it is asked to stop and the
+        # load goes ahead.
+        warming = r.providers['m-mlx-a']
+
+        def stop():
+            warming._active_generations = 0
+            return True
+        warming.yield_background = stop
+        r.get_provider('m-gguf')
+        assert set(r.providers) == {'m-gguf'}
+
     def test_the_resident_kind_comes_from_the_LOADED_object_not_the_config(self):
         """A reload can change a model's provider in models.toml while it is
         resident. The rule must reason about what is IN MEMORY, so the kind is

@@ -309,6 +309,7 @@ export async function selectConversation(ctx, convId, { preserveAttachments = fa
     const notes = [removed, leaving && `"${leaving}" keeps generating — it will finish on the server `
       + 'and be there when you come back.'].filter(Boolean);
     if (notes.length) ctx.chat.showStatus(notes.join(' '));
+    ctx.chat.warmSoon();
   } catch (err) {
     if (ctx.alive && s.activeId === convId) {
       s.loadFailedId = convId;

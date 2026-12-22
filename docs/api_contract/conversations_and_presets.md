@@ -105,6 +105,13 @@ truncate→stream→persist sequences):**
     (v1.67.0): the store is the request's BASE, but panel writes to it are
     debounced/async — overrides carry the user's live intent past that
     window. A client with no such window can omit them.
+- `POST /{id}/warm` `{overrides?}` → the `/v1/cache/warm` response (v2.0.582).
+  Prefills the stored conversation as the next send would feed it, built by the
+  request builder generate uses, up to where the next user turn starts. Always a
+  background warm (`messages_and_inference.md`): 200 `skipped` when the model is
+  not loaded or busy, never a load, never a wait. Persists nothing. v3 calls it
+  shortly after a conversation opens, a reply finishes, or the system prompt,
+  thinking settings, model or a message changes.
 - `POST /{id}/prompt` `{mode, message_id?, user_content?, overrides?,
   edits?:{message_id?,content?,thinking?}}` → `{prompt, model_id, provider,
   mode, continuation:"thinking"|"content"|null, dropped_media, unrendered_media,

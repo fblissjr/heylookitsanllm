@@ -393,6 +393,14 @@ class CacheWarmRequest(BaseModel):
         default=None,
         description="Tool declarations matching the subsequent `/v1/messages` request.",
     )
+    background: bool = Field(
+        default=False,
+        description=(
+            "Run only when nothing else wants the model: never loads a model, never "
+            "queues, and stops as soon as a real request (or a newer background warm) "
+            "arrives, keeping what it finished. Answers `skipped` when it did not run."
+        ),
+    )
     tool_choice: Optional[ToolChoice] = Field(
         default=None,
         description="Tool choice policy matching the subsequent `/v1/messages` request.",
@@ -410,8 +418,12 @@ class CacheWarmRequest(BaseModel):
 class CacheWarmResponse(BaseModel):
     """Response body for POST /v1/cache/warm."""
 
-    status: Literal["warmed", "aborted"] = Field(
-        description="Whether prefill completed (`warmed`) or was cancelled (`aborted`)."
+    status: Literal["warmed", "aborted", "skipped"] = Field(
+        description="Whether prefill completed (`warmed`), was stopped partway (`aborted`, "
+                    "keeping what it finished), or a background warm did not run (`skipped`)."
+    )
+    reason: Optional[Literal["not_loaded", "unsupported", "busy", "nothing_to_warm"]] = Field(
+        default=None, description="Why a background warm was `skipped`."
     )
     model: str = Field(description="Model ID warmed.")
     request_id: str = Field(description="Tracked request ID (same as `X-Request-ID`).")

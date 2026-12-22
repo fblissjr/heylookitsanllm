@@ -610,6 +610,15 @@ class BaseProvider(ABC):
         implementations that don't support cancellation may ignore it."""
         raise NotImplementedError
 
+    # Whether a warm can run in the background here: stopping partway keeps
+    # what it finished, and it gives the engine up within one prefill step.
+    background_warm = False
+
+    def yield_background(self) -> bool:
+        """Ask a background warm running here to stop; True when one was."""
+        gate = getattr(self, "_gen_gate", None)
+        return gate is not None and gate.ask_to_yield()
+
     def check_capacity(self) -> None:
         """Raise if the provider is too busy to accept another request.
 

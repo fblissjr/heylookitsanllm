@@ -1538,6 +1538,54 @@ async function main() {
       );
     });
 
+    // Warming: a change to what the model is fed is prefilled before the next
+    // send; a change to how it is sampled is not. Watches the page's requests.
+    await suite.check('a prompt change warms the conversation, a sampler change does not', async () => {
+      const conv = await api('POST', '/v1/conversations', {
+        title: 'E2E Warm', model_id: MODEL, system_prompt: 'Be brief.' });
+      const warms = (from) => page.requests.slice(from)
+        .filter((r) => r.method === 'POST' && r.url.endsWith(`/v1/conversations/${conv.id}/warm`)).length;
+      const until = async (from, n, what) => {
+        for (let i = 0; i < 40 && warms(from) < n; i += 1) await sleep(100);
+        assert(warms(from) === n, `${what}: ${warms(from)} warm requests, expected ${n}`);
+      };
+      try {
+        await page.reload();
+        await page.waitFor(() => document.getElementById('main').dataset.mounted === 'chat', 'chat to mount');
+        await selectConv(page, conv);
+        await until(0, 1, 'opening it');
+
+        let mark = page.requests.length;
+        await page.js(() => document.querySelector('.chat__sysprompt-chip')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.drawer[open] .sysprompt-card__preview')), 'the prompt card');
+        await page.waitFor(() => Boolean(document.getElementById('set-temperature')), 'the temperature field');
+        await page.js(() => {
+          const box = document.getElementById('set-temperature');
+          box.value = '0.35';
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+          box.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await sleep(2200);
+        const saved = await api('GET', `/v1/conversations/${conv.id}`);
+        assert(saved.params.temperature === 0.35, `the temperature was not saved: ${JSON.stringify(saved.params)}`);
+        await until(mark, 0, 'changing the temperature');
+
+        mark = page.requests.length;
+        await page.js(() => document.querySelector('.sysprompt-card__preview').click());
+        await page.waitFor(() => Boolean(document.querySelector('.sysprompt-sheet[open] .sysprompt-input')), 'the prompt editor');
+        await page.js(() => {
+          const box = document.querySelector('.sysprompt-sheet .sysprompt-input');
+          box.value = 'Be very brief.';
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+          document.querySelector('.sysprompt-sheet__done').click();
+        });
+        await until(mark, 1, 'editing the system prompt');
+      } finally {
+        await page.js(() => document.querySelector('.drawer__close')?.click());
+        await api('DELETE', `/v1/conversations/${conv.id}`);
+      }
+    });
+
     // A phone-shaped, touch-only viewport with the root font shrunk the way a
     // small iOS Text Size shrinks it. Holds two CSS rules, both of which only
     // WebKit acts on: fields stay at or above the size under which iOS zooms

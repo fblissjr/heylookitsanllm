@@ -20,7 +20,7 @@ sets no token); everything else is open.
 | `GET /v1/capabilities` | Server version, features, Metal info (§1) |
 | `POST /v1/models/{id}/load[?warm=true&warm_vision=true]` | Pay a model load up front; works for chat, embedding, and isolated audio models (§3) |
 | `POST /v1/messages/branches` | 2 to 8 replies from one shared prefill on MLX models with `shared_prefix_batch` (§3) |
-| `POST /v1/cache/warm` | Prefill-only prefix cache warm (system-only or `open_final_user_turn: true` media overlap; honors `X-Request-ID` cancel) |
+| `POST /v1/cache/warm` | Prefill-only prefix cache warm (system-only or `open_final_user_turn: true` media overlap; `background: true` runs only on an idle model and gives way to real requests; honors `X-Request-ID` cancel) |
 | `POST /v1/models/{id}/image-plan` | Tokens, resize target, and optional `max_tokens` patch-aligned budget solver per image size — exact when resident, static `estimated: true` when unloaded with patch geometry (409 otherwise, 400 text-only; §3, `api_contract.md` "Image plan") |
 | `DELETE /v1/requests/{request_id}` | Cancel by `X-Request-ID` across `/v1/messages`, `/v1/cache/warm`, `/v1/embeddings`, and `/v1/audio/*` (§6) |
 | `POST /v1/requests/{request_id}/reasoning-end` | Close the open thinking block early, by `X-Request-ID` (§6) |
@@ -44,6 +44,7 @@ request itself.
 | `POST /v1/conversations/{id}/generate`, `GET /v1/conversations/{id}/generate` | Start generation into the conversation (`mode`: append, regenerate, continue; same SSE grammar as `/v1/messages`, plus a final `heylook_saved` event carrying the stored rows; an `error` event may precede it while a partial still persists; runs detached and outlives client disconnect), or poll `{generating: bool}` |
 | `DELETE /v1/conversations/{id}/generate` | Stop the active generation; the partial persists |
 | `POST /v1/conversations/{id}/generate/reasoning-end` | Close the active generation's open thinking block early (§6) |
+| `POST /v1/conversations/{id}/warm` | Prefill the conversation in the background after changing it, so the next reply starts sooner (loaded MLX models only) |
 | `POST /v1/conversations/{id}/prompt` | The exact prompt string the model would see, rendered by the model's own template (resident models only) |
 | `GET /v1/conversations/{id}/media/{media_id}` | A stored image, audio, or video blob (supports HTTP `Range`); stored messages reference media by this URL |
 | `GET /v1/conversations/{id}/system-media/{media_id}` | A stored conversation `system_media` image blob |

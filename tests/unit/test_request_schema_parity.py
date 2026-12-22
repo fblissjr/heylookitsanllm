@@ -57,6 +57,11 @@ INTERNAL_ONLY = {
         "prefill-only prefix cache warm flag (0 generated tokens), set exclusively by "
         "POST /v1/cache/warm (CacheWarmRequest -> warm_to_chat_request); never exposed on /v1/messages"
     ),
+    "background": (
+        "opportunistic warm that gives way to any request, set by the warm routes "
+        "(CacheWarmRequest.background, POST /v1/conversations/{id}/warm); a reply "
+        "someone waits for is never background"
+    ),
     "open_final_user_turn": (
         "POST /v1/cache/warm flag (CacheWarmRequest.open_final_user_turn) that leaves the "
         "trailing user turn open before its closer so recurrent/DeltaNet caches checkpoint "

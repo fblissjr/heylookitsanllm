@@ -511,6 +511,10 @@ async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, 
     }
   }
 
+  // The next turn may not reuse all of this one: a template that drops earlier
+  // thinking makes the server re-read the reply that followed it.
+  ctx.chat.warmSoon();
+
   // Zero-jump handoff from streaming DOM -> settled DOM: preserve a manually
   // opened thinking block, keep tail-followers pinned cleanly, and compensate
   // scrollTop pixel-for-pixel when the user scrolled up to read mid-reply.
