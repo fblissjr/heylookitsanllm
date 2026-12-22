@@ -1126,6 +1126,10 @@ def cache_report(
             reason="prompt is too short for prefix reuse",
             **vis_kw,
         )
+    if miss_reason == "rotating_min_match_len" and best_rejected_len < APC_EXACT_MIN_TOKENS:
+        # Only the template's opening tokens matched, as they do between any
+        # two prompts: nothing worth keeping was lost to the window.
+        miss_reason = "no_common_prefix"
     if miss_reason == "rotating_min_match_len":
         return CacheReport(
             prompt_tokens=prompt_tokens,

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.584] - 2026-12-22
+
+- **Chat and Loom start on the loaded model.** With nothing chosen yet, the model picker took the first row in the list, so the first send could swap out the model another app was using.
+- **Cache misses on Gemma say what happened.** A prompt that shared only the template's opening tokens was reported as `rotating_min_match_len`. It is now `no_common_prefix`; the window is named only when it cost a longer shared prefix.
+
 ## [2.0.583] - 2026-12-22
 
 Small fixes from a tour of every page, and no more mlx-vlm in the repo's probes.

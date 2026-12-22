@@ -176,6 +176,8 @@ export default createApplet({
         return [];
       }),
       ctx.server.getPresets({ signal: ctx.signal }).catch(() => []),
+      // Before the picker fills: it starts on the loaded model.
+      ctx.server.getAdminModels({ signal: ctx.signal }).catch(() => []),
     ]);
     if (!ctx.alive) return;
 

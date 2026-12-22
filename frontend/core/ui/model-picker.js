@@ -106,7 +106,10 @@ export function createModelPicker({
     } else if (placeholderOption && prev === (placeholderOption.value ?? '')) {
       el.value = placeholderOption.value ?? '';
     } else if (visibleRows.length) {
-      el.value = visibleRows[0].id;
+      // Nothing chosen yet: start on the model already in memory. The first
+      // row in the list would swap it out on the first send.
+      const resident = visibleRows.find((m) => loadedIds.has(m.id) || server?.loadedIds?.has(m.id));
+      el.value = (resident ?? visibleRows[0]).id;
     } else {
       el.value = '';
     }

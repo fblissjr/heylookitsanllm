@@ -363,6 +363,8 @@ export default createApplet({
         if (ctx.alive) showStatus(ctx, `Could not load conversations: ${err.message}`, true);
         return { conversations: [], failed: true };
       }),
+      // Before the picker fills: with no conversation it starts on the loaded model.
+      ctx.server.getAdminModels({ signal: ctx.signal }).catch(() => []),
     ]);
     if (!ctx.alive) return;
 

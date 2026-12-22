@@ -334,6 +334,14 @@ def test_cache_report_granular_causes_and_non_consuming_hit():
     )
     assert rep_ncp.cause == "no_common_prefix"
 
+    # The window is blamed only when it cost a prefix worth reusing; any two
+    # prompts share the template's opening tokens.
+    for shared, cause in ((3, "no_common_prefix"), (2000, "rotating_min_match_len")):
+        rep_rot = vlm_engine.cache_report(
+            3000, 0, miss_reason="rotating_min_match_len", best_rejected_len=shared
+        )
+        assert rep_rot.cause == cause
+
     rep_salt = vlm_engine.cache_report(
         100, 0, has_media=True, miss_reason="salt_mismatch"
     )
