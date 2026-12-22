@@ -31,8 +31,11 @@ from heylook_llm.models._primitives.kernels.moe_kernels import (
     get_gemma4_moe_plan,
     run_fused_gemma4_moe,
 )
+from heylook_llm.models._primitives.speculative_ops import mtp_next_block_size
 from heylook_llm.models.registry import (
+    GEMMA4_BLOCK_TOTAL_BY_TARGET_WIDTH,
     canonical_native_model_type,
+    match_native_drafter_spec,
     resolve_loader_backend,
 )
 from heylook_llm.providers.common.prompt_pass import _plan_chunk_stops
@@ -431,6 +434,14 @@ def test_native_gemma4_assistant_drafter_and_speculative_session():
     assert nat_cfg.block_size == 7
     nat_draft = Gemma4AssistantDraftModel(nat_cfg)
     assert nat_draft.default_runtime_block_size == 5
+    # The Models page (registry spec) and the loaded drafter agree per target.
+    spec = match_native_drafter_spec(draft_raw)
+    for width, total in GEMMA4_BLOCK_TOTAL_BY_TARGET_WIDTH.items():
+        cfg = Gemma4AssistantConfig.from_dict({**draft_raw, "backbone_hidden_size": width})
+        drafter = Gemma4AssistantDraftModel(cfg)
+        assert drafter.default_runtime_block_size == total
+        assert spec.block_total({**draft_raw, "backbone_hidden_size": width}) == total
+        assert mtp_next_block_size(drafter, total, cfg.block_size, 100) == total
     nn.quantize(nat_draft, group_size=64, bits=8)
     mx.eval(target.parameters(), nat_draft.parameters())
     assert nat_draft.bind_runtime_optimizations()
@@ -806,7 +817,7 @@ def test_d512_verify_chunk_parity_and_offswitch(monkeypatch):
     mx.random.seed(0)
     k = mx.random.normal((1, 4, 256, 512), dtype=mx.bfloat16)
     v = mx.random.normal((1, 4, 256, 512), dtype=mx.bfloat16)
-    for q_len in (4, 5, 6, 7):
+    for q_len in (1, 2, 3, 4, 5, 6, 7):
         monkeypatch.delenv("HEYLOOK_D512_VERIFY_CHUNK", raising=False)
         q = mx.random.normal((1, 32, q_len, 512), dtype=mx.bfloat16)
         assert attn_mod._d512_verify_chunk_size(q, k, v, "causal", None, None) == 3
@@ -835,10 +846,8 @@ def test_d512_verify_chunk_parity_and_offswitch(monkeypatch):
             mask="causal",
         )
         assert float(mx.max(mx.abs(out_f32 - ref)).item()) < 1e-3, f"L={q_len} f32 mismatch"
-        # PyPI MLX 0.33.0 lacks #5155 and uses unfused BF16 at ctx=256.
-        if tuple(int(p) for p in mx.__version__.split(".")[:2]) >= (0, 34):
-            max_err = float(mx.max(mx.abs(out_chunked - ref)).item())
-            assert max_err < 0.03, f"L={q_len} max_err={max_err}"
+        max_err = float(mx.max(mx.abs(out_chunked - ref)).item())
+        assert max_err < 0.03, f"L={q_len} max_err={max_err}"
 
         monkeypatch.setenv("HEYLOOK_D512_VERIFY_CHUNK", "0")
         assert (

@@ -322,15 +322,28 @@ Chunking `mask="causal"` `D=512` verify queries in
 `gemma4_verify_kernel.py` (`max_rows=2` on gen 14) with zero custom Metal code
 and keeps accuracy within BF16 rounding.
 
-Two traps to avoid repeating: never apply this chunking to `D=256` sliding
-layers (stock native `window_size` SDPA beats looping there), and note that
-`Gemma4AssistantDraftModel` intentionally leaves `prefer_requested_block_size`
-unset so `effective_mtp_block_size` keeps `block_size=4` unless acceptance hits
-the cap-hit threshold (fixed wider blocks regressed short decode in the
-unclamped sweep). On PyPI MLX `0.33.0` without `#5155`, `D=512` at short
-context stays unfused regardless of chunking, so the unit test gates its BF16
-error assertion on MLX `>= 0.34`. Records: `internal/log/log_2026-12-20.md`
+Never apply this chunking to `D=256` sliding layers (stock native
+`window_size` SDPA beats looping there). Records: `internal/log/log_2026-12-20.md`
 and `data/perf/ab_gemma-4-31B-it-qat-4bit-g32_d512_chunk_20261220.json`.
+
+MLX `#5205` (2026-12-22) then sent every `D=512` query longer than one token,
+and single tokens over short contexts, to the unfused BF16 path, which made the
+chunks slower than no chunks and lost the accuracy. The fused kernel is still
+there: each launch runs inside `mx.config.scoped_update(MLX_SDPA_D512_MIN_KL=0)`
+(thread-local, read when the op is built). Half precision only: the float32
+kernel allows fewer threads per threadgroup and raises at the same chunk. After
+an MLX update, check this route's speed as well as its output; the unit test
+only sees the accuracy.
+
+Draft size follows the target, not the drafter config
+(`registry.GEMMA4_BLOCK_TOTAL_BY_TARGET_WIDTH`). An earlier sweep kept the dense
+31B at a short block; it compared single sampled replies, whose text changes
+with the block size. Pool acceptance by draft position over several prompts and
+combine it with the median round time instead.
+
+A script that imports an engine module before `scripts/_inproc.py` used to
+measure the venv's PyPI MLX without saying so. `_inproc` now activates the
+overlay on import; print `mx.__version__` in any new instrument anyway.
 
 ## Recent MLX and model invariants
 

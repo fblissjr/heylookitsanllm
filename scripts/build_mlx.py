@@ -7,10 +7,11 @@
 Mirrors ``scripts/build_llama.py`` for the entire MLX stack, keeping
 ``pyproject.toml`` and ``uv.lock`` on clean PyPI releases while your machine
 tracks upstream ``main`` (and recommended open PRs) under ``~/.heylook/``:
-  - ``mlx-vlm`` (and optional ``--with`` / ``--only`` pure-Python packages) ->
-    ``~/.heylook/overlays/<pkg>`` (``$HEYLOOK_OVERLAYS_DIR``)
   - ``mlx`` C++/Metal wheel unpacked -> ``~/.heylook/mlx/overlay``
-    (``$HEYLOOK_MLX_DIR/overlay``)
+    (``$HEYLOOK_MLX_DIR/overlay``); the only default target
+  - pure-Python packages named with ``--with`` / ``--only`` ->
+    ``~/.heylook/overlays/<pkg>`` (``$HEYLOOK_OVERLAYS_DIR``). The engine does
+    not import ``mlx-vlm``; stage it only for comparisons.
 
 ``src/heylook_llm/mlx_overlay.py`` auto-discovers every staged overlay at
 ``heylookllm`` and worker startup with zero config, standing down automatically
@@ -41,13 +42,13 @@ then deletes it. The checkout, its incremental build tree, the staged overlay,
 the manifest, and ``.venv`` are never touched, so a running server is safe.
 
 Examples:
-  uv run scripts/build_mlx.py                         # update mlx-vlm (main) + mlx (main + recommended PRs)
+  uv run scripts/build_mlx.py                         # update mlx (main + recommended PRs)
   uv run scripts/build_mlx.py --status                # inspect mlx + pure-Python overlays + .venv versions
   uv run scripts/build_mlx.py --only mlx-vlm          # refresh mlx-vlm only (fast, no C++ compile)
   uv run scripts/build_mlx.py --only mlx --no-prs     # build clean mlx main with no PRs
   uv run scripts/build_mlx.py --only mlx --rev release --no-prs
   uv run scripts/build_mlx.py --verify-compile        # full Metal compile of the staged rev; stages nothing
-  uv run scripts/build_mlx.py --with transformers     # also track transformers main alongside mlx-vlm + mlx
+  uv run scripts/build_mlx.py --with transformers     # also track transformers main alongside mlx
   uv run scripts/build_mlx.py --remove mlx-vlm        # remove one overlay (or `--remove` / `--remove all`)
   uv run scripts/build_mlx.py --prune-wheels          # prune old mlx-*.whl files (keeps 2 newest + active)
   uv run scripts/build_mlx.py --upgrade-pypi          # opt-in `uv lock --upgrade && uv sync` before syncing
@@ -205,7 +206,7 @@ def resolve_targets(
     only: list[str] | tuple[str, ...] = (),
     with_pkgs: list[str] | tuple[str, ...] = (),
 ) -> list[str]:
-    """Compute ordered update targets: defaults (``mlx-vlm``, ``mlx``) or ``--only``."""
+    """Compute ordered update targets: defaults (``mlx``) or ``--only``."""
     if only and with_pkgs:
         die("cannot combine --only and --with")
     if only:
@@ -1644,7 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         metavar="PKG",
-        help="also stage additional pure-Python package(s) (e.g. `transformers`) alongside default mlx-vlm + mlx; repeatable",
+        help="also stage additional pure-Python package(s) (e.g. `transformers`) alongside the default mlx; repeatable",
     )
     ap.add_argument(
         "--rev",

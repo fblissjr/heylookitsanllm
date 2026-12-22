@@ -18,11 +18,12 @@ from .capabilities import (
     mlx_sdpa_supports_window_size,
 )
 
-# On Apple GPU gen 13/14, MLX sdpa_vector_2pass spills severely at D=512 when
-# gqa * q_len hits 32 (1024 threads/TG), and > 32 falls off to unfused BF16.
-# Chunking queries so gqa * chunk <= 24 keeps every launch on the fast path.
+# On Apple GPU gen 13/14, MLX's two-pass vector kernel is the fast and accurate
+# route for short D=512 queries, but only while gqa * q_len <= 24: 32 spills
+# (1024 threads/TG) and more has no kernel. MLX (#5205) sends q_len > 1 and
+# short keys to unfused BF16 unless its MLX_SDPA_D512_MIN_KL cutoff is 0. Half
+# precision only: the float32 kernel allows fewer threads and raises.
 _D512_VERIFY_MAX_SIMDS = 24
-_D512_VERIFY_MIN_Q = 4
 _D512_VERIFY_MAX_Q = 8
 
 
@@ -37,30 +38,35 @@ def _d512_verify_chunk_size(
     if (
         window_size is not None
         or sinks is not None
-        or not isinstance(mask, str)
-        or mask != "causal"
+        or not hasattr(queries, "shape")
         or queries.ndim != 4
         or not hasattr(keys, "shape")
         or keys.ndim != 4
         or int(queries.shape[-1]) != 512
         or int(values.shape[-1]) != 512
+        or queries.dtype not in (mx.bfloat16, mx.float16)
     ):
         return None
     q_len = int(queries.shape[-2])
     k_len = int(keys.shape[-2])
-    if not (_D512_VERIFY_MIN_Q <= q_len <= _D512_VERIFY_MAX_Q) or q_len > k_len:
+    if not 1 <= q_len <= _D512_VERIFY_MAX_Q or q_len > k_len:
+        return None
+    # One query may attend to every key, so "no mask" means the same as causal.
+    if not (isinstance(mask, str) and mask == "causal") and not (
+        mask is None and q_len == 1
+    ):
         return None
     hq, hkv = int(queries.shape[1]), int(keys.shape[1])
     if hkv <= 0 or hq % hkv != 0:
         return None
     gqa = hq // hkv
-    if gqa * q_len <= _D512_VERIFY_MAX_SIMDS:
+    if gqa > _D512_VERIFY_MAX_SIMDS:
         return None
     if not env_enabled("HEYLOOK_D512_VERIFY_CHUNK", default=True):
         return None
     if apple_gpu_generation() not in (13, 14):
         return None
-    return max(1, _D512_VERIFY_MAX_SIMDS // gqa)
+    return _D512_VERIFY_MAX_SIMDS // gqa
 
 
 def kv_sequence_length(keys: Any) -> int:
@@ -320,19 +326,24 @@ def scaled_dot_product_attention(
     if chunk is not None:
         q_len = int(queries.shape[-2])
         k_len = int(keys.shape[-2])
-        steps = []
-        for r0 in range(0, q_len, chunk):
-            r1 = min(r0 + chunk, q_len)
-            end = k_len - q_len + r1
-            steps.append(
-                mx.fast.scaled_dot_product_attention(
-                    queries[:, :, r0:r1, :],
-                    keys[:, :, :end, :],
-                    values[:, :, :end, :],
-                    scale=scale,
-                    mask="causal",
+        with mx.config.scoped_update(MLX_SDPA_D512_MIN_KL=0):
+            if q_len <= chunk:
+                return mx.fast.scaled_dot_product_attention(
+                    queries, keys, values, scale=scale, mask=mask
                 )
-            )
+            steps = []
+            for r0 in range(0, q_len, chunk):
+                r1 = min(r0 + chunk, q_len)
+                end = k_len - q_len + r1
+                steps.append(
+                    mx.fast.scaled_dot_product_attention(
+                        queries[:, :, r0:r1, :],
+                        keys[:, :, :end, :],
+                        values[:, :, :end, :],
+                        scale=scale,
+                        mask="causal",
+                    )
+                )
         return mx.concatenate(steps, axis=2)
 
     return mx.fast.scaled_dot_product_attention(

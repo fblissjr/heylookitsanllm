@@ -8,7 +8,8 @@ without touching Metal.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import importlib
 import importlib.util
 import json
@@ -57,6 +58,18 @@ class NativeDrafterSpec:
     convert_qwen4_fp8: bool = False
     bind_and_clear_cache: bool = True
     default_runtime_block_size: Optional[int] = None
+    block_total_by_target_width: Mapping[int, int] = field(default_factory=dict)
+
+    def block_total(self, config: Mapping[str, Any]) -> Optional[int]:
+        """Default tokens per round (bonus + drafts) for one drafter config."""
+        return self.block_total_by_target_width.get(
+            config.get("backbone_hidden_size"), self.default_runtime_block_size
+        )
+
+
+# Measured, not derived. A dense 31B round costs nearly the same at 6 as at 4, so
+# long drafts pay; the 26B MoE's round is cheap and grows with each draft.
+GEMMA4_BLOCK_TOTAL_BY_TARGET_WIDTH = {5376: 6, 2816: 4}
 
 
 NATIVE_MODEL_SPECS: tuple[NativeModelSpec, ...] = (
@@ -147,6 +160,7 @@ NATIVE_DRAFTER_SPECS: tuple[NativeDrafterSpec, ...] = (
         config_cls="Gemma4AssistantConfig",
         model_cls="Gemma4AssistantDraftModel",
         default_runtime_block_size=5,
+        block_total_by_target_width=GEMMA4_BLOCK_TOTAL_BY_TARGET_WIDTH,
     ),
     NativeDrafterSpec(
         model_types=("gemma4_dspark", "dspark"),

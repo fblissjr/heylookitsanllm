@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.581] - 2026-12-22
+
+Gemma 4 speculative decoding: draft sizes that fit each target, and the fast attention kernel kept on the newest MLX.
+
+- **Draft size (`registry.GEMMA4_BLOCK_TOTAL_BY_TARGET_WIDTH`):** the dense 31B drafts more tokens per round and the 26B MoE fewer than before. Both 31B builds and the 26B were measured on five kinds of prompt, an image included. A `draft_block_size` set on a Gemma 4 model is now used as given instead of being held back until acceptance is high. The Models page shows the same number the engine uses.
+- **MLX built from today's `main` (`45a87ab8`):** its #5205 stops using the fused kernel for the attention shape Gemma 4's global layers have in speculative checks and short contexts, which is slower and less accurate here. `attention.py` lifts that cutoff for exactly the calls that are safe. Checked over a grid of shapes on PyPI 0.33, the previous build and this one.
+- **`scripts/_inproc.py`:** activates the MLX overlay on import, so a script cannot measure the PyPI build by accident.
+- **`scripts/build_mlx.py`:** help and docstring no longer call mlx-vlm a default target.
+- **Checked on the 31B (4-bit) with this MLX:** `chain_probe.py --vision` matched on every hop and `vlm_parity_probe.py` passed. No `perf_ab` record: the machine was in use, and the draft sizes rest on the pooled sweep described in `sharp_edges/mlx.md`.
+
 ## [2.0.580] - 2026-12-22
 
 Chat and Loom forks run a prompt through the same code, and replies without a drafter decode faster with the same tokens.

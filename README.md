@@ -8,7 +8,7 @@ Last updated: 2026-12-16
   </a>
 </p>
 
-Local multimodal LLM inference server, web UI, and CLI for Apple Silicon. Runs MLX models in-process (`mlx-vlm`) and GGUF models through managed `llama.cpp` subprocesses behind one Anthropic Messages-conformant API, with isolated audio workers and server-side SQLite storage.
+Local multimodal LLM inference server, web UI, and CLI for Apple Silicon. Runs MLX models in-process on its own native engine and GGUF models through managed `llama.cpp` subprocesses behind one Anthropic Messages-conformant API, with isolated audio workers and server-side SQLite storage.
 
 **Contents:** [What It Does](#what-it-does) · [Quick Start](#quick-start) · [Models & Config](#models-drafters--configuration) · [API](#api) · [Web UI, CLI & Apps](#web-ui-cli--related-apps) · [Monitoring](#monitoring--troubleshooting) · [Docs](#documentation) · **[Credits & Upstream](./CREDITS.md)**
 
@@ -68,7 +68,7 @@ uv run heylookllm service install               # status | start | stop | restar
   - GGUF: a drafter file beside the weights, in an immediate subfolder (`MTP/`), built into the GGUF, or in a matching sibling folder (`mmproj` projectors auto-pair the same way).
   - Turn off a discovered drafter per model with `unset = ["draft_model_path"]` in `model.heylook.toml`.
 - **Optional engine builds** (kept out-of-repo under `~/.heylook/` while `pyproject.toml` / `uv.lock` stay on PyPI releases):
-  - **MLX overlays**: `uv run scripts/build_mlx.py --only mlx-vlm` tracks pure-Python `mlx-vlm` `main` (git-only, no compiler). Full `uv run scripts/build_mlx.py` also compiles `ml-explore/mlx` from source (requires `cmake`, full Xcode, and `xcodebuild -downloadComponent MetalToolchain -buildVersion <xcode_build>` — `build_mlx.py` prints the exact pinned command when missing). Auto-discovered at startup by `mlx_overlay.py`; disable with `HEYLOOK_OVERLAYS=0`.
+  - **MLX overlays**: `uv run scripts/build_mlx.py` compiles `ml-explore/mlx` `main` from source (requires `cmake`, full Xcode, and `xcodebuild -downloadComponent MetalToolchain -buildVersion <xcode_build>` — `build_mlx.py` prints the exact pinned command when missing). Auto-discovered at startup by `mlx_overlay.py`; disable with `HEYLOOK_OVERLAYS=0`.
   - **GGUF backend**: `uv run scripts/build_llama.py` builds `llama-server`, `llama-bench`, `llama-fit-params`, and `ggml-rpc-server` into `~/.heylook/llama.cpp` (requires `cmake` + Xcode CLT; embeds Metal shaders so full Xcode is not needed).
 
 ---
@@ -119,7 +119,7 @@ Telemetry is off by default (`observability_level` in `heylook.toml` or `#/perf`
 ```bash
 uv run heylookllm --log-level DEBUG
 uv run python scripts/ram_report.py             # unified RAM, Metal ceiling, and per-model fit
-uv run scripts/build_mlx.py --status            # active MLX / mlx-vlm overlay vs .venv versions
+uv run scripts/build_mlx.py --status            # active MLX overlay vs .venv version
 ```
 
 ---

@@ -430,9 +430,9 @@ def _speculative(cfg: dict, derived: dict, written) -> dict:
                     bs_source = "drafter config runtime_block_size"
                 elif (
                     drafter_spec is not None
-                    and drafter_spec.default_runtime_block_size is not None
+                    and drafter_spec.block_total(dcfg) is not None
                 ):
-                    derived_bs = drafter_spec.default_runtime_block_size
+                    derived_bs = drafter_spec.block_total(dcfg)
                     bs_source = f"native {mt_low} default_runtime_block_size"
                 elif raw_bs is not None and df_dict:
                     # Mirrors DFlash2Config.from_dict default runtime_block_size.

@@ -21,6 +21,7 @@ import mlx.nn as nn
 from .._primitives.mtp import _run_with_q_capture, _stack_captured_q
 from .._primitives.protocol import BaseModelConfig, config_kwargs
 from .._primitives.speculative_ops import slice_sliding_shared_kv
+from ..registry import GEMMA4_BLOCK_TOTAL_BY_TARGET_WIDTH
 from .config import Gemma4TextConfig
 from .language import Gemma4DecoderLayer
 
@@ -285,6 +286,7 @@ class Gemma4AssistantDraftModel(nn.Module):
 
     is_native_drafter = True
     supports_greedy_draft_argmax = True
+    prefer_requested_block_size = True
     _heylook_native_model = True
     _heylook_native_drafter = True
     _heylook_gemma4_drafter = True
@@ -296,7 +298,9 @@ class Gemma4AssistantDraftModel(nn.Module):
         if text_cfg is None:
             raise ValueError("Gemma4AssistantConfig.text_config must be set")
 
-        self.default_runtime_block_size = min(5, max(2, int(config.block_size)))
+        self.default_runtime_block_size = GEMMA4_BLOCK_TOTAL_BY_TARGET_WIDTH.get(
+            config.backbone_hidden_size, min(5, max(2, int(config.block_size)))
+        )
         self.model = _DraftInner(text_cfg)
         self.pre_projection = nn.Linear(
             2 * config.backbone_hidden_size, text_cfg.hidden_size, bias=False
