@@ -198,9 +198,12 @@ def _recommend_for_budget(
     )
     tokens, _ = _priced(rw, rh)
     # Delimiter/framing tokens (e.g. <|vision_start|> + <|vision_end|>) can push
-    # an exact-grid solve 1..4 tokens above max_tokens; re-solve once with that
-    # exact overhead subtracted so recommended_tokens <= max_tokens whenever feasible.
-    if tokens > max_tokens:
+    # an exact-grid solve 1..4 tokens above max_tokens on continuous pixel-budget
+    # models; re-solve once with that exact overhead subtracted so
+    # recommended_tokens <= max_tokens whenever feasible. Skip on stepped models
+    # (`tiers` set, e.g. Gemma 4): subtracting 2 framing tokens from an exact tier
+    # (1120 -> 1118) would snap all the way down to the next lower tier (560).
+    if tokens > max_tokens and not tiers:
         overhead = tokens - (rw // align) * (rh // align)
         if overhead > 0 and max_tokens - overhead >= 1:
             rw2, rh2 = solve_aligned_size_for_budget(

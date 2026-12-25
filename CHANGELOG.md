@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.587] - 2026-12-25
+
+Gemma 4 vision token budgets: keep the `1120` tier intact in `/image-plan`, default `max_soft_tokens` cleanly, and clarify the API docs.
+
+- **`image_plan._recommend_for_budget` (`image_plan.py`):** skip the framing-token backoff on stepped models (`supported_soft_tokens` set). On Gemma 4, an exact-tier aspect ratio (e.g. `1920x1344` = `40x28` = `1120` soft tokens + 2 framing tokens) previously subtracted 2 from `1120` and snapped the recommendation down to `560`.
+- **`mlx_describe._vision` (`mlx_describe.py`):** fall back to `max_soft_tokens = 280` (matching `Gemma4ImageProcessor`) when a Gemma 4 checkpoint omits `max_soft_tokens` and `vision_config.default_output_length`.
+- **Docs (`docs/api_integration/messages_call.md`, `docs/api_contract/messages_and_inference.md`):** aligned Gemma 4 tier guidance with Google's official `[70, 140, 280, 560, 1120]` budgets (including `1120` for dense OCR, small text, charts, and fine UI), and clarified that `engine.vision.max_soft_tokens` is only the Auto default — never a ceiling on per-image `max_tokens`.
+
 ## [2.0.586] - 2026-12-22
 
 The picture size picker fits the model, and works on Gemma 4.

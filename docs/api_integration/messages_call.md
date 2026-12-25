@@ -248,7 +248,7 @@ nested shape, so it is the one that works everywhere.
 **How much detail to spend on one image** (v2.0.586): put `max_tokens` beside `source`.
 
 ```json
-{ "type": "image", "max_tokens": 560, "source": { "type": "base64",
+{ "type": "image", "max_tokens": 1120, "source": { "type": "base64",
   "media_type": "image/jpeg", "data": "..." } }
 ```
 
@@ -259,10 +259,16 @@ nested shape, so it is the one that works everywhere.
   picture is resized, up or down, to fill its step.
 - **Other MLX models** shrink an image that would cost more, on their patch grid. A smaller
   one is left alone. **gguf** ignores it.
-- **Left out**, the image gets the model's default: `engine.vision.max_soft_tokens`, which the
-  owner sets per model with `image_max_tokens`.
-- Lower is a faster first token; higher reads smaller print. 280 suits a general look at a
-  picture and 560 text in it. 1120 costs the most and read no better in our check on Gemma 4 31B.
+- **Left out**, the image gets the model's default (Auto): `engine.vision.max_soft_tokens`,
+  which comes from the checkpoint (`280` by default on Gemma 4) or the operator's per-model
+  `image_max_tokens` setting. **`engine.vision.max_soft_tokens` is only the default, never a
+  ceiling on per-image `max_tokens`** — read `engine.vision.supported_soft_tokens` when
+  building a detail picker so higher tiers (including `1120`) stay selectable even when Auto
+  is `280` or `560`.
+- Per Google's Gemma 4 vision token budget tiers: `70`/`140` suit fast classification or
+  multi-image prompts, `280` (default) suits general VQA and standard photos, `560` suits
+  detailed scenes and moderate text, and `1120` (~2.6 MP) suits dense OCR, small print,
+  charts, and fine UI layouts.
 - Send the same value for an image on every later turn. Another value is another picture to
   the cache, and the prompt is read again from there.
 - To show the cost first, send `budgets` (one per size, or null) to
@@ -380,7 +386,9 @@ scales linearly with area (about a thousand tokens per megapixel), so a cap
 on the client side is one control. The other is `max_tokens` on an image block
 (v2.0.586): what that one picture may cost. On Gemma 4 it is the only one that
 works, because the model resizes every picture to fill the same number of tokens;
-560 reads small print the default cannot. There is no per-request budget
+`560` and `1120` unlock higher detail (dense OCR, small print, charts, fine UI)
+above the `280` checkpoint default, regardless of what `image_max_tokens` sets
+for Auto. There is no per-request budget
 field — `vision_tokens` existed until v2.0.64 and was removed after it was
 measured to do nothing on Qwen-family models (mlx-vlm drops the processor
 kwarg it mapped to). Sending it is a 422 since v2.0.178 (it was silently

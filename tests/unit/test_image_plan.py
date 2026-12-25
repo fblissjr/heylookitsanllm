@@ -380,3 +380,57 @@ def test_the_plan_prices_auto_at_the_models_configured_default(monkeypatch):
 
     assert auto_and_140({}) == [ip.preprocess([image_plan._synthetic(1536, 2048)])[1][0], 130]
     assert auto_and_140({"image_max_tokens": 560}) == [540, 130]
+    # Per-image 1120 still reaches the 1120 tier even when the model's Auto default is 560.
+    provider_560 = NS(
+        provider_name="mlx",
+        model_id="g",
+        is_vlm=True,
+        config={"image_max_tokens": 560},
+        model=NS(config=NS(image_token_id=1)),
+        processor=NS(image_processor=ip),
+    )
+    rows_560 = image_plan.plan(provider_560, [[1536, 2048]] * 2, budgets=[None, 1120])["images"]
+    assert rows_560[0]["tokens"] == 540
+    assert 1000 < rows_560[1]["tokens"] <= 1120
+
+
+def test_gemma4_image_plan_and_describe_preserve_1120_tier(tmp_path):
+    import json
+
+    from heylook_llm.providers import mlx_describe
+
+    # 1. Exact-1120 grid aspect ratio (1920x1344 => 40x28 = 1120 soft tokens) with
+    #    +2 framing tokens (= 1122) must NOT collapse 1120 down to 560 in _recommend_for_budget.
+    geom = {
+        "patch_align_px": 48,
+        "min_pixels": None,
+        "max_pixels": None,
+        "max_soft_tokens": 560,
+        "supported_soft_tokens": [70, 140, 280, 560, 1120],
+    }
+
+    def price_fn(pw, ph, *, soft_tokens=None):
+        return (pw // 48) * (ph // 48) + 2, [pw, ph]
+
+    rec = image_plan._recommend_for_budget(
+        1920, 1344, max_tokens=1120, geom=geom, price_fn=price_fn, cache={}
+    )
+    assert rec == ([1920, 1344], 1122)
+
+    # 2. Gemma 4 checkpoint omitting max_soft_tokens/default_output_length still
+    #    advertises default max_soft_tokens=280 and full supported_soft_tokens up to 1120.
+    g_dir = tmp_path / "gemma4_minimal"
+    g_dir.mkdir()
+    (g_dir / "config.json").write_text(
+        json.dumps({"model_type": "gemma4", "vision_config": {"patch_size": 16, "pooling_kernel_size": 3}}),
+        encoding="utf-8",
+    )
+    vis = mlx_describe._vision("g", {"model_path": str(g_dir), "vision": True})
+    assert vis["max_soft_tokens"] == 280
+    assert vis["supported_soft_tokens"] == [70, 140, 280, 560, 1120]
+
+    # Setting image_max_tokens=560 updates Auto (max_soft_tokens) to 560 without
+    # removing 1120 from supported_soft_tokens.
+    vis_560 = mlx_describe._vision("g", {"model_path": str(g_dir), "vision": True, "image_max_tokens": 560})
+    assert vis_560["max_soft_tokens"] == 560
+    assert vis_560["supported_soft_tokens"] == [70, 140, 280, 560, 1120]

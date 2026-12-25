@@ -598,6 +598,10 @@ def _vision(
     supported_soft_tokens: Optional[list[int]] = (
         [70, 140, 280, 560, 1120] if raw_mt.startswith("gemma4") else None
     )
+    if max_soft_tokens is None and supported_soft_tokens:
+        # Gemma4ImageProcessor defaults to 280 soft tokens when neither
+        # processor_config.json nor vision_config.default_output_length sets it.
+        max_soft_tokens = 280
     img_cap = _pos_int(cfg.get("image_max_tokens"))
     if img_cap is not None:
         if supported_soft_tokens:
