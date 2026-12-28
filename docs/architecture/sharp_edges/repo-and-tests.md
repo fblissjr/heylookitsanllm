@@ -91,8 +91,6 @@ wrong, and it is not ours to fix.
 
 MLX speculative decoding (v2.0.187+): `b1_runner` supports native MTP and DFlash drafters (`MLXProvider._load_drafter()` fails closed on unsupported drafter types before quantization or target binding, `v2.0.496`). A round delivers several tokens per step, so stop-token checks must inspect every token in the round rather than only the last token.
 
-Distributed MLX pipeline `B=1` undrafted contract & chunked-prefill `Recv` anchor (v2.0.497): `mlx_pipeline.py` runs strictly `B=1` and undrafted when `world_size > 1` (`MLXProvider._load_drafter()` sets `drafter_skipped`, and `vlm_engine.drafting_blocker_info` returns `"pipeline_parallel"`). During `b1_runner` chunked prefill, `logits` is discarded and only `[c.state for c in prompt_cache]` is evaluated; because Rank 0's final layer slot holds a zero-byte `_OffsetStubCache` (`state == []`), `_FinalStageRecvWrapper` must anchor `Recv(h)` onto Rank 0's last owned layer cache (`caches[end_layer - 1]`) via `weakref` (and `_coordinated_call` must re-anchor `_pending_recv` after `PrefixCacheStore.lookup_full()` restores a fresh stub) or MLX dead-code-eliminates `Recv(h)` and deadlocks the ring. Post-init `load_model()` failures send `CMD_UNLOAD_MODEL` so Rank 1 unwinds cleanly, and control-port transfers use bounded timeouts (`CONTROL_STREAM_TIMEOUT_S`).
-
 Nested VLM configs and media boundaries (v2.0.247): on nested VLM checkpoints such as Gemma 4, `image_token_id` and `audio_token_id` live on outer `model.config` and `processor`, not on `language_model.config` (`TextConfig`), so media-token discovery must inspect all three to avoid splitting a contiguous bidirectional image span across a prefix-cache boundary.
 
 Out-of-repo MLX source builds (2026-11-19, updated v2.0.260). `pyproject.toml` and `uv.lock` keep
@@ -100,9 +98,7 @@ PyPI `mlx` and `mlx-metal` pins intact, while `scripts/build_mlx.py` (mirroring
 `scripts/build_llama.py`) clones `ml-explore/mlx` to `~/.heylook/mlx`, checks out
 a pinned rev plus optional `--pr` merges, builds a self-contained wheel containing
 `mlx.metallib` / `libmlx.dylib`, and verifies `mlx.__version__` and Metal load
-inside the canonical unpacked overlay at `~/.heylook/mlx/overlay`. Starting in
-v2.0.260, `src/heylook_llm/mlx_overlay.py` runs in `server.py` and
-`scripts/mlx_pipeline_worker.py` BEFORE first `import mlx` (so `server.py`
+inside the canonical unpacked overlay at `~/.heylook/mlx/overlay`. Starting in v2.0.260, `src/heylook_llm/mlx_overlay.py` runs in `server.py` BEFORE first `import mlx` (so `server.py`
 keeps `ModelRouter` lazy inside `main()`), picks up `~/.heylook/mlx/overlay`
 (`$HEYLOOK_MLX_DIR/overlay`) automatically with zero config, honors
 `$HEYLOOK_MLX_OVERLAY` overrides or `0`/`off`/`pypi` disable values, respects an

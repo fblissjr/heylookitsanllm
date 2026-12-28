@@ -97,7 +97,7 @@ class TestDetectImages:
 
 
 _FLOOR = GLOBAL_SAMPLER_FLOOR
-_THINK_ON = {"model_path": "/fake", "vision": False, "enable_thinking": True}
+_THINK_ON = {"model_path": "/fake", "modalities": ["text"], "enable_thinking": True}
 
 
 @pytest.mark.unit
@@ -121,7 +121,7 @@ class TestApplyModelDefaults:
         # a request flipping thinking ON resolves the switch though the model
         # config never declares it (keying on model config alone made the layer
         # dead code) and changes no sampling on the way (v2.0.32)
-        (("think-model", {"model_path": "/fake", "vision": False}), None,
+        (("think-model", {"model_path": "/fake", "modalities": ["text"]}), None,
          {"enable_thinking": True},
          {"enable_thinking": True, "presence_penalty": _FLOOR["presence_penalty"]}),
         # request enable_thinking=False beats a thinking-on model config: no
@@ -129,7 +129,7 @@ class TestApplyModelDefaults:
         (("think-model", _THINK_ON), None, {"enable_thinking": False},
          {"presence_penalty": 0.0, "enable_thinking": False}),
         # operator fields in models.toml stay above the vendor layer
-        (("vendor-model", {"vision": False, "temperature": 0.3}), {"temperature": 1.0},
+        (("vendor-model", {"modalities": ["text"], "temperature": 0.3}), {"temperature": 1.0},
          {}, {"temperature": 0.3}),
         (("think-model", {**_THINK_ON, "temperature": 0.3}), None, {},
          {"temperature": 0.3}),
@@ -189,7 +189,7 @@ class TestApplyModelDefaults:
         )
         provider = MLXProvider(
             model_id="vendor-model",
-            config={"model_path": str(tmp_path), "vision": False},
+            config={"model_path": str(tmp_path), "modalities": ["text"]},
             verbose=False,
         )
         req = ChatRequest(messages=[ChatMessage(role="user", content="hi")])
@@ -351,9 +351,9 @@ class TestMLXPromptSideMatchesReportedThinking:
         )
 
         cases = [{}, {"enable_thinking": True}, {"enable_thinking": False}]
-        for config in ({"model_path": "/fake", "vision": False},
-                       {"model_path": "/fake", "vision": False, "enable_thinking": True},
-                       {"model_path": "/fake", "vision": False, "enable_thinking": False}):
+        for config in ({"model_path": "/fake", "modalities": ["text"]},
+                       {"model_path": "/fake", "modalities": ["text"], "enable_thinking": True},
+                       {"model_path": "/fake", "modalities": ["text"], "enable_thinking": False}):
             provider = MLXProvider(model_id="m", config=dict(config), verbose=False)
             for kw in cases:
                 req = ChatRequest(messages=[ChatMessage(role="user", content="hi")], **kw)
@@ -696,7 +696,7 @@ class TestCheckCapacity:
         reset_process_gate()
         provider = mp.MLXProvider(
             model_id="d",
-            config={"model_path": "/fake", "vision": False, "max_queue_depth": 3},
+            config={"model_path": "/fake", "modalities": ["text"], "max_queue_depth": 3},
             verbose=False,
         )
         gate = get_process_gate(8)

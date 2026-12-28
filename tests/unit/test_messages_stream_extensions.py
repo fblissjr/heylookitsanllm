@@ -28,7 +28,7 @@ TEST_MODELS = {
             "id": "fake-model",
             "provider": "mlx",
             "enabled": True,
-            "config": {"model_path": "/fake/model", "vision": False},
+            "config": {"model_path": "/fake/model", "modalities": ["text"]},
         },
     ],
     "max_loaded_models": 1,
@@ -46,7 +46,7 @@ class FakeProvider(BaseProvider):
     provider_name = "mlx"
 
     def __init__(self, chunks):
-        super().__init__("fake-model", {"model_path": "/fake/model", "vision": False}, False)
+        super().__init__("fake-model", {"model_path": "/fake/model", "modalities": ["text"]}, False)
         self.chunks = chunks
         self.last_request = None
 

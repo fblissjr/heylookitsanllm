@@ -246,15 +246,11 @@ class TestModalitiesAndLoader:
     # - text_always_present: every language model does text; normalized in.
     @pytest.mark.parametrize("kwargs, expected", [
         pytest.param({}, ["text"], id="defaults_are_text_only"),
-        pytest.param({"vision": True}, ["text", "vision"],
-                     id="legacy_vision_true_derives_modalities"),
         pytest.param({"modalities": ["text", "vision", "audio"]},
                      ["text", "vision", "audio"],
-                     id="explicit_modalities_syncs_vision_true"),
+                     id="explicit_modalities_preserved"),
         pytest.param({"modalities": ["text", "audio"]}, ["text", "audio"],
-                     id="explicit_modalities_without_vision_sets_vision_false"),
-        pytest.param({"vision": True, "modalities": ["text"]}, ["text"],
-                     id="modalities_are_authoritative_over_vision"),
+                     id="explicit_modalities_without_vision"),
         pytest.param({"modalities": ["vision"]}, ["text", "vision"],
                      id="text_always_present"),
         pytest.param({"modalities": ["text", "vision", "vision"]}, ["text", "vision"],
@@ -263,7 +259,6 @@ class TestModalitiesAndLoader:
     def test_modalities_normalization(self, kwargs, expected):
         cfg = MLXModelConfig(**self.BASE, **kwargs)
         assert cfg.modalities == expected
-        assert cfg.vision is ("vision" in expected)  # derived mirror
 
 
 @pytest.mark.unit
@@ -292,8 +287,8 @@ class TestModalitiesDeriveAtLoad:
                      id="unset_modalities_text_only_dir"),
         pytest.param({"model_type": "x", "vision_config": {"depth": 1}}, {"modalities": ["text"]},
                      ["text"], id="stored_modalities_override_detection"),
-        pytest.param(None, {"vision": True}, ["text", "vision"],
-                     id="no_config_json_falls_back_to_legacy_vision_bool"),
+        pytest.param(None, {}, ["text"],
+                     id="no_config_json_defaults_to_text"),
     ])
     def test_modalities_derive_at_load(self, tmp_path, config_json, kwargs, expected):
         if config_json is None:
@@ -304,7 +299,6 @@ class TestModalitiesDeriveAtLoad:
             path = str(tmp_path)
         cfg = MLXModelConfig(model_path=path, **kwargs)
         assert cfg.modalities == expected
-        assert cfg.vision is ("vision" in expected)  # mirror syncs to detection
 
     def test_gguf_modalities_and_model_kind_derive_without_marking_fields_set(self):
         from heylook_llm.config import ModelConfig

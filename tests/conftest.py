@@ -23,6 +23,13 @@ os.environ.pop("HEYLOOK_API_KEY", None)
 os.environ["HEYLOOK_API_KEY_FILE"] = ""
 os.environ.pop("HEYLOOK_ADMIN_TOKEN", None)
 
+# Activate the canonical local MLX/Python overlays built by scripts/build_mlx.py
+# before any test imports mlx (no-op when absent or HEYLOOK_OVERLAYS=0; does not
+# import mlx itself, so zero-MLX tests stay zero-MLX).
+from heylook_llm.mlx_overlay import activate_all_overlays
+
+activate_all_overlays(log=False)
+
 from heylook_llm.config import (
     ChatMessage,
     ChatRequest,
@@ -96,7 +103,7 @@ def mock_mlx_provider(mock_mlx):
 
     provider = MLXProvider(
         model_id="test-model",
-        config={"model_path": "/fake/model", "vision": False},
+        config={"model_path": "/fake/model", "modalities": ["text"]},
         verbose=False,
     )
     return provider
@@ -109,7 +116,7 @@ def mock_vlm_provider(mock_mlx):
 
     provider = MLXProvider(
         model_id="test-vlm",
-        config={"model_path": "/fake/vlm", "vision": True},
+        config={"model_path": "/fake/vlm", "modalities": ["text", "vision"]},
         verbose=False,
     )
     return provider

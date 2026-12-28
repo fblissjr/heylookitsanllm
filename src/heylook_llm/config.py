@@ -673,30 +673,11 @@ class MLXModelConfig(BaseModel):
             "model rather than the same one reconfigured, which is why it is "
             "not editable in place."),
         json_schema_extra={"effect": EFFECT_IDENTITY})
-    # DESCRIPTION vs ROUTING split (Phase 6 refinement 2026-07-11). ``vision``
-    # historically did both jobs; it is now a derived mirror of
-    # ``"vision" in modalities`` (kept for back-compat with readers of
-    # config["vision"]). ``modalities`` is the author-declared capability set.
-    # (Every MLX model runs on mlx-vlm's engine since v2.0.86; the ``loader``
-    # field that picked a library was retired in plan W10 stage 3.)
-    # ui:"hidden": a derived mirror is a dead knob in an editor -- config
-    # re-derives it whenever modalities is set or detectable, so an edit
-    # silently reverts at the next load. Edit modalities instead.
-    vision: bool = Field(
-        default=False,
-        description=(
-            "DERIVED MIRROR of `\"vision\" in modalities`, kept for readers of "
-            "config[\"vision\"]. Do not edit it: config re-derives it whenever "
-            "modalities is set or detectable, so an edit silently reverts at "
-            "the next load. Edit `modalities` instead."),
-        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "hidden"})
-    # None = "not provided" -> derived from ``vision`` in _resolve_modalities.
-    # Detected at import from the config's own blocks (vision_config/audio_config
-    # + *_token_id); see model_importer.detect_modalities.
-    # requires_reload here, DESCRIPTIVE on the gguf config: for MLX this feeds
-    # resolve_serves_vision, which is decided at load (is_vlm: the template path
-    # and the served vision capability). Provider-aware classification is the
-    # point.
+    # Author-declared capability set. Detected at import/load from the model
+    # dir's own config.json (vision_config/audio_config + *_token_id); see
+    # model_importer.detect_modalities. requires_reload here, DESCRIPTIVE on
+    # the gguf config: for MLX this feeds resolve_serves_vision, which is
+    # decided at load (is_vlm: the template path and served vision capability).
     modalities: Optional[List[str]] = Field(
         default=None,
         description=(
@@ -1039,76 +1020,16 @@ class MLXModelConfig(BaseModel):
             "KV support, logs a warning at load and leaves KV unquantized. "
             "Unset = full-precision KV cache."),
         json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
-    # Asymmetric distributed pipeline split ratios across MLX ranks (e.g.
-    # [0.8, 0.2] for a larger primary and a smaller worker).
-    pipeline_ratios: Optional[List[float]] = Field(
-        default=None,
-        description=(
-            "Per-rank decoder layer split ratios for distributed MLX pipeline "
-            "parallelism (e.g. `[0.8, 0.2]` across a larger primary and a smaller "
-            "worker). Unset = single-node unless `mx.distributed.init().size() > 1`, "
-            "in which case `[0.8, 0.2]` is used for a 2-rank group."),
-        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
-    pipeline_peers: Optional[List[str]] = Field(
-        default=None,
-        description=(
-            "Optional list of peer IP addresses (or `host:port` endpoints) in "
-            "rank order for SSH-free multi-Mac MLX TCP ring pipeline execution "
-            "(e.g. `[\"<primary-tb-ip>\", \"<worker-tb-ip>\"]`). When set alongside "
-            "`pipeline_ratios`, Rank 0 (`heylookllm`) configures its ring "
-            "hostfile automatically without `mlx.launch` and connects directly "
-            "to `scripts/mlx_pipeline_worker.py --rank 1 --peers ...`."),
-        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "hidden", "file_only": True})
-
-    @field_validator("pipeline_ratios", mode="before")
-    @classmethod
-    def _validate_pipeline_ratios(cls, v):
-        if v is None or v == "" or v == []:
-            return None
-        if isinstance(v, str):
-            raw_items = [tok.strip() for tok in v.replace("\n", ",").split(",") if tok.strip()]
-        elif isinstance(v, (list, tuple)):
-            raw_items = []
-            for item in v:
-                if isinstance(item, str):
-                    raw_items.extend(
-                        tok.strip()
-                        for tok in item.replace("\n", ",").split(",")
-                        if tok.strip()
-                    )
-                else:
-                    raw_items.append(item)
-        else:
-            raise ValueError("pipeline_ratios must be a list of positive numbers (e.g. [0.8, 0.2])")
-        if not raw_items:
-            return None
-        if len(raw_items) < 2:
-            raise ValueError("pipeline_ratios requires at least 2 rank weights (e.g. [0.8, 0.2])")
-        out: list[float] = []
-        for item in raw_items:
-            try:
-                val = float(item)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"pipeline_ratios entry {item!r} is not a number") from exc
-            if val <= 0:
-                raise ValueError("pipeline_ratios entries must be > 0")
-            out.append(val)
-        return out
-
 
     @model_validator(mode="after")
     def _resolve_modalities(self):
-        """Reconcile ``modalities`` <-> ``vision`` (modalities is authoritative).
+        """Derive or normalize ``modalities`` (the authoritative capability set).
 
-        - ``modalities`` unset: DERIVE AT LOAD (6a, 2026-07-28) from the model
-          dir's own config.json via the shared detector -- thin entries never
-          materialize what the dir already declares. Falls back to the legacy
-          ``vision`` bool when there is no config.json to read (fake paths in
-          tests, HF repo ids), so old toml entries keep working.
-        - ``modalities`` set: an explicit OVERRIDE -- normalize (``text``
-          always first, deduped, order preserved) and sync ``vision`` to
-          ``"vision" in modalities`` so a contradiction (``vision = true`` but
-          modalities lacks it) resolves in favor of the declared list.
+        - ``modalities`` unset: derive at load from the model dir's own
+          config.json via the shared detector, defaulting to ``["text"]`` when
+          no config.json exists on disk.
+        - ``modalities`` set: explicit override -- normalize (``text`` always
+          first, deduped, order preserved).
         """
         # Assignments below add their names to __pydantic_fields_set__, which
         # would make DERIVED values report as explicitly stored -- the admin
@@ -1137,18 +1058,12 @@ class MLXModelConfig(BaseModel):
                 import logging
                 logging.debug("MLX modality auto-detection skipped for %s: %s", self.model_path, exc)
                 detected = None  # detection must never block config load
-            if detected is not None:
-                self.modalities = detected
-                self.vision = "vision" in detected
-            else:
-                self.modalities = ["text", "vision"] if self.vision else ["text"]
+            self.modalities = detected if detected is not None else ["text"]
         else:
             # Normalize: "text" always first, order-preserving dedup.
             self.modalities = list(dict.fromkeys(["text", *self.modalities]))
-            self.vision = "vision" in self.modalities
-        for name in ("modalities", "vision"):
-            if name not in provided:
-                self.__pydantic_fields_set__.discard(name)
+        if "modalities" not in provided:
+            self.__pydantic_fields_set__.discard("modalities")
         return self
 
 

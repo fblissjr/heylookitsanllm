@@ -161,13 +161,13 @@ def test_gemma4_router_uses_precise_fp32_softmax():
 
 @pytest.mark.unit
 def test_loader_routing_supports_native_vlm_types(monkeypatch):
-    """After Wave B3B, mlx_vlm_supports reflects NATIVE_VLM_MODEL_TYPES dynamically."""
+    """native_vlm_supports reflects NATIVE_VLM_MODEL_TYPES dynamically."""
     from heylook_llm.models import registry
 
     monkeypatch.setattr(registry, "NATIVE_VLM_MODEL_TYPES", frozenset({"synthetic_native_vlm"}))
     monkeypatch.setattr(registry, "_CANONICAL_NATIVE_MODEL_TYPES", frozenset({"synthetic_native_vlm"}))
-    assert loader_routing.mlx_vlm_supports("synthetic_native_vlm") is True
-    assert loader_routing.mlx_vlm_supports("nonexistent_vlm_type") is False
+    assert loader_routing.native_vlm_supports("synthetic_native_vlm") is True
+    assert loader_routing.native_vlm_supports("nonexistent_vlm_type") is False
 
 
 @pytest.mark.unit

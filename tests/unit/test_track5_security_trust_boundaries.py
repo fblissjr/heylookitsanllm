@@ -60,14 +60,13 @@ def test_default_deny_file_only_fields_schema_audit():
         "host",
         "port",
         "rpc",
-        "pipeline_peers",
         "chat_template_path",
     }
     assert expected_file_only.issubset(FILE_ONLY_FIELDS)
 
     # Default-deny audit: any field across PROVIDER_CONFIG_CLASSES with a
     # subprocess/network-bind/cluster/binary name must be marked file_only.
-    sensitive_names = {"server_binary", "extra_args", "host", "port", "rpc", "pipeline_peers"}
+    sensitive_names = {"server_binary", "extra_args", "host", "port", "rpc"}
     for provider, cls in PROVIDER_CONFIG_CLASSES.items():
         for fname, field_info in cls.model_fields.items():
             if fname in sensitive_names:

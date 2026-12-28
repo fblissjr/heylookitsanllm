@@ -45,14 +45,14 @@ TEST_MODELS = {
             "id": "fake-model",
             "provider": "mlx",
             "enabled": True,
-            "config": {"model_path": "/fake/model", "vision": False},
+            "config": {"model_path": "/fake/model", "modalities": ["text"]},
         },
         {
             # thinking + vision caps, for the cap-gating tests
             "id": "fake-capable",
             "provider": "mlx",
             "enabled": True,
-            "config": {"model_path": "/fake/capable", "vision": True,
+            "config": {"model_path": "/fake/capable", "modalities": ["text", "vision"],
                        "enable_thinking": True},
         },
     ],
@@ -66,7 +66,7 @@ class FakeProvider(BaseProvider):
     provider_name = "mlx"
 
     def __init__(self, model_id="fake-model", chunks=("Hello", " world")):
-        super().__init__(model_id, {"model_path": "/fake/model", "vision": False}, False)
+        super().__init__(model_id, {"model_path": "/fake/model", "modalities": ["text"]}, False)
         self.chunks = chunks
         self.last_request = None
         # Seconds per chunk. Default 0 keeps every existing test instant; the

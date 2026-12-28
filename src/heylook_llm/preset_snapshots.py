@@ -266,7 +266,6 @@ def inspect_snapshot_file(path: Path) -> Optional[dict[str, Any]]:
         "tokenizer_sha256": manifest.get("tokenizer_sha256"),
         "adapter_sha256": manifest.get("adapter_sha256"),
         "backend": manifest.get("snapshot_backend", "cow_prefix"),
-        "cartridge": bool(manifest.get("cartridge", False)),
     }
     for key in ("source_tokens", "compression_ratio", "init_val_kl", "best_val_kl"):
         if key in manifest:
@@ -293,11 +292,6 @@ def inspect_preset_snapshot(path: Path) -> Optional[dict[str, Any]]:
         "prompt_sha256": info["prompt_sha256"],
         "backend": info["backend"],
     }
-    if info.get("cartridge"):
-        out["cartridge"] = True
-        for key in ("source_tokens", "compression_ratio"):
-            if key in info:
-                out[key] = info[key]
     return out
 
 

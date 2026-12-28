@@ -7,4 +7,4 @@ Rules: [docs/rules/engine-contract.md](../../rules/engine-contract.md) · Incide
 | Page | Covers |
 |---|---|
 | [contract_and_providers.md](./contract_and_providers.md) | Provider topology, `BaseProvider`, `EngineDescription`, `GenerationChunk`, `MLXProvider`, `LlamaServerProvider`, config matrix |
-| [reasoning_and_decoding.md](./reasoning_and_decoding.md) | Reasoning parsers, thinking budget & end-thinking, worker lifecycle, `layer_contrast`, prefix snapshots & cartridges, `StripSpecials` |
+| [reasoning_and_decoding.md](./reasoning_and_decoding.md) | Reasoning parsers, thinking budget & end-thinking, worker lifecycle, `layer_contrast`, prefix snapshots, `StripSpecials` |

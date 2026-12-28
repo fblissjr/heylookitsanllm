@@ -16,7 +16,7 @@ def test_clearing_the_cache_empties_prefix_cache_and_vision_features():
     from heylook_llm.providers.common.vision_feature_cache import VisionFeatureCache
     from heylook_llm.providers.mlx_provider import MLXProvider
 
-    provider = MLXProvider("test-vlm", {"model_path": "/tmp/test-vlm", "vision": True}, verbose=False)
+    provider = MLXProvider("test-vlm", {"model_path": "/tmp/test-vlm", "modalities": ["text", "vision"]}, verbose=False)
     provider._apc = vlm_engine.make_prefix_cache_store()
 
     kv = KVCache()

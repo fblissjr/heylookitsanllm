@@ -453,7 +453,6 @@ class PresetSnapshotInfo(BaseModel):
     file_bytes: int
     prompt_sha256: str | None = Field(default=None)
     backend: str = Field(default="cow_prefix")
-    cartridge: bool = Field(default=False)
     source_tokens: int | None = Field(default=None)
     compression_ratio: float | None = Field(default=None)
 

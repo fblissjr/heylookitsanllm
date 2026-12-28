@@ -7,7 +7,7 @@ updates (``num_householder >= 1``, e.g. Mistral 5 Nano/Flash ``R=3``):
   fused FP32 unit lower-triangular inverse Metal kernel (off-switch:
   ``HEYLOOK_GDP_INVERSE_KERNEL=0``) with a portable MLX fallback.
 - Decode and speculative verification (``n <= 8``) reuse
-  ``gated_delta._make_gated_delta_kernel`` / ``_gated_delta_ops`` so every
+  ``gated_delta.run_native_gdn`` / ``_gated_delta_ops`` so every
   verification token matches single-token recurrence bit-for-bit.
 - Stores conv history via ``mx.contiguous`` (``omlx#6605``) so prefix cache
   snapshots never retain chunk-sized prefill buffers.
@@ -24,8 +24,7 @@ import mlx.nn as nn
 from .capabilities import env_enabled
 from .gated_delta import (
     _gated_delta_ops,
-    _make_gated_delta_kernel,
-    _make_gated_delta_with_states_kernel,
+    run_native_gdn,
 )
 
 
@@ -304,69 +303,29 @@ def step_gdp_update(
     can slice rollback states directly without replaying the verify block
     (``omlx#6580``).
     """
-    batch, seq_len, hk, dk = q.shape
-    hv, dv = int(v.shape[-2]), int(v.shape[-1])
-    can_metal = (
-        mx.default_device() == mx.gpu
-        and mx.metal.is_available()
-        and dk % 32 == 0
-        and dv % 4 == 0
+    seq_len = int(q.shape[1])
+    native = run_native_gdn(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state,
+        mask=mask,
+        state_steps=seq_len if return_all_states else None,
     )
-    if return_all_states:
-        if can_metal and g.ndim == 3:
-            kernel = _make_gated_delta_with_states_kernel(has_mask=mask is not None)
-            if kernel is not None:
-                inputs: list[Any] = [q, k, v, g, beta, state, seq_len]
-                if mask is not None:
-                    inputs.append(mask)
-                return tuple(
-                    kernel(
-                        inputs=inputs,
-                        template=[
-                            ("InT", q.dtype),
-                            ("StT", state.dtype),
-                            ("Dk", dk),
-                            ("Dv", dv),
-                            ("Hk", hk),
-                            ("Hv", hv),
-                            ("StateT", seq_len),
-                        ],
-                        grid=(32, dv, batch * hv),
-                        threadgroup=(32, 4, 1),
-                        output_shapes=[
-                            (batch, seq_len, hv, dv),
-                            state.shape,
-                            (batch, seq_len, hv, dv, dk),
-                        ],
-                        output_dtypes=[q.dtype, state.dtype, state.dtype],
-                    )
-                )
-        return _gated_delta_ops(q, k, v, g, beta, state, mask, state_steps=seq_len)
-
-    if can_metal:
-        kernel = _make_gated_delta_kernel(has_mask=mask is not None, vectorized=g.ndim == 4)
-        if kernel is not None:
-            inputs = [q, k, v, g, beta, state, seq_len]
-            if mask is not None:
-                inputs.append(mask)
-            return tuple(
-                kernel(
-                    inputs=inputs,
-                    template=[
-                        ("InT", q.dtype),
-                        ("StT", state.dtype),
-                        ("Dk", dk),
-                        ("Dv", dv),
-                        ("Hk", hk),
-                        ("Hv", hv),
-                    ],
-                    grid=(32, dv, batch * hv),
-                    threadgroup=(32, 4, 1),
-                    output_shapes=[(batch, seq_len, hv, dv), state.shape],
-                    output_dtypes=[q.dtype, state.dtype],
-                )
-            )
-    return _gated_delta_ops(q, k, v, g, beta, state, mask, state_steps=None)
+    if native is not None:
+        return native
+    return _gated_delta_ops(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state,
+        mask,
+        state_steps=seq_len if return_all_states else None,
+    )
 
 
 class GatedDeltaProduct(nn.Module):

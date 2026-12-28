@@ -53,7 +53,7 @@ TEST_MODELS_DATA = {
             "description": "Test MLX model for contract tests",
             "tags": ["test"],
             "enabled": True,
-            "config": {"model_path": "/fake/mlx-model", "vision": False},
+            "config": {"model_path": "/fake/mlx-model", "modalities": ["text"]},
         },
         {
             # A gguf row, so routes with a provider branch (context fields on
@@ -101,7 +101,7 @@ class FakeProvider(BaseProvider):
     def __init__(self, model_id: str, config: dict | None = None):
         # Real config shape, so cascade-derived answers (effective_thinking)
         # match what a real MLX provider would say for the same request.
-        super().__init__(model_id, config or {"model_path": "/fake/mlx-model", "vision": False}, False)
+        super().__init__(model_id, config or {"model_path": "/fake/mlx-model", "modalities": ["text"]}, False)
         self.processor = None
 
     def load_model(self):

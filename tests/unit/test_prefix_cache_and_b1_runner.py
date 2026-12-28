@@ -254,8 +254,6 @@ def test_b1_runner_cache_layout_and_synthesis():
     class BatchKVCache:
         def __init__(self, _left_padding):
             pass
-    from heylook_llm.providers.common.mlx_pipeline import _OffsetStubCache
-    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore, cache_layout_supported
 
     # Plain model without make_cache() synthesizes KVCache from lm.layers.
     layers_only_model = SimpleNamespace(
@@ -270,17 +268,6 @@ def test_b1_runner_cache_layout_and_synthesis():
         language_model=SimpleNamespace(make_cache=lambda: [BatchKVCache([0])])
     )
     assert prompt_pass.model_prefix_cache_supported(bad_cache_model) is False
-
-    # _OffsetStubCache is natively supported by PrefixCacheStore.
-    stub = _OffsetStubCache(offset=4)
-    assert cache_layout_supported([stub]) is True
-    store = PrefixCacheStore(max_entries=4)
-    assert store.store([1, 2, 3, 4], [stub]) is True
-    hit = store.lookup_full([1, 2, 3, 4, 5])
-    assert hit.matched_tokens == 4
-    assert hit.layers is not None and len(hit.layers) == 1
-    assert isinstance(hit.layers[0], _OffsetStubCache)
-    assert hit.layers[0].offset == 4
 
 
 @pytest.mark.unit

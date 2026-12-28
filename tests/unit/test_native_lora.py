@@ -267,40 +267,14 @@ def test_apply_lora_layers_modern_keys_and_num_layers(tmp_path: Path, fine_tune_
 
 
 @pytest.mark.unit
-def test_apply_lora_layers_legacy_rank_alpha_and_full_finetune(tmp_path: Path):
+def test_apply_lora_layers_full_finetune(tmp_path: Path):
     mx = require_metal("apply_lora_layers requires MLX Metal")
     import mlx.nn as nn
     from mlx.utils import tree_flatten
-    from heylook_llm.models._primitives.lora import LoRaLayer, apply_lora_layers
+    from heylook_llm.models._primitives.lora import apply_lora_layers
 
     mx.random.seed(20)
     ids = mx.array([[0, 1]])
-
-    # Legacy rank/alpha adapter
-    model = _make_toy_vlm(mx, nn)
-    baseline = model(ids)
-    mx.eval(baseline)
-
-    legacy_dir = tmp_path / "legacy"
-    legacy_dir.mkdir()
-    (legacy_dir / "adapter_config.json").write_text(
-        json.dumps({"rank": 4, "alpha": 8.0, "dropout": 0.0}), encoding="utf-8"
-    )
-    mx.save_safetensors(
-        str(legacy_dir / "weights.safetensors"),
-        {
-            "language_model.layers.0.q_proj.A": mx.ones((32, 4)) * 0.2,
-            "language_model.layers.0.q_proj.B": mx.ones((4, 32)) * 0.2,
-        },
-    )
-    apply_lora_layers(model, legacy_dir)
-    assert isinstance(model.language_model.layers[0].q_proj, LoRaLayer)
-    # lm_head and vision_tower stay untouched
-    assert isinstance(model.language_model.lm_head, nn.Linear)
-    assert isinstance(model.vision_tower, nn.Linear)
-    adapted = model(ids)
-    mx.eval(adapted)
-    assert not mx.allclose(baseline, adapted, atol=1e-4).item()
 
     # fine_tune_type="full" onto a quantized base model
     qmodel = _make_toy_vlm(mx, nn, quantize=True)

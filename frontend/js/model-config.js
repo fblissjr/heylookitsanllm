@@ -72,7 +72,7 @@ function parseControlValue(field, raw) {
     case 'boolean':
       return { value: raw === 'true' };
     case 'array': {
-      // For numeric arrays (e.g. pipeline_ratios), split on newlines or commas
+      // For numeric arrays, split on newlines or commas
       // and coerce each entry to a finite number.
       const itemType = field.items?.type;
       if (itemType === 'number' || itemType === 'integer') {

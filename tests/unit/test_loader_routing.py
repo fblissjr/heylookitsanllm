@@ -41,14 +41,6 @@ class TestResolveServesVision:
             {"modalities": ["text", "vision"]},
             _getter(None), vlm_supports=lambda mt: False) is True
 
-    def test_legacy_vision_bool_without_modalities(self):
-        # The provider accepts raw dicts (no modalities key) -> derive from the
-        # legacy vision bool, matching MLXModelConfig._resolve_modalities.
-        assert resolve_serves_vision(
-            {"vision": True}, _getter("gemma4"), vlm_supports=lambda mt: True) is True
-        assert resolve_serves_vision(
-            {"vision": False}, _getter("x"), vlm_supports=lambda mt: True) is False
-
 
 @pytest.mark.unit
 class TestServesVisionForConfig:
@@ -76,5 +68,5 @@ class TestServesVisionForConfig:
         as a declaration."""
         with pytest.raises(ValueError, match="modalities"):
             serves_vision_for_config("mlx", {"model_path": "/synthetic/x"})
-        assert serves_vision_for_config("mlx", {"vision": True, "model_path": ""}) is True
-        assert serves_vision_for_config("mlx", {"vision": False}) is False
+        assert serves_vision_for_config("mlx", {"modalities": ["text", "vision"], "model_path": ""}) is True
+        assert serves_vision_for_config("mlx", {"modalities": ["text"]}) is False

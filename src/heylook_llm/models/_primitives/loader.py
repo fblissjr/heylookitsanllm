@@ -91,11 +91,7 @@ def load_checkpoint_config(model_path: Path) -> dict[str, Any]:
 def load_checkpoint_weights(
     model_path: Path,
 ) -> tuple[dict[str, mx.array], set[str]]:
-    """Load all checkpoint ``.safetensors`` shards via ``mx.load``.
-
-    Uses ``mx.load`` directly so ``mlx_pipeline.selective_safetensors_load_scope``
-    filters off-rank keys and shards without duplicating filtering logic.
-    """
+    """Load all checkpoint ``.safetensors`` shards via ``mx.load``."""
     weight_files: list[str] = []
     declared_keys: set[str] = set()
     for index_name in (

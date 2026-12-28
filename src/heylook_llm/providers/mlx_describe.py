@@ -249,19 +249,11 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
         _model_dir(cfg), chat_template=tpl_view.template
     ) or None
 
-    pipeline_ratios = cfg.get("pipeline_ratios")
-    if isinstance(pipeline_ratios, (list, tuple)) and len(pipeline_ratios) > 1:
-        pipeline_fact = Fact(
-            value="/".join(str(r) for r in pipeline_ratios),
-            provenance="configured",
-            source=f"pipeline_ratios={list(pipeline_ratios)} configured; rank assignment decided at load",
-        )
-    else:
-        pipeline_fact = Fact(
-            value=None,
-            provenance="not_applicable",
-            source="single-node load (no pipeline_ratios configured)",
-        )
+    pipeline_fact = Fact(
+        value=None,
+        provenance="not_applicable",
+        source="single-node load",
+    )
     snap_cfg = cfg.get("prefix_snapshot_path")
     if snap_cfg:
         prefix_snapshot_fact = Fact(
@@ -814,29 +806,11 @@ def observe_mlx_provider(provider: Any):
     _sdpa_win = bool(mlx_sdpa_supports_window_size())
     _d512_kl = mlx_d512_sdpa_min_kl()
 
-    assignment = getattr(model, "_pipeline_assignment", None)
-    if assignment is not None and getattr(assignment, "world_size", 1) > 1:
-        pipeline_fact = Fact(
-            value=(
-                f"rank {assignment.rank}/{assignment.world_size} "
-                f"(layers {assignment.start_layer}..{assignment.end_layer - 1} "
-                f"of {assignment.total_layers})"
-            ),
-            provenance="observed",
-            source="asymmetric MLX pipeline sharding across distributed ranks",
-        )
-    elif getattr(provider, "_pipeline_fallback_reason", None):
-        pipeline_fact = Fact(
-            value="single-node (fallback)",
-            provenance="observed",
-            source=provider._pipeline_fallback_reason,
-        )
-    else:
-        pipeline_fact = Fact(
-            value=None,
-            provenance="not_applicable",
-            source="single-node load",
-        )
+    pipeline_fact = Fact(
+        value=None,
+        provenance="not_applicable",
+        source="single-node load",
+    )
 
     ps = getattr(provider, "_prefix_snapshot_report", None)
     if ps is not None:

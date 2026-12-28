@@ -634,8 +634,8 @@ def test_muse_glimmer_1_5_video_pooling_processor_cache_and_capability_gate(tmp_
         ),
         encoding="utf-8",
     )
-    assert serves_video_for_config("mlx", {"model_path": str(d15), "vision": True}) is True
-    assert serves_video_for_config("mlx", {"model_path": str(d10), "vision": True}) is False
+    assert serves_video_for_config("mlx", {"model_path": str(d15), "modalities": ["text", "vision"]}) is True
+    assert serves_video_for_config("mlx", {"model_path": str(d10), "modalities": ["text", "vision"]}) is False
 
     # 2. VisionModel video pooling (ratio=4 -> pool_factor=2, merge_size=2 -> 16x reduction per group)
     #    plus max_patches=16384 temporal chunking equivalence.

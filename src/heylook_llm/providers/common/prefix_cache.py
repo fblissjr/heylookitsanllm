@@ -87,15 +87,6 @@ def _qsa_kv_cache_classes() -> tuple[type, ...]:
     return tuple(out)
 
 
-def _offset_stub_cache_class() -> Optional[type]:
-    try:
-        from .mlx_pipeline import _OffsetStubCache
-
-        return _OffsetStubCache
-    except Exception:
-        return None
-
-
 def cache_layout_supported(caches: Sequence[Any]) -> bool:
     """True when every entry in ``caches`` uses supported B=1 CoW cache types."""
     if not caches:
@@ -108,7 +99,6 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
     arr_classes = tuple(s[3] for s in class_sets)
     list_classes = tuple(s[4] for s in class_sets)
     qsa_classes = _qsa_kv_cache_classes()
-    stub_cls = _offset_stub_cache_class()
 
     def _ok(c: Any) -> bool:
         supports = getattr(c, "supports_prefix_snapshot", None)
@@ -118,8 +108,6 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
         if t in kv_classes:
             return True
         if t in qsa_classes:
-            return True
-        if stub_cls is not None and t is stub_cls:
             return True
         if t in rot_classes:
             return int(getattr(c, "keep", 0) or 0) == 0 and int(
@@ -864,33 +852,6 @@ def _snapshot_cache_list(
     )
 
 
-def _snapshot_offset_stub(
-    c: Any,
-    *,
-    trim_tail: int,
-    target_len: int,
-    slack_cap: int,
-    allow_kv_compact: bool,
-    backing_tracker: Optional[_BackingTracker],
-) -> Optional[_LayerSnapshot]:
-    del target_len, slack_cap, allow_kv_compact, backing_tracker
-    off = int(getattr(c, "offset", 0) or 0)
-    end = off - trim_tail
-    if end < 0:
-        return None
-    return _LayerSnapshot(
-        kind="offset_stub",
-        keys=None,
-        values=None,
-        offset=end,
-        idx=end,
-        min_offset=0,
-        needs_compact=False,
-        backing_token=None,
-        backing_len=0,
-    )
-
-
 def _snapshot_handlers() -> dict[type, Callable[..., Optional[_LayerSnapshot]]]:
     handlers: dict[type, Callable[..., Optional[_LayerSnapshot]]] = {}
     for KVCache, RotatingKVCache, BufferedRotatingKVCache, ArraysCache, CacheList in (
@@ -903,9 +864,6 @@ def _snapshot_handlers() -> dict[type, Callable[..., Optional[_LayerSnapshot]]]:
         handlers[CacheList] = _snapshot_cache_list
     for qsa_cls in _qsa_kv_cache_classes():
         handlers[qsa_cls] = _snapshot_qsa_kv
-    stub_cls = _offset_stub_cache_class()
-    if stub_cls is not None:
-        handlers[stub_cls] = _snapshot_offset_stub
     return handlers
 
 
@@ -916,7 +874,6 @@ _SNAPSHOT_HANDLERS_BY_KIND: dict[str, Callable[..., Optional[_LayerSnapshot]]] =
     "rotating": _snapshot_rotating,
     "arrays": _snapshot_arrays,
     "cache_list": _snapshot_cache_list,
-    "offset_stub": _snapshot_offset_stub,
 }
 
 
@@ -1254,24 +1211,10 @@ def _restore_cache_list(
     )
 
 
-def _restore_offset_stub(
-    snap: _LayerSnapshot,
-    *,
-    match_len: int,
-    use_buffered_rotating: bool,
-    buffer_size: int = 64,
-) -> Any:
-    del use_buffered_rotating, buffer_size
-    from .mlx_pipeline import _OffsetStubCache
-
-    return _OffsetStubCache(offset=int(match_len))
-
-
 _RESTORE_HANDLERS: dict[str, Callable[..., Any]] = {
     "kv": _restore_kv,
     "qsa_kv": _restore_qsa_kv,
     "rotating": _restore_rotating,
-    "offset_stub": _restore_offset_stub,
     "arrays": _restore_arrays,
     "cache_list": _restore_cache_list,
 }

@@ -85,54 +85,7 @@ def load_vlm_with_fallback(
     *,
     vlm_load_fn: Callable = _vlm_load,
 ):
-    """Load MLX model + processor with pipeline, skip_audio, and strict=False fallbacks."""
-    provider._pipeline_group = None
-    provider._pipeline_fallback_reason = None
-    pipeline_ratios = provider.config.get("pipeline_ratios")
-    if pipeline_ratios:
-        from .mlx_pipeline import (
-            PeerUnreachableError,
-            enable_fast_metal_synch,
-            install_rank0_step_coordinator,
-            selective_pipeline_load,
-        )
-
-        enable_fast_metal_synch()
-        pipeline_peers = provider.config.get("pipeline_peers")
-        try:
-            model, processor = selective_pipeline_load(
-                model_path,
-                ratios=pipeline_ratios,
-                peers=pipeline_peers,
-                rank=0,
-                skip_audio=True,
-            )
-            provider._pipeline_group = getattr(model, "_pipeline_group", None)
-            install_rank0_step_coordinator(model, group=provider._pipeline_group)
-            return model, processor
-        except PeerUnreachableError as exc:
-            from ... import ram_fit
-
-            fits_solo, solo_report = ram_fit.can_fallback_to_single_node(
-                dict(provider.config), hard_working_set=True
-            )
-            ceiling_gb = solo_report.working_set_gb or solo_report.reclaimable_gb
-            if not fits_solo:
-                raise RuntimeError(
-                    f"[MLX] {provider.model_id}: distributed pipeline worker is "
-                    f"unreachable ({exc}), and solo weights + headroom "
-                    f"({solo_report.weights_gb + solo_report.headroom_gb:.1f} GiB) "
-                    f"exceed this host's {ceiling_gb:.1f} GiB ceiling. "
-                    f"Start `scripts/mlx_pipeline_worker.py` on the peer Mac to load this model."
-                ) from exc
-            provider._pipeline_fallback_reason = (
-                f"distributed worker unreachable ({exc}); running single-node "
-                f"({solo_report.weights_gb:.1f} GiB solo fits {ceiling_gb:.1f} GiB ceiling)"
-            )
-            logging.warning(
-                f"[MLX] {provider.model_id}: {provider._pipeline_fallback_reason}"
-            )
-
+    """Load MLX model + processor with skip_audio and strict=False fallbacks."""
     try:
         logging.debug("Attempting VLM load with skip_audio=True")
         return vlm_load_fn(model_path, skip_audio=True)
@@ -160,13 +113,6 @@ def load_mlx_drafter(provider: Any):
     if not path:
         return None
     name = Path(str(path)).name
-    pipe_grp = getattr(provider, "_pipeline_group", None)
-    if pipe_grp is not None and int(pipe_grp.size()) > 1:
-        provider.drafter_skipped = (
-            f"drafter {name} not used: distributed pipeline mode runs undrafted (B=1)"
-        )
-        logging.info(f"{provider.model_id}: speculative decoding off: {provider.drafter_skipped}")
-        return None
     try:
         from . import dflash_runtime
 
@@ -307,11 +253,6 @@ def load_mlx_model(provider: Any) -> None:
                 )
                 logging.warning("%s: %s", provider.model_id, provider.kv_bits_skipped)
         provider._apc = vlm_engine.make_prefix_cache_store()
-        pipe_grp = getattr(provider, "_pipeline_group", None)
-        if pipe_grp is not None and int(pipe_grp.size()) > 1:
-            from .mlx_pipeline import install_rank0_apc_sync
-
-            install_rank0_apc_sync(provider._apc, group=pipe_grp)
         provider._draft = provider._load_drafter()
         provider._prefix_snapshot_report = preload_configured_snapshot(provider)
 
@@ -326,23 +267,6 @@ def load_mlx_model(provider: Any) -> None:
         ka.touch(provider._gen_gate)
         provider._compile_strategies()
     except Exception as exc:
-        pipe_grp = getattr(provider, "_pipeline_group", None)
-        if pipe_grp is not None:
-            apc = getattr(provider, "_apc", None)
-            if apc is not None and getattr(apc, "_heylook_pipeline_sync_wrapped", False):
-                try:
-                    from .mlx_pipeline import uninstall_rank0_apc_sync
-
-                    uninstall_rank0_apc_sync(apc)
-                except Exception:
-                    pass
-            try:
-                from .mlx_pipeline import send_pipeline_unload
-
-                send_pipeline_unload(group=pipe_grp)
-            except Exception as unwind_exc:
-                logging.debug("Pipeline unload after load failure skipped: %s", unwind_exc)
-            provider._pipeline_group = None
         logging.error(f"Failed to load model: {exc}")
         raise
 
@@ -439,16 +363,7 @@ def clear_mlx_cache(
                         old_apc.clear()
                     except Exception:
                         pass
-                    if getattr(old_apc, "_heylook_pipeline_sync_wrapped", False):
-                        from .mlx_pipeline import uninstall_rank0_apc_sync
-
-                        uninstall_rank0_apc_sync(old_apc)
                     provider._apc = vlm_engine.make_prefix_cache_store()
-                    if getattr(provider, "_pipeline_group", None) is not None:
-                        from .mlx_pipeline import install_rank0_apc_sync, send_pipeline_reset_cache
-
-                        send_pipeline_reset_cache(group=provider._pipeline_group)
-                        install_rank0_apc_sync(provider._apc, group=provider._pipeline_group)
                 provider._prefix_snapshot_report = None
                 vision = provider._strategies.get("vision")
                 if vision is not None:
@@ -543,13 +458,6 @@ def unload_mlx_provider(
             old_apc.clear()
         except Exception:
             pass
-        if getattr(old_apc, "_heylook_pipeline_sync_wrapped", False):
-            try:
-                from .mlx_pipeline import uninstall_rank0_apc_sync
-
-                uninstall_rank0_apc_sync(old_apc)
-            except Exception:
-                pass
     provider._apc = None
     if provider._draft is not None:
         try:
@@ -561,15 +469,6 @@ def unload_mlx_provider(
     provider._draft = None
     provider.kv_bits_skipped = None
     provider._prefix_snapshot_report = None
-
-    if drain and getattr(provider, "_pipeline_group", None) is not None:
-        try:
-            from .mlx_pipeline import send_pipeline_unload
-
-            send_pipeline_unload(group=provider._pipeline_group)
-        except Exception as exc:
-            logging.debug(f"Pipeline unload notification skipped: {exc}")
-        provider._pipeline_group = None
 
     if hasattr(provider, "model"):
         lm_ref = getattr(provider.model, "language_model", provider.model)

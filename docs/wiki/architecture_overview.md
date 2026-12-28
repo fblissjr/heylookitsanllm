@@ -164,7 +164,7 @@ heylookitsanllm/
 │   ├── toml_comments.py         # Comment-preserving heylook.toml writes
 │   ├── preset_io.py             # Portable JSON/Markdown/ZIP preset I/O and diffing
 │   ├── preset_sync.py           # Reusable client preset sync (`heylook presets sync`) & Markdown snippet injection
-│   ├── cli.py                   # Lightweight zero-MLX CLI (`heylook presets list|export|import|sync|assist`, `cartridge`)
+│   ├── cli.py                   # Lightweight zero-MLX CLI (`heylook presets list|export|import|sync|assist`)
 │   ├── auth.py                  # Server-wide ASGI access gate ($HEYLOOK_API_KEY / ~/.heylook/api_key) + optional $HEYLOOK_ADMIN_TOKEN
 │   ├── auth_api.py              # Browser session sign-in & logout (/login, /logout)
 │   ├── audio_acoustics.py       # Stateless WAV physical signal descriptors for /v1/audio/transcriptions

@@ -31,12 +31,6 @@ max_tokens = 8192
 # enable_thinking = false
 # Unload this model after this many idle seconds (0 = never).
 # unload_after_idle_seconds = 600
-# Asymmetric distributed MLX pipeline split across ranks (e.g. 80% on the
-# larger Mac at rank 0, 20% on the smaller one at rank 1).
-# Note: `pipeline_peers`, `rpc`, `extra_args`, `server_binary`, `host`, and
-# `port` are file-only fields ignored in model sidecars -- set them in
-# `heylook.toml` instead.
-# pipeline_ratios = [0.8, 0.2]
 
 # --- gguf model (llama-server subprocess) -----------------------------------
 

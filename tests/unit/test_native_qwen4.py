@@ -22,7 +22,7 @@ from heylook_llm.models.registry import (
 from heylook_llm.providers.common.loader_routing import (
     has_bundled_mlx_mtp,
     mlx_drafter_kind,
-    mlx_vlm_supports,
+    native_vlm_supports,
 )
 from heylook_llm.providers.mlx_describe import describe_static, static_inputs
 
@@ -216,7 +216,7 @@ def test_registry_dispatch_and_describe_static(tmp_path: Path, monkeypatch) -> N
     assert canonical_native_model_type("qwen4_exp_text") == "qwen4_moe_text"
     assert "qwen4_moe" in NATIVE_MODEL_TYPES
     assert resolve_loader_backend(ckpt) == ("native", "qwen4_moe")
-    assert mlx_vlm_supports("qwen4_moe") is True
+    assert native_vlm_supports("qwen4_moe") is True
     assert mlx_drafter_kind({"model_type": "qwen4_exp_mtp"}) == "mtp"
     assert mlx_drafter_kind({"model_type": "qwen3", "dflash_config": {"block_size": 8}}) == "dflash"
 

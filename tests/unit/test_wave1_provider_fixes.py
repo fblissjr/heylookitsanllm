@@ -1,4 +1,4 @@
-"""Targeted regression tests for Wave 1 Part 2 provider, pipeline, cartridge, and capability fixes."""
+"""Targeted regression tests for Wave 1 Part 2 provider and capability fixes."""
 from __future__ import annotations
 
 import http.client
@@ -6,61 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-
-@pytest.mark.unit
-def test_probe_worker_ceilings_uses_parse_peer_list_without_name_error(monkeypatch):
-    pytest.importorskip("mlx.core")
-    from heylook_llm.providers.common import mlx_pipeline as mp
-
-    seen_addr: list[tuple[str, int]] = []
-
-    def _fake_connect(addr, timeout=None):
-        seen_addr.append(addr)
-        raise OSError("refused")
-
-    monkeypatch.setattr(mp.socket, "create_connection", _fake_connect)
-    mp._WORKER_CEILING_CACHE.clear()
-    res = mp.probe_worker_ceilings("10.0.0.1,10.0.0.2", worker_rank=1, control_port=32399)
-    assert res is None
-    assert seen_addr == [("10.0.0.2", 32399)]
-
-
-@pytest.mark.unit
-def test_install_rank0_step_coordinator_coordinates_second_instance_of_same_class(monkeypatch):
-    mx = pytest.importorskip("mlx.core")
-    from heylook_llm.providers.common import mlx_pipeline as mp
-
-    sent: list[list[int]] = []
-
-    class _FakeGroup:
-        def size(self):
-            return 2
-
-        def rank(self):
-            return 0
-
-    def _fake_send(arr, dst, group=None):
-        sent.append([int(x) for x in arr.tolist()])
-        return arr
-
-    monkeypatch.setattr(mp.mx.distributed, "send", _fake_send)
-
-    class _TwoLoadLM:
-        def __call__(self, inputs, cache=None, **kwargs):
-            return inputs
-
-    lm1 = _TwoLoadLM()
-    lm2 = _TwoLoadLM()
-    group = _FakeGroup()
-    mp.install_rank0_step_coordinator(lm1, group=group)
-    mp.install_rank0_step_coordinator(lm2, group=group)
-
-    lm1(mx.zeros((1, 3), dtype=mx.int32))
-    lm2(mx.zeros((1, 4), dtype=mx.int32))
-    assert len(sent) == 2
-    assert sent[0][2] == 3
-    assert sent[1][2] == 4
 
 
 @pytest.mark.unit

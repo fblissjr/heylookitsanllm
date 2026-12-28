@@ -73,31 +73,6 @@ async def test_host_check_bounds_reported_hosts_and_sanitizes_logs(caplog):
 
 
 @pytest.mark.unit
-def test_pipeline_recv_caps_length_and_blocks_traversal(tmp_path: Path):
-    from heylook_llm.providers.common.mlx_pipeline import (
-        _MAX_CONTROL_MSG_BYTES,
-        _receive_file_from_sock,
-        _recv_json_msg,
-    )
-
-    class _FakeSock:
-        def __init__(self, data: bytes):
-            self._buf = io.BytesIO(data)
-
-        def recv(self, n: int) -> bytes:
-            return self._buf.read(n)
-
-    oversized = struct.pack("!Q", _MAX_CONTROL_MSG_BYTES + 1)
-    with pytest.raises(ValueError, match="exceeds cap"):
-        _recv_json_msg(_FakeSock(oversized))
-
-    bad_meta = json.dumps({"name": "../escape.bin", "size": 4}).encode()
-    sock = _FakeSock(struct.pack("!Q", len(bad_meta)) + bad_meta + b"1234")
-    with pytest.raises(ValueError, match="Invalid relative filename"):
-        _receive_file_from_sock(sock, tmp_path)
-
-
-@pytest.mark.unit
 def test_status_service_macos_checks_stdout_for_pid(monkeypatch, tmp_path: Path):
     from heylook_llm import service_manager
 

@@ -140,9 +140,9 @@ class TestThinkingFlagAgreesAcrossSurfaces:
     """
 
     CONFIGS = [
-        {"model_path": "/fake", "vision": False},
-        {"model_path": "/fake", "vision": False, "enable_thinking": True},
-        {"model_path": "/fake", "vision": False, "enable_thinking": False},
+        {"model_path": "/fake", "modalities": ["text"]},
+        {"model_path": "/fake", "modalities": ["text"], "enable_thinking": True},
+        {"model_path": "/fake", "modalities": ["text"], "enable_thinking": False},
     ]
     REQUESTS = [
         {},

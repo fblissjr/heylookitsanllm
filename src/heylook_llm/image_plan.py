@@ -250,7 +250,8 @@ def _static_vision_geometry_from_config(
             pass
         return "llama.cpp", geom
 
-    if config.get("vision") is False:
+    mods = config.get("modalities")
+    if isinstance(mods, (list, tuple)) and mods and "vision" not in mods:
         return "mlx", geom
 
     if config.get("model_path"):
@@ -351,13 +352,11 @@ def plan_unloaded(
             )
     elif provider_kind in ("", "mlx"):
         mods = cfg.get("modalities")
-        if cfg.get("vision") is False or (
-            isinstance(mods, (list, tuple)) and mods and "vision" not in mods
-        ):
+        if isinstance(mods, (list, tuple)) and mods and "vision" not in mods:
             raise InvalidGenerationRequest(
                 f"{model_id} is served as text; image planning does not apply"
             )
-        if mods is not None or "vision" in cfg:
+        if mods is not None:
             from .providers.common.loader_routing import serves_vision_for_config
 
             if serves_vision_for_config("mlx", cfg) is False:

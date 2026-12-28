@@ -89,7 +89,7 @@ Heylook derives thinking controls straight from the active model's Jinja chat te
 | Mechanism | Scope | Runtime Cost & Drafting | Prefix Cache | Best Used For |
 | :--- | :--- | :--- | :--- | :--- |
 | **`layer_contrast`** (DoLa, `0.0–2.0`) | 4 native MLX families (`Qwen4`, `Qwen3.5/3.8`, `Gemma 4`, `Muse-Glimmer`) | Single forward pass, **disables speculative drafting** for that turn | **100% preserved** | Sharpening visible prose diction (`0.0` passthrough inside `<think>`/`to=self`). Keep `temperature <= 1.05`. |
-| **`prefix_snapshot_path` / KV Cartridges** | Model pin or `#/presets` / `heylook cartridge build` | Eliminates cold prefill on recurring system prompts or distilled corpora | Loads directly into `PrefixCacheStore` / APC | Long recurring system prompts or static reference packs. |
+| **`prefix_snapshot_path`** | Model pin or `#/presets` | Eliminates cold prefill on recurring system prompts | Loads directly into `PrefixCacheStore` / APC | Long recurring system prompts. |
 | **TTS `instruct` + `prosody` / `prosody_end`** | `POST /v1/audio/speech` (`Qwen3-TTS`) | Post-prefix residual steering; zero extra forwards | `TalkerPrefixCache` stays hot | Continuous 8-axis emotional steering and clause trajectories. |
 
 ---

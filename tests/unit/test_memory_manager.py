@@ -272,7 +272,7 @@ def test_prefix_cache_telemetry_reads_prefix_cache_store_directly(
 
         provider = MLXProvider(
             model_id="test-model",
-            config={"model_path": "/fake/model", "vision": False},
+            config={"model_path": "/fake/model", "modalities": ["text"]},
             verbose=False,
         )
     provider._apc = store

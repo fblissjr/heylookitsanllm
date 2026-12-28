@@ -124,11 +124,11 @@ def _app_serving(chunk):
         def create_chat_completion(self, request, abort_event=None):
             yield chunk
 
-    provider = Provider("m", {"model_path": "/fake/m", "vision": False}, False)
+    provider = Provider("m", {"model_path": "/fake/m", "modalities": ["text"]}, False)
 
     class Router:
         app_config = AppConfig(models=[{"id": "m", "provider": "mlx", "enabled": True,
-                                        "config": {"model_path": "/fake/m", "vision": False}}])
+                                        "config": {"model_path": "/fake/m", "modalities": ["text"]}}])
 
         def get_provider(self, model_id):
             return provider

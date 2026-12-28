@@ -18,7 +18,7 @@ def test_plan_unloaded_mlx_vlm_with_and_without_budget():
         "max_pixels": SimpleNamespace(value=32 * 32 * 1024),
         "max_soft_tokens": SimpleNamespace(value=None),
     }
-    cfg = {"provider": "mlx", "model_path": "/fake/vlm", "vision": True}
+    cfg = {"provider": "mlx", "model_path": "/fake/vlm", "modalities": ["text", "vision"]}
 
     with patch("heylook_llm.providers.mlx_describe._vision", return_value=fake_vision):
         res = image_plan.plan_unloaded("qwen-vlm", cfg, [[1024, 1024]])
@@ -57,7 +57,7 @@ def test_plan_unloaded_gguf_vlm_reads_mmproj_geometry():
 
 def test_plan_unloaded_refuses_text_only_and_missing_geometry():
     with pytest.raises(InvalidGenerationRequest, match="served as text"):
-        image_plan.plan_unloaded("text-mlx", {"provider": "mlx", "vision": False}, [[448, 448]])
+        image_plan.plan_unloaded("text-mlx", {"provider": "mlx", "modalities": ["text"]}, [[448, 448]])
 
     with pytest.raises(InvalidGenerationRequest, match="served as text"):
         image_plan.plan_unloaded("text-mlx-mods", {"provider": "mlx", "modalities": ["text"]}, [[448, 448]])
@@ -69,7 +69,7 @@ def test_plan_unloaded_refuses_text_only_and_missing_geometry():
         with pytest.raises(image_plan.UnloadedPlanUnavailable, match="never loads"):
             image_plan.plan_unloaded("unknown-mlx", {"provider": "mlx", "model_path": "/missing"}, [[448, 448]])
         with pytest.raises(image_plan.UnloadedPlanUnavailable, match="never loads"):
-            image_plan.plan_unloaded("vlm-no-geom", {"provider": "mlx", "model_path": "/fake/vlm", "vision": True}, [[448, 448]])
+            image_plan.plan_unloaded("vlm-no-geom", {"provider": "mlx", "model_path": "/fake/vlm", "modalities": ["text", "vision"]}, [[448, 448]])
 
 
 def test_image_plan_route_serves_unloaded_vlm_and_returns_409_without_geometry():
@@ -80,11 +80,11 @@ def test_image_plan_route_serves_unloaded_vlm_and_returns_409_without_geometry()
 
     vlm_mc = SimpleNamespace(
         provider="mlx",
-        config={"model_path": "/fake/vlm", "vision": True},
+        config={"model_path": "/fake/vlm", "modalities": ["text", "vision"]},
     )
     text_mc = SimpleNamespace(
         provider="mlx",
-        config={"model_path": "/fake/text", "vision": False},
+        config={"model_path": "/fake/text", "modalities": ["text"]},
     )
     stub_mc = SimpleNamespace(
         provider="mlx",
@@ -164,7 +164,7 @@ def test_supported_soft_tokens_lifts_image_plan_ceiling_above_default():
         "max_soft_tokens": SimpleNamespace(value=280),
         "supported_soft_tokens": SimpleNamespace(value=tiers),
     }
-    cfg = {"provider": "mlx", "model_path": "/fake/gemma4", "vision": True}
+    cfg = {"provider": "mlx", "model_path": "/fake/gemma4", "modalities": ["text", "vision"]}
     with patch("heylook_llm.providers.mlx_describe._vision", return_value=fake_vision):
         res_default = image_plan.plan_unloaded("gemma4-vlm", cfg, [[2048, 2048]])
         assert res_default["images"][0]["tokens"] <= 280
@@ -257,17 +257,17 @@ def test_mlx_describe_and_image_max_tokens_all_five_native_vlms(tmp_path):
         ),
         encoding="utf-8",
     )
-    vis_default = mlx_describe._vision("g", {"model_path": str(g_dir), "vision": True})
+    vis_default = mlx_describe._vision("g", {"model_path": str(g_dir), "modalities": ["text", "vision"]})
     assert vis_default["supported_soft_tokens"] == [70, 140, 280, 560, 1120]
     assert vis_default["max_soft_tokens"] == 280
 
     vis_hi = mlx_describe._vision(
-        "g", {"model_path": str(g_dir), "vision": True, "image_max_tokens": 600}
+        "g", {"model_path": str(g_dir), "modalities": ["text", "vision"], "image_max_tokens": 600}
     )
     assert vis_hi["max_soft_tokens"] == 560
 
     vis_1120 = mlx_describe._vision(
-        "g", {"model_path": str(g_dir), "vision": True, "image_max_tokens": 1120}
+        "g", {"model_path": str(g_dir), "modalities": ["text", "vision"], "image_max_tokens": 1120}
     )
     assert vis_1120["max_soft_tokens"] == 1120
 
@@ -425,12 +425,12 @@ def test_gemma4_image_plan_and_describe_preserve_1120_tier(tmp_path):
         json.dumps({"model_type": "gemma4", "vision_config": {"patch_size": 16, "pooling_kernel_size": 3}}),
         encoding="utf-8",
     )
-    vis = mlx_describe._vision("g", {"model_path": str(g_dir), "vision": True})
+    vis = mlx_describe._vision("g", {"model_path": str(g_dir), "modalities": ["text", "vision"]})
     assert vis["max_soft_tokens"] == 280
     assert vis["supported_soft_tokens"] == [70, 140, 280, 560, 1120]
 
     # Setting image_max_tokens=560 updates Auto (max_soft_tokens) to 560 without
     # removing 1120 from supported_soft_tokens.
-    vis_560 = mlx_describe._vision("g", {"model_path": str(g_dir), "vision": True, "image_max_tokens": 560})
+    vis_560 = mlx_describe._vision("g", {"model_path": str(g_dir), "modalities": ["text", "vision"], "image_max_tokens": 560})
     assert vis_560["max_soft_tokens"] == 560
     assert vis_560["supported_soft_tokens"] == [70, 140, 280, 560, 1120]

@@ -741,10 +741,6 @@ function buildReadout(ctx, preset) {
     const targetModel = s.loadedMlxModels?.[0] ?? null;
     const formatSnap = (sn) => {
       const size = formatBytes(sn.file_bytes);
-      if (sn.cartridge) {
-        const ratio = Number.isFinite(sn.compression_ratio) ? `${sn.compression_ratio}x, ` : '';
-        return `Cartridge · ${sn.model_id}: ${sn.tokens} tok (${ratio}${size})`;
-      }
       return `${sn.model_id}: ${sn.tokens} tok (${size})`;
     };
     const summaryText = snaps.length

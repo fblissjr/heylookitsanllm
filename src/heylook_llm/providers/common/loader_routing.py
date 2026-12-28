@@ -28,15 +28,8 @@ from typing import Callable, Optional
 _logged_degradations: set[str] = set()
 
 
-def _noop_cache_clear() -> None:
-    return None
-
-
-def mlx_vlm_supports(model_type: str) -> bool:
-    """Whether Heylook's native MLX registry serves ``model_type`` as a VLM.
-
-    Retains historical name ``mlx_vlm_supports`` for call-site compatibility.
-    """
+def native_vlm_supports(model_type: str) -> bool:
+    """Whether Heylook's native MLX registry serves ``model_type`` as a VLM."""
     if not model_type:
         return False
     try:
@@ -49,9 +42,6 @@ def mlx_vlm_supports(model_type: str) -> bool:
         return canon is not None and canon in NATIVE_VLM_MODEL_TYPES
     except Exception:
         return False
-
-
-mlx_vlm_supports.cache_clear = _noop_cache_clear  # type: ignore[attr-defined]
 
 
 def mlx_drafter_kind(config_data: Optional[dict]) -> Optional[str]:
@@ -129,29 +119,21 @@ def read_model_type(model_path: str) -> Optional[str]:
 
 
 def _modalities_of(config: dict) -> list:
-    """Modalities from a config dict. Normally present (validated `model_dump`),
-    but the provider also accepts a raw dict (tests, back-compat callers), so
-    fall back to deriving from the legacy `vision` bool -- the same rule as
-    `MLXModelConfig._resolve_modalities`, kept in sync deliberately."""
-    return config.get("modalities") or (["text", "vision"] if config.get("vision") else ["text"])
+    """Modalities from a validated config dict (defaults to ``["text"]``)."""
+    return config.get("modalities") or ["text"]
 
 
 def resolve_serves_vision(
     config: dict,
     model_type_getter: Callable[[], Optional[str]],
     *,
-    vlm_supports: Callable[[str], bool] = mlx_vlm_supports,
+    vlm_supports: Callable[[str], bool] = native_vlm_supports,
 ) -> bool:
     """Whether this MLX model is served with vision.
 
-    ``config``: the model's config dict (``modalities``/``vision``).
-    Usually a validated ``model_dump()``, but the provider accepts raw dicts too,
-    so modalities are read via :func:`_modalities_of`.
+    ``config``: the model's config dict (``modalities``).
     ``model_type_getter``: lazy -- called only when a vision model must probe
-    the mlx-vlm registry.
-
-    The ``loader`` field that could force an answer was retired in plan W10
-    stage 3.
+    the native MLX registry.
     """
     # non-vision -> served as text.
     if "vision" not in _modalities_of(config):
@@ -227,8 +209,7 @@ def serves_vision_for_config(provider: str, config: dict) -> Optional[bool]:
     # check that way would have made this guard dead code that reads as a
     # guard, which is the failure this whole change is about. The honest test
     # is that NEITHER declaration is present: no `modalities`, no `vision`.
-    declared = config.get("modalities") is not None or "vision" in config
-    if not declared:
+    if config.get("modalities") is None:
         raise ValueError(
             "serves_vision_for_config was given a config whose `modalities` "
             "is unresolved, which happens when the config has not been through "

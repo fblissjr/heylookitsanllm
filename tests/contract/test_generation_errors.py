@@ -39,7 +39,7 @@ class _FailingProvider(BaseProvider):
     provider_name = "mlx"
 
     def __init__(self, exc):
-        super().__init__("test-mlx-model", {"model_path": "/fake/mlx-model", "vision": False}, False)
+        super().__init__("test-mlx-model", {"model_path": "/fake/mlx-model", "modalities": ["text"]}, False)
         self.processor = None
         self._exc = exc
 

@@ -273,7 +273,7 @@ def test_mistral5_discovery_modalities_registry_and_context_length(tmp_path: Pat
     )
     from heylook_llm.providers.common.loader_routing import (
         mlx_drafter_kind,
-        mlx_vlm_supports,
+        native_vlm_supports,
     )
     from heylook_llm.providers.mlx_describe import _config_json_context_length
 
@@ -305,7 +305,7 @@ def test_mistral5_discovery_modalities_registry_and_context_length(tmp_path: Pat
     assert ModelImporter()._is_mlx_model(vlm_dir) is True
     assert resolve_loader_backend(vlm_dir) == ("native", "mistral5")
     assert has_bundled_native_mtp(vlm_dir) is True
-    assert mlx_vlm_supports("mistral5") is True
+    assert native_vlm_supports("mistral5") is True
     assert mlx_drafter_kind({"model_type": "mistral5_mtp"}) == "mtp"
     assert canonical_native_model_type("nemochonk") == "mistral5"
     assert canonical_native_model_type("mistral_large5") == "mistral5"
@@ -320,60 +320,6 @@ def test_mistral5_discovery_modalities_registry_and_context_length(tmp_path: Pat
     )
     assert detect_modalities(txt_dir) == ["text"]
     assert resolve_loader_backend(txt_dir) == ("native", "mistral5_text")
-
-
-@pytest.mark.unit
-def test_mistral5_pipeline_sublayer_slot_sharding(tmp_path: Path) -> None:
-    from heylook_llm.providers.common.mlx_pipeline import (
-        PipelineAssignment,
-        _raw_mistral5_slot_to_block_map,
-        filter_safetensors_for_rank,
-        read_total_layers_from_config,
-        should_keep_weight_key,
-    )
-
-    # hybrid_layer_pattern = "M-ME*E" -> 6 raw slots -> 3 logical decoder blocks:
-    #   block 0: slots 0, 1 (M-)
-    #   block 1: slots 2, 3 (ME)
-    #   block 2: slots 4, 5 (*E)
-    (tmp_path / "params.json").write_text(
-        json.dumps(_tiny_mistral5_params()), encoding="utf-8"
-    )
-    (tmp_path / "consolidated.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "weight_map": {
-                    "tok_embeddings.weight": "consolidated-00001-of-00003.safetensors",
-                    "vision_encoder.ln_pre.weight": "consolidated-00001-of-00003.safetensors",
-                    "layers.0.attention.wq.weight": "consolidated-00001-of-00003.safetensors",
-                    "layers.1.ffn.ffn.w1.weight": "consolidated-00001-of-00003.safetensors",
-                    "layers.2.experts.0.w1.weight": "consolidated-00002-of-00003.safetensors",
-                    "layers.4.attention.wq.weight": "consolidated-00003-of-00003.safetensors",
-                    "layers.5.shared_experts.w1.weight": "consolidated-00003-of-00003.safetensors",
-                    "output.weight": "consolidated-00003-of-00003.safetensors",
-                    "mtp_linear.weight": "consolidated-00003-of-00003.safetensors",
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    assert read_total_layers_from_config(tmp_path) == 3
-    slot_map = _raw_mistral5_slot_to_block_map(tmp_path)
-    assert slot_map == {0: 0, 1: 0, 2: 1, 3: 1, 4: 2, 5: 2}
-
-    rank0 = PipelineAssignment(rank=0, world_size=2, start_layer=0, end_layer=2, total_layers=3)
-    rank1 = PipelineAssignment(rank=1, world_size=2, start_layer=2, end_layer=3, total_layers=3)
-
-    assert should_keep_weight_key("layers.2.experts.0.w1.weight", rank0, raw_slot_to_block=slot_map)
-    assert not should_keep_weight_key("layers.2.experts.0.w1.weight", rank1, raw_slot_to_block=slot_map)
-    assert should_keep_weight_key("layers.4.attention.wq.weight", rank1, raw_slot_to_block=slot_map)
-    assert should_keep_weight_key("layers.5.shared_experts.w1.weight", rank1, raw_slot_to_block=slot_map)
-    assert not should_keep_weight_key("tok_embeddings.weight", rank1, raw_slot_to_block=slot_map)
-    assert not should_keep_weight_key("mtp_linear.weight", rank1, raw_slot_to_block=slot_map)
-
-    rank1_shards = [p.name for p in filter_safetensors_for_rank(tmp_path, rank1)]
-    assert rank1_shards == ["consolidated-00003-of-00003.safetensors"]
 
 
 # ---------------------------------------------------------------------------
@@ -1088,10 +1034,6 @@ def test_pack_mistral5_nano_and_flash_bit_exact_parity(tmp_path: Path) -> None:
     )
     from heylook_llm.models.registry import load_drafter, load_model_and_processor
     from heylook_llm.providers.common.loader_routing import has_bundled_mlx_mtp
-    from heylook_llm.providers.common.mlx_pipeline import (
-        PipelineAssignment,
-        filter_safetensors_for_rank,
-    )
 
     script_path = Path(__file__).resolve().parents[2] / "scripts" / "pack_mistral5.py"
     spec = importlib.util.spec_from_file_location("pack_mistral5", script_path)
@@ -1122,21 +1064,6 @@ def test_pack_mistral5_nano_and_flash_bit_exact_parity(tmp_path: Path) -> None:
     assert _find_mtp_index_shards(packed_nano) == [packed_nano / "model-mtp.safetensors"]
     assert has_bundled_mistral5_mtp(packed_nano) is True
     assert has_bundled_mlx_mtp(packed_nano) is True
-
-    # Pipeline worker rank owning only the last block skips vision, root, and MTP shards.
-    n_blocks = len(load_model_and_processor(packed_nano, lazy=True)[0].layers)
-    rank1 = PipelineAssignment(
-        rank=1,
-        world_size=2,
-        start_layer=n_blocks - 1,
-        end_layer=n_blocks,
-        total_layers=n_blocks,
-    )
-    rank1_files = {p.name for p in filter_safetensors_for_rank(packed_nano, rank1)}
-    assert "model-mtp.safetensors" not in rank1_files
-    assert "model-vision.safetensors" not in rank1_files
-    assert "model-root.safetensors" not in rank1_files
-    assert len(rank1_files) >= 1
 
     # Bit-exact trunk (text + vision) & bundled MTP parity: raw vs packed
     raw_model, raw_proc = load_model_and_processor(raw_nano)

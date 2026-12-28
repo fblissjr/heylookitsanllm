@@ -1,9 +1,8 @@
 """Self-contained inference-only LoRA and DoRA adapter loader for MLX models.
 
 Restores ``LoRALinear``, ``DoRALinear``, ``LoRAEmbedding``, ``DoRAEmbedding``,
-``LoRASwitchLinear``, legacy ``LoRaLayer`` (``rank`` / ``alpha``), and
-``fine_tune_type="full"`` checkpoints directly onto MLX ``nn.Module`` trees with
-zero ``mlx_vlm`` or provider imports.
+``LoRASwitchLinear``, and ``fine_tune_type="full"`` checkpoints directly onto
+MLX ``nn.Module`` trees with zero ``mlx_vlm`` or provider imports.
 """
 
 from __future__ import annotations
@@ -49,40 +48,6 @@ def _unpacked_input_dims(layer: Union[nn.Linear, nn.QuantizedLinear]) -> tuple[i
     if isinstance(layer, nn.QuantizedLinear):
         input_dims = input_dims * 32 // layer.bits
     return output_dims, input_dims
-
-
-class LoRaLayer(nn.Module):
-    """Legacy LoRA wrapper (``adapter_config.json`` with bare ``rank`` / ``alpha``)."""
-
-    def __init__(
-        self,
-        linear: Union[nn.Linear, nn.QuantizedLinear],
-        rank: int,
-        alpha: float = 0.1,
-        dropout: float = 0.0,
-    ) -> None:
-        super().__init__()
-        self.original_layer = linear
-        self.dropout = nn.Dropout(p=dropout)
-
-        output_dims, input_dims = _unpacked_input_dims(linear)
-        std_dev = 1.0 / math.sqrt(rank)
-        self.A = mx.random.uniform(
-            low=-std_dev,
-            high=std_dev,
-            shape=(input_dims, rank),
-        )
-        self.B = mx.zeros((rank, output_dims))
-        self.scale = alpha / rank
-
-    @property
-    def weight(self) -> mx.array:
-        return self.original_layer.weight
-
-    def __call__(self, x: mx.array) -> mx.array:
-        y = self.original_layer(x)
-        lora_update = (self.dropout(x) @ self.A) @ self.B
-        return y + (self.scale * lora_update).astype(x.dtype)
 
 
 class LoRALinear(nn.Module):
@@ -762,39 +727,6 @@ def _freeze_known_towers(model: nn.Module) -> None:
                     pass
 
 
-def _resolve_legacy_targets(model: nn.Module, linear_layers: list[str]) -> list[str]:
-    target = _adapter_target(model)
-    prefix = next(
-        (name for name, module in model.named_modules() if module is target), ""
-    )
-    modules = {
-        name: module
-        for name, module in model.named_modules()
-        if isinstance(module, (nn.Linear, nn.QuantizedLinear))
-    }
-    candidates = [
-        name for name in modules if not prefix or name.startswith(prefix + ".")
-    ]
-    keys: list[str] = []
-    for name in linear_layers:
-        if name in modules:
-            matches = [name]
-        elif "." in name:
-            matches = [k for k in (name, f"{prefix}.{name}") if k in modules]
-        else:
-            matches = [k for k in candidates if k.split(".")[-1] == name]
-        if not matches:
-            raise ValueError(
-                f"No matching Linear targets for {name}. Available layer names: {sorted(modules)}."
-            )
-        keys.extend(matches)
-    if not keys:
-        raise ValueError(
-            f"No matching Linear targets. Available layer names: {sorted(modules)}."
-        )
-    return list(dict.fromkeys(keys))
-
-
 def _layer_place(name: str) -> tuple[int, str] | None:
     match = _LAYER_PARAMETER_RE.search(name)
     if match is None:
@@ -902,29 +834,8 @@ def _apply_lora_parameters(model: nn.Module, config: Dict[str, Any]) -> nn.Modul
     return model
 
 
-def _apply_legacy_lora_layers(model: nn.Module, config: Dict[str, Any]) -> nn.Module:
-    rank = int(config["rank"])
-    alpha = float(config.get("alpha", 0.1))
-    dropout = float(config.get("dropout", 0.1))
-    if rank <= 0:
-        raise ValueError("LoRA rank must be positive.")
-    if not 0.0 <= dropout < 1.0:
-        raise ValueError(
-            "LoRA dropout must be between 0 (inclusive) and 1 (exclusive)."
-        )
-    target_owner = _adapter_target(model)
-    names = find_all_linear_names(target_owner)
-    keys = _resolve_legacy_targets(model, names)
-    _freeze_known_towers(model)
-    model.freeze()
-    for name in keys:
-        module = get_module_by_name(model, name)
-        set_module_by_name(model, name, LoRaLayer(module, rank, alpha, dropout))
-    return model
-
-
 def apply_lora_layers(model: nn.Module, adapter_path: Union[str, Path]) -> nn.Module:
-    """Restore LoRA, DoRA, legacy LoRA, or full-finetune weights onto ``model``.
+    """Restore LoRA, DoRA, or full-finetune weights onto ``model``.
 
     Pass either a directory containing ``adapters.safetensors`` /
     ``weights.safetensors`` and ``adapter_config.json``, or the ``.safetensors``
@@ -937,14 +848,11 @@ def apply_lora_layers(model: nn.Module, adapter_path: Union[str, Path]) -> nn.Mo
         model.load_weights(str(weights_path), strict=True)
         _record_adapter_config(model, config)
         return model
-    if "rank" not in config and "lora_parameters" not in config:
+    if "lora_parameters" not in config:
         raise ValueError("The adapter does not have lora params in the config")
     _restore_quantization(model, config.get("base_quantization", {}))
     model.freeze()
-    if "lora_parameters" in config:
-        _apply_lora_parameters(model, config)
-    else:
-        _apply_legacy_lora_layers(model, config)
+    _apply_lora_parameters(model, config)
     _load_validated_adapter_weights(
         model,
         weights_path,
@@ -963,7 +871,6 @@ __all__ = [
     "LoRAEmbedding",
     "LoRALinear",
     "LoRASwitchLinear",
-    "LoRaLayer",
     "apply_lora_layers",
     "dequantize_model",
     "find_all_linear_names",

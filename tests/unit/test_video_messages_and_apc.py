@@ -282,12 +282,12 @@ def test_serves_video_and_capabilities_and_vision_contract(tmp_path: Path):
     qwen_video_dir = _make_qwen4_dir(tmp_path / "with_vid", with_video=True)
     qwen_no_video_dir = _make_qwen4_dir(tmp_path / "no_vid", with_video=False)
 
-    cfg_video = MLXModelConfig(model_path=str(qwen_video_dir), vision=True)
-    cfg_no_video = MLXModelConfig(model_path=str(qwen_no_video_dir), vision=True)
+    cfg_video = MLXModelConfig(model_path=str(qwen_video_dir), modalities=["text", "vision"])
+    cfg_no_video = MLXModelConfig(model_path=str(qwen_no_video_dir), modalities=["text", "vision"])
 
-    assert serves_video_for_config("mlx", {"model_path": str(qwen_video_dir), "vision": True}) is True
-    assert serves_video_for_config("mlx", {"model_path": str(qwen_no_video_dir), "vision": True}) is False
-    assert serves_video_for_config("gguf", {"model_path": str(qwen_video_dir), "vision": True}) is False
+    assert serves_video_for_config("mlx", {"model_path": str(qwen_video_dir), "modalities": ["text", "vision"]}) is True
+    assert serves_video_for_config("mlx", {"model_path": str(qwen_no_video_dir), "modalities": ["text", "vision"]}) is False
+    assert serves_video_for_config("gguf", {"model_path": str(qwen_video_dir), "modalities": ["text", "vision"]}) is False
 
     caps_video = infer_model_capabilities(
         SimpleNamespace(id="qwen4-yes", provider="mlx", config=cfg_video)

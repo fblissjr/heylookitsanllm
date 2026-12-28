@@ -25,7 +25,6 @@ Parked designs, upstream watches, and lower-priority follow-ups (not read at ses
 - [ ] **`mlx_vlm_supports` import-failure distinction:** Distinguish an import/environment error from an unregistered `model_type` so an install issue does not silently drop `vision` capability on `loader=auto` models.
 - [ ] **Intermittent Metal fault cascade under heavy load-unload churn:** Investigate `kIOGPUCommandBufferCallbackErrorSubmissionsIgnored` cascade observed under repeated load/unload churn; candidate mitigation is detecting the fault signature and surfacing a restart hint.
 - [ ] **List-form `chat_template` handling:** Decide whether `_read_embedded_template` picks the `"default"` entry from HF's `[{"name", "template"}]` list format or logs the list case explicitly.
-- [ ] **Coordinated removal of `config.vision` mirror:** Migrate remaining readers (`capabilities.py`, `model_importer.py`, `loader_routing.py`) to `modalities`, then remove the derived `vision` bool mirror in one coordinated change.
 
 ### Observability, Presets & Tooling
 - [ ] **Observability signals:** Thread `modalities` dimension into `request_complete`, and add a never-stops health signal for models consistently hitting `stop_reason=length`/`abort`.

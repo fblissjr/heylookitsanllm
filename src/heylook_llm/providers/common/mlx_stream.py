@@ -8,10 +8,7 @@ from typing import Any, Iterator, Optional, Sequence
 
 import mlx.core as mx
 
-if hasattr(mx, "new_thread_local_stream"):
-    generation_stream = mx.new_thread_local_stream(mx.default_device())
-else:
-    generation_stream = mx.default_stream(mx.default_device())
+generation_stream = mx.new_thread_local_stream(mx.default_device())
 
 
 @contextlib.contextmanager

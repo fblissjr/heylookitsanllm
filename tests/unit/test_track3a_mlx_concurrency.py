@@ -203,50 +203,6 @@ def test_b1_runner_aborted_chunked_prefill_synchronizes_stream_when_b1_cache_non
     assert sync_calls, "Expected mx.synchronize(_generation_stream()) on aborted chunked prefill"
 
 
-def test_selective_safetensors_load_scope_serializes_concurrent_callers(tmp_path, monkeypatch):
-    pytest.importorskip("mlx.core")
-    from heylook_llm.providers.common import mlx_pipeline
-
-    assignment = mlx_pipeline.PipelineAssignment(
-        rank=0,
-        world_size=2,
-        total_layers=4,
-        start_layer=0,
-        end_layer=2,
-    )
-    monkeypatch.setattr(mlx_pipeline, "filter_safetensors_for_rank", lambda *_a, **_k: [])
-
-    entered_1 = threading.Event()
-    release_1 = threading.Event()
-    entered_2 = threading.Event()
-    overlap = []
-
-    def worker_1():
-        with mlx_pipeline.selective_safetensors_load_scope(tmp_path, assignment):
-            entered_1.set()
-            release_1.wait(timeout=2.0)
-
-    def worker_2():
-        assert entered_1.wait(timeout=2.0)
-        with mlx_pipeline.selective_safetensors_load_scope(tmp_path, assignment):
-            if not release_1.is_set():
-                overlap.append(True)
-            entered_2.set()
-
-    t1 = threading.Thread(target=worker_1)
-    t2 = threading.Thread(target=worker_2)
-    t1.start()
-    t2.start()
-    assert entered_1.wait(timeout=2.0)
-    time.sleep(0.05)
-    assert not entered_2.is_set(), "Second caller entered selective_safetensors_load_scope concurrently!"
-    release_1.set()
-    t1.join(timeout=2.0)
-    t2.join(timeout=2.0)
-    assert entered_2.is_set()
-    assert overlap == []
-
-
 def test_mlx_provider_snapshot_warm_import_lease_gated_and_unload_skips_clear_when_gate_busy(
     tmp_path, monkeypatch
 ):

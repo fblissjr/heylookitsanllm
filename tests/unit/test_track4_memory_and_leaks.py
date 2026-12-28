@@ -140,16 +140,7 @@ def test_prefix_cache_refuses_insertion_when_headroom_stays_below_reserve():
 
 
 def test_weak_bound_methods_zero_cycle_teardown_with_gc_disabled():
-    mx = pytest.importorskip("mlx.core")
-    from heylook_llm.providers.common import mlx_pipeline
-    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
-
-    class _FakeGroup:
-        def rank(self):
-            return 0
-
-        def size(self):
-            return 2
+    pytest.importorskip("mlx.core")
 
     gc.collect()
     gc.disable()
@@ -189,14 +180,6 @@ def test_weak_bound_methods_zero_cycle_teardown_with_gc_disabled():
         assert pk_res.get("tdt_fast_decode") is True or pk_res.get("applied") is False
         del pk
         assert pk_ref() is None, "ParakeetTDT leaked via bind_parakeet_runtime cycle with gc disabled"
-
-        # PrefixCacheStore + install_rank0_apc_sync
-        store = PrefixCacheStore(memory_max_bytes=1024 * 1024, max_entries=4)
-        store_ref = weakref.ref(store)
-        mlx_pipeline.install_rank0_apc_sync(store, group=_FakeGroup())
-        assert getattr(store, "_heylook_pipeline_sync_wrapped", False) is True
-        del store
-        assert store_ref() is None, "PrefixCacheStore leaked via install_rank0_apc_sync cycle with gc disabled"
     finally:
         gc.enable()
         gc.collect()
@@ -205,7 +188,7 @@ def test_weak_bound_methods_zero_cycle_teardown_with_gc_disabled():
 def test_mlx_provider_clear_cache_clears_old_apc_and_metal_cache(monkeypatch):
     mx = pytest.importorskip("mlx.core")
     from heylook_llm.providers.common.generation_gate import GenerationGate
-    from heylook_llm.providers.common import mlx_pipeline, vlm_engine
+    from heylook_llm.providers.common import vlm_engine
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
     from heylook_llm.providers.mlx_provider import MLXProvider
 
@@ -216,22 +199,12 @@ def test_mlx_provider_clear_cache_clears_old_apc_and_metal_cache(monkeypatch):
     p._ensure_lifecycle()
     p._strategies = {}
     p._draft = None
-    p._pipeline_group = None
     p._prefix_snapshot_report = {"ok": True}
 
     old_store = PrefixCacheStore(memory_max_bytes=1024 * 1024, max_entries=4)
     kv = _make_kv_cache(mx, 16, dims=2)
     assert old_store.store(list(range(1, 17)), [kv], extra_hash=1)
     assert not old_store.is_empty()
-
-    class _FakeGroup:
-        def rank(self):
-            return 0
-
-        def size(self):
-            return 2
-
-    mlx_pipeline.install_rank0_apc_sync(old_store, group=_FakeGroup())
     p._apc = old_store
 
     new_store = PrefixCacheStore(memory_max_bytes=1024 * 1024, max_entries=4)
@@ -241,7 +214,6 @@ def test_mlx_provider_clear_cache_clears_old_apc_and_metal_cache(monkeypatch):
 
     assert p.clear_cache() is True
     assert old_store.is_empty()
-    assert not getattr(old_store, "_heylook_pipeline_sync_wrapped", False)
     assert p._apc is new_store
     assert len(clear_calls) == 1
 
