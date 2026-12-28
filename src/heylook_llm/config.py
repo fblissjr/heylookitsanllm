@@ -1028,6 +1028,17 @@ class MLXModelConfig(BaseModel):
             "* patch_align_px^2)`; Muse-Glimmer sets `max_image_tokens`; "
             "Mistral 5 caps the patch-grid token area. Unset = checkpoint default."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST, "is_runtime_default": True})
+    kv_bits: Optional[Literal[4, 8]] = Field(
+        default=None,
+        description=(
+            "Optional affine KV cache quantization bit width (`4` or `8`, "
+            "`group_size=64`) on native Qwen 4 models (`QSAQuantizedKVCache` "
+            "keeping float sparse-indexer keys and using 1-pass "
+            "`gather_dequant_affine_kv_rows`). Prefix cache entries are isolated "
+            "by `(kv_bits, kv_group_size)`. On model families without quantized "
+            "KV support, logs a warning at load and leaves KV unquantized. "
+            "Unset = full-precision KV cache."),
+        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
     # Asymmetric distributed pipeline split ratios across MLX ranks (e.g.
     # [0.8, 0.2] for a larger primary and a smaller worker).
     pipeline_ratios: Optional[List[float]] = Field(

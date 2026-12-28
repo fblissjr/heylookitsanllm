@@ -68,9 +68,23 @@ def _native_qsa_kv_cache_class() -> Optional[type]:
         return None
 
 
+def _native_qsa_quantized_kv_cache_class() -> Optional[type]:
+    try:
+        from heylook_llm.models._primitives.caches import (
+            get_qsa_quantized_kv_cache_class,
+        )
+
+        return get_qsa_quantized_kv_cache_class()
+    except Exception:
+        return None
+
+
 def _qsa_kv_cache_classes() -> tuple[type, ...]:
-    cls = _native_qsa_kv_cache_class()
-    return (cls,) if cls is not None else ()
+    out = []
+    for cls in (_native_qsa_kv_cache_class(), _native_qsa_quantized_kv_cache_class()):
+        if cls is not None:
+            out.append(cls)
+    return tuple(out)
 
 
 def _offset_stub_cache_class() -> Optional[type]:
@@ -148,15 +162,51 @@ def cache_has_recurrent(caches: Sequence[Any]) -> bool:
     return any(_has(c) for c in caches)
 
 
+def _is_quant_kv_tuple(x: Any) -> bool:
+    return (
+        isinstance(x, tuple)
+        and len(x) == 3
+        and all(isinstance(p, mx.array) for p in x)
+    )
+
+
+def _kv_backing_len(k: Any) -> int:
+    if _is_quant_kv_tuple(k):
+        return int(k[0].shape[2]) if k[0].ndim >= 3 else 0
+    if k is not None and getattr(k, "ndim", 0) >= 3:
+        return int(k.shape[2])
+    return 0
+
+
+def _kv_slice(x: Any, end: int) -> Any:
+    if _is_quant_kv_tuple(x):
+        return tuple(p[..., :end, :] for p in x)
+    return x[..., :end, :]
+
+
+def _kv_view(x: Any) -> Any:
+    if _is_quant_kv_tuple(x):
+        return tuple(p[...] for p in x)
+    return x[...]
+
+
+def _kv_contiguous(x: Any) -> Any:
+    if _is_quant_kv_tuple(x):
+        return tuple(mx.contiguous(p) for p in x)
+    return mx.contiguous(x)
+
+
 def _array_view(x: Optional[mx.array]) -> Optional[mx.array]:
     if x is None:
         return None
     return x[...]
 
 
-def _nbytes(arr: Optional[mx.array]) -> int:
+def _nbytes(arr: Any) -> int:
     if arr is None:
         return 0
+    if isinstance(arr, tuple):
+        return sum(int(p.nbytes) for p in arr if p is not None)
     return int(arr.nbytes)
 
 
@@ -167,10 +217,8 @@ def _collect_detach_arrays(item: Any, out: list[mx.array]) -> None:
         out.append(item)
         return
     if isinstance(item, _LayerSnapshot):
-        if item.keys is not None:
-            out.append(item.keys)
-        if item.values is not None:
-            out.append(item.values)
+        _collect_detach_arrays(item.keys, out)
+        _collect_detach_arrays(item.values, out)
         if item.index_keys is not None:
             out.append(item.index_keys)
         if item.index_position_ids is not None:
@@ -227,23 +275,25 @@ class _BackingTracker:
     def peek_token(
         self,
         cache_obj: Any,
-        keys: Optional[mx.array],
-        values: Optional[mx.array],
+        keys: Any,
+        values: Any,
         *,
         offset: int,
     ) -> Optional[object]:
         if keys is None or values is None:
             return None
-        k_shape = tuple(getattr(keys, "shape", ()))
-        v_shape = tuple(getattr(values, "shape", ()))
+        k0 = keys[0] if _is_quant_kv_tuple(keys) else keys
+        v0 = values[0] if _is_quant_kv_tuple(values) else values
+        k_shape = tuple(getattr(k0, "shape", ()))
+        v_shape = tuple(getattr(v0, "shape", ()))
         try:
             prev = self._by_cache.get(cache_obj)
         except TypeError:
             return None
         if (
             prev is not None
-            and prev[0] is keys
-            and prev[1] is values
+            and prev[0] is k0
+            and prev[1] is v0
             and prev[2] == k_shape
             and prev[3] == v_shape
             and prev[4] == offset
@@ -258,18 +308,20 @@ class _BackingTracker:
         for cache_obj, keys, values, offset, tok in entries:
             if keys is None or values is None:
                 continue
-            k_shape = tuple(getattr(keys, "shape", ()))
-            v_shape = tuple(getattr(values, "shape", ()))
+            k0 = keys[0] if _is_quant_kv_tuple(keys) else keys
+            v0 = values[0] if _is_quant_kv_tuple(values) else values
+            k_shape = tuple(getattr(k0, "shape", ()))
+            v_shape = tuple(getattr(v0, "shape", ()))
             try:
-                self._by_cache[cache_obj] = (keys, values, k_shape, v_shape, offset, tok)
+                self._by_cache[cache_obj] = (k0, v0, k_shape, v_shape, offset, tok)
             except TypeError:
                 pass
 
     def token_for(
         self,
         cache_obj: Any,
-        keys: Optional[mx.array],
-        values: Optional[mx.array],
+        keys: Any,
+        values: Any,
         *,
         offset: int,
     ) -> Optional[object]:
@@ -296,22 +348,24 @@ class _StagedBackingTracker:
     def token_for(
         self,
         cache_obj: Any,
-        keys: Optional[mx.array],
-        values: Optional[mx.array],
+        keys: Any,
+        values: Any,
         *,
         offset: int,
     ) -> Optional[object]:
         if keys is None or values is None:
             return None
-        k_shape = tuple(getattr(keys, "shape", ()))
-        v_shape = tuple(getattr(values, "shape", ()))
+        k0 = keys[0] if _is_quant_kv_tuple(keys) else keys
+        v0 = values[0] if _is_quant_kv_tuple(values) else values
+        k_shape = tuple(getattr(k0, "shape", ()))
+        v_shape = tuple(getattr(v0, "shape", ()))
         cid = id(cache_obj)
         local = self._local.get(cid)
         if (
             local is not None
             and local[0] is cache_obj
-            and local[1] is keys
-            and local[2] is values
+            and local[1] is k0
+            and local[2] is v0
             and local[3] == k_shape
             and local[4] == v_shape
             and local[5] == offset
@@ -321,11 +375,11 @@ class _StagedBackingTracker:
             existing = self._tracker.peek_token(cache_obj, keys, values, offset=offset)
         if existing is not None:
             self.existing_tokens.add(existing)
-            self._local[cid] = (cache_obj, keys, values, k_shape, v_shape, offset, existing)
+            self._local[cid] = (cache_obj, k0, v0, k_shape, v_shape, offset, existing)
             return existing
         tok = object()
-        self._local[cid] = (cache_obj, keys, values, k_shape, v_shape, offset, tok)
-        self.pending.append((cache_obj, keys, values, offset, tok))
+        self._local[cid] = (cache_obj, k0, v0, k_shape, v_shape, offset, tok)
+        self.pending.append((cache_obj, k0, v0, offset, tok))
         return tok
 
 
@@ -335,12 +389,14 @@ _ROTATING_SLACK_TOKENS = 16
 @dataclass
 class _LayerSnapshot:
     kind: str  # "kv", "qsa_kv", "rotating", "arrays", "cache_list"
-    keys: Optional[mx.array] = None
-    values: Optional[mx.array] = None
+    keys: Any = None
+    values: Any = None
     index_keys: Optional[mx.array] = None
     index_position_ids: Optional[mx.array] = None
     index_block_keys: Optional[mx.array] = None
     index_block_ratio: Optional[int] = None
+    kv_bits: Optional[int] = None
+    kv_group_size: Optional[int] = None
     offset: int = 0
     idx: int = 0
     max_size: int = 0
@@ -518,6 +574,10 @@ def _snapshot_qsa_kv(
     end = off - trim_tail
     if end < 0:
         return None
+    raw_bits = getattr(c, "bits", None)
+    raw_gs = getattr(c, "group_size", None)
+    kv_bits = int(raw_bits) if raw_bits is not None else None
+    kv_gs = int(raw_gs) if (raw_bits is not None and raw_gs is not None) else None
     if c.keys is None or c.values is None or end == 0:
         if end != 0:
             return None
@@ -527,6 +587,8 @@ def _snapshot_qsa_kv(
             values=None,
             index_keys=None,
             index_position_ids=None,
+            kv_bits=kv_bits,
+            kv_group_size=kv_gs,
             offset=0,
             idx=0,
             min_offset=0,
@@ -536,7 +598,7 @@ def _snapshot_qsa_kv(
             backing_len=0,
             index_backing_len=0,
         )
-    backing_len = int(c.keys.shape[2])
+    backing_len = _kv_backing_len(c.keys)
     if backing_len < end:
         return None
     raw_ik = getattr(c, "index_keys", None)
@@ -577,8 +639,8 @@ def _snapshot_qsa_kv(
         if backing_tracker is not None
         else None
     )
-    k = c.keys[..., :end, :]
-    v = c.values[..., :end, :]
+    k = _kv_slice(c.keys, end)
+    v = _kv_slice(c.values, end)
     return _LayerSnapshot(
         kind="qsa_kv",
         keys=k,
@@ -587,6 +649,8 @@ def _snapshot_qsa_kv(
         index_position_ids=ipos,
         index_block_keys=iblk,
         index_block_ratio=iblk_ratio,
+        kv_bits=kv_bits,
+        kv_group_size=kv_gs,
         offset=end,
         idx=end,
         min_offset=0,
@@ -1014,14 +1078,20 @@ def _restore_qsa_kv(
     buffer_size: int,
 ) -> Any:
     del use_buffered_rotating, buffer_size
-    qsa_cls = snap.cache_cls or _native_qsa_kv_cache_class()
-    if qsa_cls is None:
-        raise RuntimeError("QSAKVCache unavailable")
-    c = qsa_cls()
+    if snap.kv_bits is not None:
+        qsa_cls = snap.cache_cls or _native_qsa_quantized_kv_cache_class()
+        if qsa_cls is None:
+            raise RuntimeError("QSAQuantizedKVCache unavailable")
+        c = qsa_cls(group_size=int(snap.kv_group_size or 64), bits=int(snap.kv_bits))
+    else:
+        qsa_cls = snap.cache_cls or _native_qsa_kv_cache_class()
+        if qsa_cls is None:
+            raise RuntimeError("QSAKVCache unavailable")
+        c = qsa_cls()
     if snap.keys is not None and snap.values is not None and match_len > 0:
         if match_len < snap.offset:
-            c.keys = snap.keys[..., :match_len, :]
-            c.values = snap.values[..., :match_len, :]
+            c.keys = _kv_slice(snap.keys, match_len)
+            c.values = _kv_slice(snap.values, match_len)
             c.index_keys = (
                 snap.index_keys[:, :match_len]
                 if snap.index_keys is not None
@@ -1033,8 +1103,8 @@ def _restore_qsa_kv(
                 else None
             )
         else:
-            c.keys = snap.keys[...]
-            c.values = snap.values[...]
+            c.keys = _kv_view(snap.keys)
+            c.values = _kv_view(snap.values)
             c.index_keys = (
                 snap.index_keys[...] if snap.index_keys is not None else None
             )
@@ -1283,7 +1353,7 @@ def _leaf_kv_physical_bytes(leaf: _LayerSnapshot) -> int:
     if leaf.keys is None or leaf.values is None:
         return 0
     kv_bytes = _nbytes(leaf.keys) + _nbytes(leaf.values)
-    slice_len = int(leaf.keys.shape[2]) if getattr(leaf.keys, "ndim", 0) >= 3 else 0
+    slice_len = _kv_backing_len(leaf.keys)
     if leaf.backing_len > slice_len > 0:
         return (kv_bytes * int(leaf.backing_len)) // slice_len
     return kv_bytes
@@ -2069,9 +2139,10 @@ class PrefixCacheStore:
                         if id(s) not in qsa_index_ids:
                             s.needs_compact = False
                     continue
-                kc = mx.contiguous(widest.keys)
-                vc = mx.contiguous(widest.values)
-                targets.extend((kc, vc))
+                kc = _kv_contiguous(widest.keys)
+                vc = _kv_contiguous(widest.values)
+                _collect_detach_arrays(kc, targets)
+                _collect_detach_arrays(vc, targets)
                 kv_groups.append((group, widest.offset, kc, vc))
 
             if not targets:
@@ -2090,9 +2161,10 @@ class PrefixCacheStore:
                         s.keys = kc
                         s.values = vc
                     else:
-                        s.keys = kc[..., : s.offset, :]
-                        s.values = vc[..., : s.offset, :]
-                        resliced.extend((s.keys, s.values))
+                        s.keys = _kv_slice(kc, s.offset)
+                        s.values = _kv_slice(vc, s.offset)
+                        _collect_detach_arrays(s.keys, resliced)
+                        _collect_detach_arrays(s.values, resliced)
                     s.backing_token = new_tok
                     s.backing_len = widest_off
                     if id(s) not in qsa_index_ids:
@@ -2181,13 +2253,26 @@ class PrefixCacheStore:
                         node["keys"] = None
                         node["values"] = None
                 elif snap.kind == "qsa_kv":
+                    if snap.kv_bits is not None:
+                        node["kv_bits"] = int(snap.kv_bits)
+                        node["kv_group_size"] = int(snap.kv_group_size or 64)
                     if snap.keys is not None and snap.values is not None:
-                        k_name = f"{prefix}.k"
-                        v_name = f"{prefix}.v"
-                        tensors[k_name] = mx.contiguous(snap.keys)
-                        tensors[v_name] = mx.contiguous(snap.values)
-                        node["keys"] = k_name
-                        node["values"] = v_name
+                        if _is_quant_kv_tuple(snap.keys) and _is_quant_kv_tuple(snap.values):
+                            k_names = [f"{prefix}.kw", f"{prefix}.ks", f"{prefix}.kb"]
+                            v_names = [f"{prefix}.vw", f"{prefix}.vs", f"{prefix}.vb"]
+                            for nm, part in zip(k_names, snap.keys):
+                                tensors[nm] = mx.contiguous(part)
+                            for nm, part in zip(v_names, snap.values):
+                                tensors[nm] = mx.contiguous(part)
+                            node["keys"] = k_names
+                            node["values"] = v_names
+                        else:
+                            k_name = f"{prefix}.k"
+                            v_name = f"{prefix}.v"
+                            tensors[k_name] = mx.contiguous(snap.keys)
+                            tensors[v_name] = mx.contiguous(snap.values)
+                            node["keys"] = k_name
+                            node["values"] = v_name
                     else:
                         node["keys"] = None
                         node["values"] = None
@@ -2312,6 +2397,8 @@ class PrefixCacheStore:
         expected_tokenizer_sha256: Optional[str] = None,
         expected_adapter_sha256: Optional[str] = None,
         expected_layer_count: Optional[int] = None,
+        expected_kv_bits: Optional[int] = None,
+        check_kv_bits: bool = False,
         qsa_cache_cls: Optional[type] = None,
     ) -> dict[str, Any]:
         """Load and insert a ``heylook_prefix_snapshot_v1`` ``.safetensors`` snapshot."""
@@ -2378,6 +2465,18 @@ class PrefixCacheStore:
             raise ValueError(
                 f"prefix snapshot: layer count mismatch ({len(layers_meta)} != {expected_layer_count})"
             )
+        if check_kv_bits:
+            snap_kv_bits = {
+                int(n["kv_bits"]) if n.get("kv_bits") is not None else None
+                for n in layers_meta
+                if isinstance(n, dict) and n.get("kind") == "qsa_kv"
+            }
+            if snap_kv_bits:
+                want = None if expected_kv_bits is None else int(expected_kv_bits)
+                if snap_kv_bits != {want}:
+                    raise ValueError(
+                        f"prefix snapshot: kv_bits mismatch ({sorted(snap_kv_bits, key=lambda x: -1 if x is None else x)} != {want!r})"
+                    )
 
         def _unpack_layer(node: dict[str, Any]) -> _LayerSnapshot:
             kind = str(node["kind"])
@@ -2407,8 +2506,18 @@ class PrefixCacheStore:
                 ipos_name = node.get("index_position_ids")
                 iblk_name = node.get("index_block_keys")
                 iblk_ratio_raw = node.get("index_block_ratio")
-                k_arr = tensors[k_name] if k_name is not None else None
-                v_arr = tensors[v_name] if v_name is not None else None
+                raw_kv_bits = node.get("kv_bits")
+                raw_kv_gs = node.get("kv_group_size")
+                kv_bits = int(raw_kv_bits) if raw_kv_bits is not None else None
+                kv_gs = int(raw_kv_gs) if (kv_bits is not None and raw_kv_gs is not None) else None
+                if isinstance(k_name, list) and len(k_name) == 3:
+                    k_arr = tuple(tensors[n] for n in k_name)
+                else:
+                    k_arr = tensors[k_name] if k_name is not None else None
+                if isinstance(v_name, list) and len(v_name) == 3:
+                    v_arr = tuple(tensors[n] for n in v_name)
+                else:
+                    v_arr = tensors[v_name] if v_name is not None else None
                 ik_arr = tensors[ik_name] if ik_name is not None else None
                 ipos_arr = tensors[ipos_name] if ipos_name is not None else None
                 iblk_arr = tensors[iblk_name] if iblk_name is not None else None
@@ -2417,10 +2526,15 @@ class PrefixCacheStore:
                     if iblk_arr is not None and iblk_ratio_raw is not None and int(iblk_ratio_raw) > 0
                     else None
                 )
-                backing_len = int(k_arr.shape[-2]) if k_arr is not None and k_arr.ndim >= 2 else 0
+                backing_len = _kv_backing_len(k_arr)
                 ik_backing_len = int(ik_arr.shape[1]) if ik_arr is not None and ik_arr.ndim >= 2 else 0
                 iblk_backing_len = (
                     int(iblk_arr.shape[2]) if iblk_arr is not None and iblk_arr.ndim == 4 else 0
+                )
+                resolved_cls = (
+                    _native_qsa_quantized_kv_cache_class()
+                    if kv_bits is not None
+                    else qsa_cache_cls
                 )
                 return _LayerSnapshot(
                     kind="qsa_kv",
@@ -2430,6 +2544,8 @@ class PrefixCacheStore:
                     index_position_ids=ipos_arr,
                     index_block_keys=iblk_arr if iblk_ratio is not None else None,
                     index_block_ratio=iblk_ratio,
+                    kv_bits=kv_bits,
+                    kv_group_size=kv_gs,
                     offset=int(node.get("offset", 0)),
                     idx=int(node.get("idx", 0)),
                     max_size=int(node.get("max_size", 0)),
@@ -2440,7 +2556,7 @@ class PrefixCacheStore:
                     backing_len=backing_len,
                     index_backing_len=ik_backing_len,
                     index_block_backing_len=iblk_backing_len if iblk_ratio is not None else 0,
-                    cache_cls=qsa_cache_cls,
+                    cache_cls=resolved_cls,
                 )
             if kind == "arrays":
                 slot_names = node.get("arrays") or []

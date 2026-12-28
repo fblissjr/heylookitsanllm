@@ -313,7 +313,8 @@ def test_clone_prompt_cache_qsa_buffered_rotating_and_arrays():
     mask = arr.make_mask(5)
     assert mask is not None
     assert mask.tolist() == [[False, True, True, False, False]]
-    with pytest.raises(NotImplementedError):
+    # head_dim=8 is not divisible by group_size=64; to_quantized now targets QSAQuantizedKVCache.
+    with pytest.raises(ValueError, match="divisible by the quantization group size"):
         qsa.to_quantized()
 
 

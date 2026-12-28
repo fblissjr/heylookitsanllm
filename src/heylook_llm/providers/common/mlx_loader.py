@@ -285,6 +285,26 @@ def load_mlx_model(provider: Any) -> None:
         from heylook_llm.models._primitives.ple import verify_qwen4_ple_constants
 
         verify_qwen4_ple_constants(provider.model)
+        kv_bits = provider.config.get("kv_bits")
+        if kv_bits is not None:
+            cfg_kv = getattr(provider.model, "configure_kv_quantization", None) or getattr(
+                getattr(provider.model, "language_model", None),
+                "configure_kv_quantization",
+                None,
+            )
+            if callable(cfg_kv):
+                cfg_kv(int(kv_bits), kv_group_size=64)
+                logging.info(
+                    "%s: enabled affine KV quantization (kv_bits=%d, kv_group_size=64)",
+                    provider.model_id,
+                    int(kv_bits),
+                )
+            else:
+                logging.warning(
+                    "%s: kv_bits=%d is not supported by this model family; leaving KV cache unquantized",
+                    provider.model_id,
+                    int(kv_bits),
+                )
         provider._apc = vlm_engine.make_prefix_cache_store()
         pipe_grp = getattr(provider, "_pipeline_group", None)
         if pipe_grp is not None and int(pipe_grp.size()) > 1:

@@ -983,7 +983,11 @@ class SchemaParamCodec:
         if not stripped:
             return raw_value
         try:
-            parsed = json.loads(stripped, parse_constant=cls.parse_finite_float)
+            parsed = json.loads(
+                stripped,
+                parse_float=cls.parse_finite_float,
+                parse_constant=cls.parse_finite_float,
+            )
         except (ValueError, json.JSONDecodeError):
             return raw_value
         if (

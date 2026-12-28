@@ -105,18 +105,62 @@ def _kernel(pair: bool):
     )
 
 
-def fits(x: mx.array) -> bool:
-    """True when ``x`` can run through the fused Metal norm kernel."""
-    if not muse_norm_kernel_enabled() or not isinstance(x, mx.array) or x.ndim < 1:
+def _inputs_valid(
+    x: Any,
+    *,
+    residual: Any = None,
+    first: Any = None,
+    second: Any = None,
+) -> bool:
+    if not isinstance(x, mx.array) or x.ndim < 1:
         return False
     dim = int(x.shape[-1])
-    return (
-        x.dtype in (mx.bfloat16, mx.float16, mx.float32)
-        and dim >= 8
-        and dim % 8 == 0
-        and mx.metal.is_available()
-        and mx.default_device() == mx.gpu
-    )
+    if (
+        x.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or dim < 8
+        or dim % 8 != 0
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return False
+    if residual is not None and (
+        not isinstance(residual, mx.array)
+        or residual.shape != x.shape
+        or residual.dtype != x.dtype
+    ):
+        return False
+    if first is not None:
+        w1 = getattr(first, "weight", None)
+        if (
+            not isinstance(w1, mx.array)
+            or w1.shape != (dim,)
+            or w1.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        ):
+            return False
+    if second is not None:
+        w1 = getattr(first, "weight", None) if first is not None else None
+        w2 = getattr(second, "weight", None)
+        if (
+            not isinstance(w1, mx.array)
+            or not isinstance(w2, mx.array)
+            or w2.shape != (dim,)
+            or w2.dtype != w1.dtype
+        ):
+            return False
+    return True
+
+
+def fits(
+    x: mx.array,
+    *,
+    residual: Any = None,
+    first: Any = None,
+    second: Any = None,
+) -> bool:
+    """True when ``x`` (and optional residual/weights) can run through the fused Metal norm kernel."""
+    if not muse_norm_kernel_enabled():
+        return False
+    return _inputs_valid(x, residual=residual, first=first, second=second)
 
 
 def norm_add_norm(
@@ -126,6 +170,10 @@ def norm_add_norm(
     second: Any = None,
 ) -> Any:
     """Compute ``h = (residual + ) first(y)``, plus ``second(h)`` when ``second`` is given."""
+    if not _inputs_valid(y, residual=residual, first=first, second=second):
+        raise ValueError(
+            "norm_add_norm inputs have incompatible shape, dtype, or device for fused Metal kernel"
+        )
     dim = int(y.shape[-1])
     rows = int(y.size // dim)
     if rows == 0:

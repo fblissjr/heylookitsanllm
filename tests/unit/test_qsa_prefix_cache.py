@@ -552,3 +552,149 @@ def test_b1_runner_end_to_end_with_qsa_hybrid_cache():
     assert r_qsa.index_block_keys is not None
     assert r_qsa.index_block_keys.shape == (1, 1, hit.matched_tokens // 4, 8)
     assert r_qsa.index_block_ratio == 4
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_qsa_quantized_kv_cache_roundtrip_trim_compact_export_and_salt_isolation(tmp_path, bits):
+    mx = pytest.importorskip("mlx.core")
+    from heylook_llm.models._primitives.caches import (
+        QSAKVCache,
+        QSAQuantizedKVCache,
+        clone_prompt_cache,
+        fork_cache,
+        make_qsa_kv_cache,
+        select_cache_rows,
+    )
+    from heylook_llm.providers.common import vlm_engine
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore, cache_layout_supported
+
+    # 1. QSAKVCache.to_quantized preserves sparse indexer state and pooled blocks.
+    src = QSAKVCache()
+    k = mx.random.normal((1, 2, 16, 64)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, 16, 64)).astype(mx.bfloat16)
+    src.update_and_fetch(k, v)
+    ik = mx.random.normal((1, 16, 8)).astype(mx.bfloat16)
+    ipos = mx.arange(16, dtype=mx.int32)[None, :]
+    src.update_indexer(ik, ipos)
+    src.index_block_keys = mx.random.normal((1, 1, 4, 8)).astype(mx.bfloat16)
+    src.index_block_ratio = 4
+    mx.eval(src.keys, src.values, src.index_keys, src.index_position_ids, src.index_block_keys)
+
+    q = src.to_quantized(group_size=64, bits=bits)
+    assert type(q) is QSAQuantizedKVCache
+    assert q.bits == bits and q.group_size == 64 and q.offset == 16
+    assert q.index_keys.shape == (1, 16, 8)
+    assert q.index_block_keys.shape == (1, 1, 4, 8)
+    assert q.index_block_ratio == 4
+    assert cache_layout_supported([q]) is True
+
+    # 2. clone_prompt_cache / fork_cache / select_cache_rows preserve QSAQuantizedKVCache.
+    cloned = clone_prompt_cache([q])[0]
+    assert type(cloned) is QSAQuantizedKVCache
+    assert cloned.bits == bits and cloned.offset == 16 and cloned.index_block_ratio == 4
+    forked = fork_cache([q], batch_size=2)[0]
+    assert type(forked) is QSAQuantizedKVCache
+    assert forked.keys[0].shape[0] == 2 and forked.index_keys.shape[0] == 2
+    selected = select_cache_rows([forked], [1])[0]
+    assert type(selected) is QSAQuantizedKVCache
+    assert selected.keys[0].shape[0] == 1 and selected.index_keys.shape[0] == 1
+
+    # 3. trim() preserves complete pooled blocks below offset // ratio.
+    assert q.trim(3) == 3
+    assert q.offset == 13
+    assert q.index_keys.shape == (1, 13, 8)
+    assert q.index_block_keys.shape == (1, 1, 3, 8)
+
+    # 4. PrefixCacheStore store/lookup/partial-trim/compact/export/import round-trip.
+    q2 = make_qsa_kv_cache(kv_bits=bits, kv_group_size=64)
+    assert type(q2) is QSAQuantizedKVCache
+    big_k = mx.random.normal((1, 2, 300, 64)).astype(mx.bfloat16)
+    big_v = mx.random.normal((1, 2, 300, 64)).astype(mx.bfloat16)
+    q2.update_and_fetch(big_k, big_v)
+    q2.update_indexer(
+        mx.random.normal((1, 300, 8)).astype(mx.bfloat16),
+        mx.arange(300, dtype=mx.int32)[None, :],
+    )
+    q2.index_block_keys = mx.random.normal((1, 1, 75, 8)).astype(mx.bfloat16)
+    q2.index_block_ratio = 4
+    mx.eval(q2.state[:5])
+
+    store = PrefixCacheStore(max_entries=4, memory_max_bytes=0)
+    toks = list(range(12))
+    assert store.store(toks, [q2], extra_hash=bits, cache_trim_tail=288) is True
+    assert store.compact_pending() >= 1
+
+    hit = store.lookup_full(toks[:10] + [99], extra_hash=bits)
+    assert hit.matched_tokens == 10
+    rq = hit.layers[0]
+    assert type(rq) is QSAQuantizedKVCache
+    assert rq.bits == bits and rq.group_size == 64 and rq.offset == 10
+    assert rq.keys[0].shape[2] == 10 and rq.index_keys.shape == (1, 10, 8)
+    assert rq.index_block_keys.shape == (1, 1, 2, 8)
+
+    snap_path = tmp_path / f"qsa_q{bits}.safetensors"
+    store.export_snapshot(snap_path, token_ids=toks, extra_hash=bits, model_type="qwen4")
+    store2 = PrefixCacheStore(max_entries=4, memory_max_bytes=0)
+    with pytest.raises(ValueError, match="kv_bits mismatch"):
+        store2.import_snapshot(
+            snap_path,
+            expected_model_type="qwen4",
+            expected_kv_bits=None,
+            check_kv_bits=True,
+        )
+    res = store2.import_snapshot(
+        snap_path,
+        expected_model_type="qwen4",
+        expected_kv_bits=bits,
+        check_kv_bits=True,
+    )
+    assert res["stored"] is True
+    hit2 = store2.lookup_full(toks + [99], extra_hash=bits)
+    assert hit2.matched_tokens == 12
+    assert type(hit2.layers[0]) is QSAQuantizedKVCache
+    assert hit2.layers[0].bits == bits
+
+    # 5. Model apc_key_dependencies() isolates full-precision, 8-bit, and 4-bit salts.
+    from heylook_llm.models.qwen4.config import Qwen4TextConfig
+    from heylook_llm.models.qwen4.language import Qwen4LanguageModel
+
+    cfg = Qwen4TextConfig.from_dict(
+        {
+            "model_type": "qwen4_text",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 64,
+            "vocab_size": 128,
+            "layer_types": ["full_attention", "full_attention"],
+            "indexer_num_heads": 2,
+            "indexer_head_dim": 16,
+            "indexer_compress_ratio": 4,
+            "indexer_block_topk": 1,
+            "rope_scaling": {"mrope_section": [8, 12, 12]},
+        }
+    )
+    lm = Qwen4LanguageModel(cfg)
+    mx.eval(lm.parameters())
+    h_none = vlm_engine.semantic_extra_hash(model=lm)
+    lm.configure_kv_quantization(8, kv_group_size=64)
+    h_8 = vlm_engine.semantic_extra_hash(model=lm)
+    lm.configure_kv_quantization(4, kv_group_size=64)
+    h_4 = vlm_engine.semantic_extra_hash(model=lm)
+    assert len({h_none, h_8, h_4}) == 3
+
+    # End-to-end quantized QSA prefill + T=1 decode + T=3 verify.
+    lm.configure_kv_quantization(bits, kv_group_size=64)
+    q_caches = lm.make_cache()
+    assert all(type(c) is QSAQuantizedKVCache and c.bits == bits for c in q_caches)
+    out_pf = lm(mx.array([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], dtype=mx.int32), cache=q_caches)
+    mx.eval(out_pf.logits)
+    assert bool(mx.all(mx.isfinite(out_pf.logits)).item())
+    out_dec = lm(mx.array([[11]], dtype=mx.int32), cache=q_caches)
+    mx.eval(out_dec.logits)
+    assert bool(mx.all(mx.isfinite(out_dec.logits)).item())
+    out_ver = lm(mx.array([[12, 13, 14]], dtype=mx.int32), cache=q_caches)
+    mx.eval(out_ver.logits)
+    assert bool(mx.all(mx.isfinite(out_ver.logits)).item())

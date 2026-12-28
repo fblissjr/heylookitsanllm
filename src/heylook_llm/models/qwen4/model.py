@@ -514,6 +514,16 @@ class Qwen4ModelWrapper(nn.Module):
     def make_cache(self):
         return self.language_model.make_cache()
 
+    def configure_kv_quantization(
+        self, kv_bits: Optional[int], kv_group_size: int = 64
+    ) -> bool:
+        return self.language_model.configure_kv_quantization(
+            kv_bits, kv_group_size=kv_group_size
+        )
+
+    def apc_key_dependencies(self) -> tuple[str, ...]:
+        return self.language_model.apc_key_dependencies()
+
     @property
     def quant_predicate(self):
         return self.language_model.quant_predicate
@@ -577,6 +587,16 @@ class Qwen4TextModelWrapper(nn.Module):
 
     def make_cache(self):
         return self.language_model.make_cache()
+
+    def configure_kv_quantization(
+        self, kv_bits: Optional[int], kv_group_size: int = 64
+    ) -> bool:
+        return self.language_model.configure_kv_quantization(
+            kv_bits, kv_group_size=kv_group_size
+        )
+
+    def apc_key_dependencies(self) -> tuple[str, ...]:
+        return self.language_model.apc_key_dependencies()
 
     @property
     def quant_predicate(self):

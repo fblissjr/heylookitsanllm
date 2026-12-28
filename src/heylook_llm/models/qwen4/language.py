@@ -20,8 +20,10 @@ import mlx.nn as nn
 
 from .._primitives.attention import (
     cache_position_offset,
+    kv_sequence_length,
     project_logits,
     scaled_dot_product_attention,
+    slice_kv_sequence,
 )
 from .._primitives.caches import (
     create_attention_mask,
@@ -1348,7 +1350,7 @@ class Qwen4BatchInvariantForward:
         queries, keys, values, gate, mask = attention._prepare_projected_qkv(
             q_proj_out, keys, values, cache, position_ids, position_embeddings, mask
         )
-        kv_len = int(keys.shape[2])
+        kv_len = kv_sequence_length(keys)
         standard_causal = mask is None or mask == "causal"
         if seq_len == 1:
             out = scaled_dot_product_attention(
@@ -1378,8 +1380,8 @@ class Qwen4BatchInvariantForward:
                 step_outs.append(
                     scaled_dot_product_attention(
                         queries[:, :, i : i + 1, :],
-                        keys[:, :, :end, :],
-                        values[:, :, :end, :],
+                        slice_kv_sequence(keys, end),
+                        slice_kv_sequence(values, end),
                         cache=cache,
                         scale=attention.scale,
                         mask=step_mask,
@@ -1604,16 +1606,38 @@ class Qwen4LanguageModel(nn.Module):
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
         self._heylook_qwen4_dflash_bound = False
+        self._kv_bits: Optional[int] = None
+        self._kv_group_size: int = 64
 
     @property
     def layers(self) -> list[Qwen4DecoderLayer]:
         return self.model.layers
 
+    def configure_kv_quantization(
+        self, kv_bits: Optional[int], kv_group_size: int = 64
+    ) -> bool:
+        if kv_bits is not None and int(kv_bits) not in (4, 8):
+            raise ValueError(f"kv_bits must be None, 4, or 8; got {kv_bits!r}")
+        if int(kv_group_size) not in (32, 64):
+            raise ValueError(
+                f"kv_group_size must be 32 or 64; got {kv_group_size!r}"
+            )
+        self._kv_bits = None if kv_bits is None else int(kv_bits)
+        self._kv_group_size = int(kv_group_size)
+        return True
+
+    def apc_key_dependencies(self) -> tuple[str, ...]:
+        if self._kv_bits is None:
+            return ()
+        return (f"kv_bits={self._kv_bits}:gs={self._kv_group_size}",)
+
     def make_cache(self) -> list[Any]:
         return [
             make_arrays_cache(4 if "ple" in layer else 2)
             if layer.is_linear
-            else make_qsa_kv_cache()
+            else make_qsa_kv_cache(
+                kv_bits=self._kv_bits, kv_group_size=self._kv_group_size
+            )
             for layer in self.layers
         ]
 

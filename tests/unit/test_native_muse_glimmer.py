@@ -786,3 +786,42 @@ def test_muse_glimmer_1_5_video_pooling_processor_cache_and_capability_gate(tmp_
         video_spans=vid_spans,
     )
     assert (hits1, tot1) == (2, 2)
+
+
+def test_muse_fused_norm_validates_residual_and_weight_dtypes_and_shapes():
+    from heylook_llm.models.muse_glimmer import norm_kernels
+
+    dim = 64
+    n1 = CenteredRMSNorm(dim, eps=1e-5)
+    n2 = CenteredRMSNorm(dim, eps=1e-8)
+    n1.weight = (mx.random.normal((dim,)) * 0.1).astype(mx.bfloat16)
+    n2.weight = (mx.random.normal((dim,)) * 0.1).astype(mx.float32)
+    y = mx.random.normal((1, 3, dim)).astype(mx.bfloat16)
+    r_bad_dtype = mx.random.normal((1, 3, dim)).astype(mx.float16)
+    r_bad_shape = mx.random.normal((1, 4, dim)).astype(mx.bfloat16)
+    r_ok = mx.random.normal((1, 3, dim)).astype(mx.bfloat16)
+    mx.eval(n1.weight, n2.weight, y, r_bad_dtype, r_bad_shape, r_ok)
+
+    assert norm_kernels.fits(y, residual=r_ok, first=n1) is True
+    assert norm_kernels.fits(y, residual=r_bad_dtype, first=n1) is False
+    assert norm_kernels.fits(y, residual=r_bad_shape, first=n1) is False
+    assert norm_kernels.fits(y, residual=r_ok, first=n1, second=n2) is False
+
+    with pytest.raises(ValueError, match="incompatible shape, dtype, or device"):
+        norm_kernels.norm_add_norm(r_bad_dtype, y, n1)
+    with pytest.raises(ValueError, match="incompatible shape, dtype, or device"):
+        norm_kernels.norm_add_norm(r_bad_shape, y, n1)
+    with pytest.raises(ValueError, match="incompatible shape, dtype, or device"):
+        norm_kernels.norm_add_norm(r_ok, y, n1, n2)
+
+    # Decoder layer falls back cleanly when second.weight dtype differs from first.weight dtype.
+    cfg = _tiny_text_cfg(hidden_size=64, intermediate_size=128, head_dim=16, num_hidden_layers=1)
+    lm = MuseGlimmerLanguageModel(cfg)
+    lm.layers[0].post_attention_layernorm.weight = lm.layers[0].post_attention_layernorm.weight.astype(mx.bfloat16)
+    lm.layers[0].pre_feedforward_layernorm.weight = lm.layers[0].pre_feedforward_layernorm.weight.astype(mx.float32)
+    x = mx.random.normal((1, 3, 64)).astype(mx.bfloat16)
+    mx.eval(lm.parameters(), x)
+    out = lm.layers[0](x)
+    mx.eval(out)
+    assert out.shape == (1, 3, 64)
+    assert bool(mx.all(mx.isfinite(out)).item()) is True

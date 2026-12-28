@@ -552,3 +552,86 @@ def test_nan_draft_probabilities_always_reject_and_resample_from_target():
                 )
                 assert acc_r == 0
                 assert len(toks_r) == 1 and toks_r[0] in (2, 3)
+
+
+@pytest.mark.unit
+def test_nonfinite_and_negative_draft_probabilities_reject_cleanly():
+    mx = pytest.importorskip("mlx.core")
+    from heylook_llm.providers.common import samplers, speculative_verify
+    from heylook_llm.providers.common.samplers import (
+        SparseDraftProbs,
+        _block_prefix_ratios,
+        block_verify_dense,
+        block_verify_sparse,
+        leviathan_verify_sparse,
+    )
+
+    p_probs = mx.array(
+        [
+            [0.0, 0.0, 0.75, 0.25],
+            [0.0, 0.0, 0.25, 0.75],
+            [0.0, 0.0, 0.50, 0.50],
+        ],
+        dtype=mx.float32,
+    )
+    p_idx = mx.broadcast_to(mx.arange(4, dtype=mx.int32)[None, :], (3, 4))
+    proposals = mx.array([2, 3], dtype=mx.int32)
+    logits_2d = mx.array(
+        [
+            [-1e9, -1e9, 1.0986, 0.0],
+            [-1e9, -1e9, 0.0, 1.0986],
+            [-1e9, -1e9, 0.0, 0.0],
+        ],
+        dtype=mx.float32,
+    )
+
+    for bad_val in (float("inf"), float("-inf"), -0.25):
+        for q_bad in (
+            mx.array([[bad_val, 0.0, 0.75, 0.25], [0.0, 0.0, 0.25, 0.75]], dtype=mx.float32),
+            mx.array([[0.0, 0.0, bad_val, 0.25], [0.0, 0.0, 0.25, 0.75]], dtype=mx.float32),
+        ):
+            q_sp = SparseDraftProbs(p_idx[:2], q_bad, 4)
+            for fn in (
+                lambda: block_verify_dense(proposals, p_probs, q_bad),
+                lambda: block_verify_sparse(proposals, p_idx, p_probs, q_sp),
+                lambda: leviathan_verify_sparse(proposals, p_idx, p_probs, q_sp),
+            ):
+                acc, bonus = fn()
+                mx.eval(acc, bonus)
+                assert int(acc.item()) == 0
+                assert int(bonus.item()) in (2, 3)
+
+            st_sampler, _ = samplers.build({"temperature": 1.0, "seed": 321})
+            for use_bv in (False, True):
+                for q_arg in (q_bad, q_sp):
+                    acc_r, toks_r = speculative_verify.verify_speculative_round(
+                        logits_2d,
+                        proposals[None, :],
+                        q_arg,
+                        sampler=st_sampler,
+                        proxy_sampler=st_sampler,
+                        greedy=False,
+                        penalty_processors=[],
+                        gen_history=[],
+                        positioned=False,
+                        use_block_verify=use_bv,
+                        budget=4,
+                        base_position=0,
+                    )
+                    assert acc_r == 0
+                    assert len(toks_r) == 1 and toks_r[0] in (2, 3)
+
+    # _block_prefix_ratios rejects p_sel = +inf and negative p_sel cleanly.
+    r_inf = _block_prefix_ratios(
+        mx.array([float("inf"), 0.5], dtype=mx.float32),
+        mx.array([0.5, 0.5], dtype=mx.float32),
+        2,
+    )
+    r_neg = _block_prefix_ratios(
+        mx.array([-0.1, 0.5], dtype=mx.float32),
+        mx.array([0.5, 0.5], dtype=mx.float32),
+        2,
+    )
+    mx.eval(r_inf, r_neg)
+    assert r_inf.tolist() == [0.0, 0.0]
+    assert r_neg.tolist() == [0.0, 0.0]

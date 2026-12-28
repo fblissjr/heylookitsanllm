@@ -91,6 +91,8 @@ def preload_configured_snapshot(provider: Any) -> Optional[Dict[str, Any]]:
         expected_tokenizer_sha256=id_hashes["tokenizer_sha256"],
         expected_adapter_sha256=id_hashes["adapter_sha256"],
         expected_layer_count=layer_count,
+        expected_kv_bits=provider.config.get("kv_bits"),
+        check_kv_bits=True,
         qsa_cache_cls=_native_qsa_cache_class(provider.model),
     )
     if report is not None:

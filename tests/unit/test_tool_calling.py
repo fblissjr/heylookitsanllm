@@ -925,3 +925,18 @@ def test_atem_normalizes_dotted_bare_tool_names_and_boolean_schemas():
     assert len(out_calls) == 1
     assert out_calls[0]["function"]["name"] == "bash"
     assert json.loads(out_calls[0]["function"]["arguments"]) == {"cmd": "pwd"}
+
+
+@pytest.mark.unit
+def test_schema_param_codec_rejects_float_overflow_to_inf():
+    from heylook_llm.tool_calling import SchemaParamCodec
+
+    root = {
+        "type": "object",
+        "properties": {"score": {"type": "number"}},
+    }
+    assert SchemaParamCodec.parse_param_value("1e400", {"type": "number"}, root) == "1e400"
+    assert SchemaParamCodec.parse_param_value("-1e400", {"type": "number"}, root) == "-1e400"
+    assert SchemaParamCodec.parse_param_value("NaN", {"type": "number"}, root) == "NaN"
+    assert SchemaParamCodec.parse_param_value("Infinity", {"type": "number"}, root) == "Infinity"
+    assert SchemaParamCodec.parse_param_value("3.25", {"type": "number"}, root) == 3.25

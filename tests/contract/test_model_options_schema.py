@@ -71,3 +71,10 @@ def test_gguf_constraints_and_bare_flags_reach_the_client(client):
     }
     assert gguf["cpu_moe"]["shape"] == "flag"
     assert gguf["cpu_moe"]["type"] == "boolean"
+
+
+def test_mlx_kv_bits_option_exposed_with_reload_effect(client):
+    mlx = _fields(client, "mlx")
+    assert mlx["kv_bits"]["effect"] == "requires_reload"
+    assert mlx["kv_bits"]["type"] == "integer"
+    assert mlx["kv_bits"]["enum"] == [4, 8]

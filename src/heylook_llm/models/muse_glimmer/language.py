@@ -110,7 +110,7 @@ class CenteredRMSNorm(nn.Module):
         self.eps = eps
 
     def __call__(self, x: mx.array) -> mx.array:
-        if norm_kernels.fits(x):
+        if norm_kernels.fits(x, first=self):
             return norm_kernels.norm_add_norm(None, x, self)
         return _centered_rms_norm(x, self.weight, self.eps)
 
@@ -271,29 +271,41 @@ class MuseGlimmerDecoderLayer(nn.Module):
     ) -> mx.array:
         residual = x
         x = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
-        if norm_kernels.fits(x):
+        if norm_kernels.fits(
+            x,
+            residual=residual,
+            first=self.post_attention_layernorm,
+            second=self.pre_feedforward_layernorm,
+        ):
             residual, mlp_input = norm_kernels.norm_add_norm(
                 residual,
                 x,
                 self.post_attention_layernorm,
                 self.pre_feedforward_layernorm,
             )
+        else:
+            residual, mlp_input = _prepare_mlp_input(
+                residual,
+                x,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+                self.post_attention_layernorm.eps,
+                self.pre_feedforward_layernorm.eps,
+            )
+        mlp_out = self.mlp(mlp_input)
+        if norm_kernels.fits(
+            mlp_out,
+            residual=residual,
+            first=self.post_feedforward_layernorm,
+        ):
             return norm_kernels.norm_add_norm(
                 residual,
-                self.mlp(mlp_input),
+                mlp_out,
                 self.post_feedforward_layernorm,
             )
-        residual, mlp_input = _prepare_mlp_input(
-            residual,
-            x,
-            self.post_attention_layernorm.weight,
-            self.pre_feedforward_layernorm.weight,
-            self.post_attention_layernorm.eps,
-            self.pre_feedforward_layernorm.eps,
-        )
         return _finish_mlp(
             residual,
-            self.mlp(mlp_input),
+            mlp_out,
             self.post_feedforward_layernorm.weight,
             self.post_feedforward_layernorm.eps,
         )

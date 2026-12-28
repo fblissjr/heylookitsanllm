@@ -1524,10 +1524,132 @@ class QSAKVCache(KVCache):
                 self.index_block_ratio = prev_ratio
         return n
 
-    def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
-        raise NotImplementedError(
-            "QSAKVCache cannot be converted to plain QuantizedKVCache without dropping sparse index state."
+    def to_quantized(
+        self, group_size: int = 64, bits: int = 4
+    ) -> "QSAQuantizedKVCache":
+        quant_cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
+        if self.keys is not None and self.values is not None and self.offset > 0:
+            end = int(self.offset)
+            quant_cache.keys = mx.quantize(
+                self.keys[..., :end, :], group_size=group_size, bits=bits
+            )
+            quant_cache.values = mx.quantize(
+                self.values[..., :end, :], group_size=group_size, bits=bits
+            )
+            quant_cache.offset = end
+            if self.index_keys is not None:
+                quant_cache.index_keys = self.index_keys[:, :end]
+            if self.index_position_ids is not None:
+                quant_cache.index_position_ids = self.index_position_ids[..., :end]
+            if (
+                self.index_block_keys is not None
+                and self.index_block_ratio is not None
+                and int(self.index_block_ratio) > 0
+            ):
+                valid_blocks = min(
+                    int(self.index_block_keys.shape[2]),
+                    end // int(self.index_block_ratio),
+                )
+                if valid_blocks > 0:
+                    quant_cache.index_block_keys = self.index_block_keys[
+                        :, :, :valid_blocks, :
+                    ]
+                    quant_cache.index_block_ratio = int(self.index_block_ratio)
+        return quant_cache
+
+    @property
+    def nbytes(self) -> int:
+        size = super().nbytes
+        if self.index_keys is not None:
+            size += int(self.index_keys.nbytes)
+        if self.index_position_ids is not None:
+            size += int(self.index_position_ids.nbytes)
+        if self.index_block_keys is not None:
+            size += int(self.index_block_keys.nbytes)
+        return size
+
+
+class QSAQuantizedKVCache(QuantizedKVCache):
+    """``B=1`` affine-quantized QSA KV cache retaining float sparse-indexer state."""
+
+    cache_kind = "qsa_kv"
+    preserve_auxiliary_kv_state = True
+
+    def __init__(self, group_size: int = 64, bits: int = 8) -> None:
+        super().__init__(group_size=group_size, bits=bits)
+        self.index_keys: Optional[mx.array] = None
+        self.index_position_ids: Optional[mx.array] = None
+        self.index_block_keys: Optional[mx.array] = None
+        self.index_block_ratio: Optional[int] = None
+
+    def supports_prefix_snapshot(self) -> bool:
+        return True
+
+    def update_indexer(
+        self, keys: mx.array, position_ids: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        if self.index_keys is None:
+            self.index_keys = keys
+            self.index_position_ids = position_ids
+        else:
+            self.index_keys = mx.concatenate([self.index_keys, keys], axis=1)
+            self.index_position_ids = _append_indexer_positions(
+                self.index_position_ids, position_ids
+            )
+        return self.index_keys, self.index_position_ids
+
+    @property
+    def state(self) -> tuple[Any, ...]:
+        kv_k, kv_v = (None, None) if self.keys is None else super().state
+        return (
+            kv_k,
+            kv_v,
+            self.index_keys,
+            self.index_position_ids,
+            self.index_block_keys,
+            self.index_block_ratio,
         )
+
+    @state.setter
+    def state(self, value: tuple[Any, ...]) -> None:
+        if len(value) == 4:
+            self.keys, self.values, self.index_keys, self.index_position_ids = value
+            self.index_block_keys = None
+            self.index_block_ratio = None
+        else:
+            (
+                self.keys,
+                self.values,
+                self.index_keys,
+                self.index_position_ids,
+                self.index_block_keys,
+                self.index_block_ratio,
+            ) = value
+        self.offset = 0 if self.keys is None else int(self.keys[0].shape[2])
+
+    def clear_index_blocks(self) -> None:
+        self.index_block_keys = None
+        self.index_block_ratio = None
+
+    def trim(self, n: int) -> int:
+        prev_blocks = self.index_block_keys
+        prev_ratio = self.index_block_ratio
+        n = super().trim(n)
+        if self.index_keys is not None:
+            self.index_keys = self.index_keys[:, : self.offset]
+            self.index_position_ids = self.index_position_ids[..., : self.offset]
+        self.clear_index_blocks()
+        if (
+            prev_blocks is not None
+            and prev_ratio is not None
+            and int(prev_ratio) > 0
+            and self.index_keys is not None
+        ):
+            valid_blocks = int(self.offset) // int(prev_ratio)
+            if 0 < valid_blocks <= prev_blocks.shape[2]:
+                self.index_block_keys = prev_blocks[:, :, :valid_blocks, :]
+                self.index_block_ratio = prev_ratio
+        return n
 
     @property
     def nbytes(self) -> int:
@@ -1543,6 +1665,10 @@ class QSAKVCache(KVCache):
 
 def get_qsa_kv_cache_class() -> type:
     return QSAKVCache
+
+
+def get_qsa_quantized_kv_cache_class() -> type:
+    return QSAQuantizedKVCache
 
 
 def cache_classes() -> tuple[type, type, type, type, type]:
@@ -1664,7 +1790,12 @@ def make_buffered_rotating_kv_cache(
     return BufferedRotatingKVCache(max_size=max_size, buffer_size=buffer_size)
 
 
-def make_qsa_kv_cache() -> QSAKVCache:
+def make_qsa_kv_cache(
+    kv_bits: Optional[int] = None,
+    kv_group_size: int = 64,
+) -> QSAKVCache | QSAQuantizedKVCache:
+    if kv_bits is not None:
+        return QSAQuantizedKVCache(group_size=int(kv_group_size), bits=int(kv_bits))
     return QSAKVCache()
 
 
@@ -2105,6 +2236,22 @@ def _clone_cache_entry(entry: Any) -> Any:
         cloned.values = mx.array(entry.values) if entry.values is not None else None
         cloned.offset = entry.offset
         return cloned
+    if isinstance(entry, QSAQuantizedKVCache):
+        cloned = QSAQuantizedKVCache(group_size=entry.group_size, bits=entry.bits)
+        cloned.step = entry.step
+        cloned.keys = tree_map(mx.array, entry.keys) if entry.keys is not None else None
+        cloned.values = (
+            tree_map(mx.array, entry.values) if entry.values is not None else None
+        )
+        cloned.offset = entry.offset
+        if getattr(entry, "index_keys", None) is not None:
+            cloned.index_keys = mx.array(entry.index_keys)
+        if getattr(entry, "index_position_ids", None) is not None:
+            cloned.index_position_ids = mx.array(entry.index_position_ids)
+        if getattr(entry, "index_block_keys", None) is not None:
+            cloned.index_block_keys = mx.array(entry.index_block_keys)
+        cloned.index_block_ratio = getattr(entry, "index_block_ratio", None)
+        return cloned
     if isinstance(entry, QuantizedKVCache):
         cloned = QuantizedKVCache(group_size=entry.group_size, bits=entry.bits)
         cloned.keys = tree_map(mx.array, entry.keys) if entry.keys is not None else None
@@ -2469,6 +2616,36 @@ def _fork_cache_entry(
             eval_buf.append(cloned.values)
         cloned.offset = entry.offset
         return cloned
+    if type(entry) is QSAQuantizedKVCache:
+        cloned = QSAQuantizedKVCache(group_size=entry.group_size, bits=entry.bits)
+        cloned.step = entry.step
+        cloned.offset = entry.offset
+        if entry.keys is not None:
+            cloned.keys = tree_map(
+                lambda x: _tile_batch_array(x, batch_size, axis=0), entry.keys
+            )
+            _collect_mx_arrays(cloned.keys, eval_buf)
+        if entry.values is not None:
+            cloned.values = tree_map(
+                lambda x: _tile_batch_array(x, batch_size, axis=0), entry.values
+            )
+            _collect_mx_arrays(cloned.values, eval_buf)
+        if entry.index_keys is not None:
+            cloned.index_keys = _tile_batch_array(entry.index_keys, batch_size, axis=0)
+            eval_buf.append(cloned.index_keys)
+        if entry.index_position_ids is not None:
+            pos_axis = 1 if entry.index_position_ids.ndim == 3 else 0
+            cloned.index_position_ids = _tile_batch_array(
+                entry.index_position_ids, batch_size, axis=pos_axis
+            )
+            eval_buf.append(cloned.index_position_ids)
+        if entry.index_block_keys is not None:
+            cloned.index_block_keys = _tile_batch_array(
+                entry.index_block_keys, batch_size, axis=0
+            )
+            eval_buf.append(cloned.index_block_keys)
+        cloned.index_block_ratio = entry.index_block_ratio
+        return cloned
     if type(entry) is QuantizedKVCache:
         cloned = QuantizedKVCache(group_size=entry.group_size, bits=entry.bits)
         if entry.keys is not None:
@@ -2577,6 +2754,32 @@ def _select_cache_entry_rows(
             entry.values = _take_batch_array(entry.values, idx_arr, axis=0)
             eval_buf.append(entry.values)
         return entry
+    if type(entry) is QSAQuantizedKVCache:
+        if entry.keys is not None:
+            entry.keys = tree_map(
+                lambda x: _take_batch_array(x, idx_arr, axis=0), entry.keys
+            )
+            _collect_mx_arrays(entry.keys, eval_buf)
+        if entry.values is not None:
+            entry.values = tree_map(
+                lambda x: _take_batch_array(x, idx_arr, axis=0), entry.values
+            )
+            _collect_mx_arrays(entry.values, eval_buf)
+        if entry.index_keys is not None:
+            entry.index_keys = _take_batch_array(entry.index_keys, idx_arr, axis=0)
+            eval_buf.append(entry.index_keys)
+        if entry.index_position_ids is not None:
+            pos_axis = 1 if entry.index_position_ids.ndim == 3 else 0
+            entry.index_position_ids = _take_batch_array(
+                entry.index_position_ids, idx_arr, axis=pos_axis
+            )
+            eval_buf.append(entry.index_position_ids)
+        if entry.index_block_keys is not None:
+            entry.index_block_keys = _take_batch_array(
+                entry.index_block_keys, idx_arr, axis=0
+            )
+            eval_buf.append(entry.index_block_keys)
+        return entry
     if type(entry) is QuantizedKVCache:
         if entry.keys is not None:
             entry.keys = tree_map(
@@ -2681,6 +2884,7 @@ __all__ = [
     "ForkedPrefixKVCache",
     "KVCache",
     "QSAKVCache",
+    "QSAQuantizedKVCache",
     "QuantizedKVCache",
     "RotatingKVCache",
     "SHARED_PREFIX_MIN_SAVED_KV_TOKENS",
@@ -2697,6 +2901,7 @@ __all__ = [
     "ensure_buffered_rotating_caches",
     "fork_cache",
     "get_qsa_kv_cache_class",
+    "get_qsa_quantized_kv_cache_class",
     "iter_leaf_caches",
     "make_arrays_cache",
     "make_buffered_rotating_kv_cache",

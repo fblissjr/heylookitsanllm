@@ -167,12 +167,13 @@ def leviathan_verify_sparse(
     q_val = q_sparse.probs
     k_width = int(q_idx.shape[1])
 
-    q_row_bad = mx.any(mx.isnan(q_val), axis=-1)
-    q_clean = mx.where(mx.isnan(q_val), 0.0, q_val)
+    q_bad_elem = (~mx.isfinite(q_val)) | (q_val < 0.0)
+    q_row_bad = mx.any(q_bad_elem, axis=-1)
+    q_clean = mx.where(q_bad_elem, 0.0, q_val)
     p_sel = mx.sum(mx.where(p_idx[:n_draft] == d1[:, None], p_val[:n_draft], 0.0), axis=-1)
     q_sel = mx.sum(mx.where(q_idx == d1[:, None], q_clean, 0.0), axis=-1)
     u = _sample_uniform((n_draft,), rng)
-    rej = (~((u * q_sel) < p_sel)) | q_row_bad | mx.isnan(p_sel)
+    rej = (~((u * q_sel) < p_sel)) | q_row_bad | (~mx.isfinite(p_sel)) | (p_sel < 0.0)
     acc_idx = mx.argmax(mx.concatenate([rej, mx.array([True])]).astype(mx.int32))
 
     p_row_idx = p_idx[acc_idx]
@@ -188,7 +189,9 @@ def leviathan_verify_sparse(
         axis=-1,
     )
     res = mx.maximum(p_row_val - q_at_p, 0.0)
-    chosen = mx.where((~q_bad_pad[acc_idx]) & (mx.sum(res) > 1e-12), res, p_row_val)
+    res_sum = mx.sum(res)
+    use_res = (~q_bad_pad[acc_idx]) & mx.isfinite(res_sum) & (res_sum > 1e-12)
+    chosen = mx.where(use_res, res, p_row_val)
     local_bonus = _sample_categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf), rng)
     bonus_tok = p_row_idx[local_bonus]
     return acc_idx, bonus_tok
@@ -201,7 +204,13 @@ def _block_prefix_ratios(
     valid_rows: mx.array | None = None,
 ) -> mx.array:
     """Cumulative prefix ratios r_i = min(1, r_{i-1} * p_i / q_i) for Sun et al. block verify."""
-    valid_q = (~mx.isnan(p_sel)) & (~mx.isnan(q_sel)) & (q_sel > 0.0) & (q_sel <= 1.0)
+    valid_q = (
+        mx.isfinite(p_sel)
+        & (p_sel >= 0.0)
+        & mx.isfinite(q_sel)
+        & (q_sel > 0.0)
+        & (q_sel <= 1.0)
+    )
     if valid_rows is not None:
         valid_q = valid_q & valid_rows
     safe_p = mx.where(valid_q, p_sel, 0.0)
@@ -243,8 +252,9 @@ def block_verify_dense(
     """
     n_draft = int(proposals_1d.shape[0])
     d1 = proposals_1d.astype(mx.int32)
-    q_row_bad = mx.any(mx.isnan(q_probs), axis=-1)
-    q_clean = mx.where(mx.isnan(q_probs), 0.0, q_probs)
+    q_bad_elem = (~mx.isfinite(q_probs)) | (q_probs < 0.0)
+    q_row_bad = mx.any(q_bad_elem, axis=-1)
+    q_clean = mx.where(q_bad_elem, 0.0, q_probs)
     p_sel = mx.take_along_axis(p_probs[:n_draft], d1[:, None], axis=-1).squeeze(-1)
     q_sel = mx.take_along_axis(q_clean, d1[:, None], axis=-1).squeeze(-1)
     r_vec = _block_prefix_ratios(p_sel, q_sel, n_draft, valid_rows=~q_row_bad)
@@ -274,7 +284,9 @@ def block_verify_dense(
     p_row = p_probs[acc_idx]
     q_row = q_padded[acc_idx]
     res = mx.maximum(scale_table[acc_idx] * p_row - q_row, 0.0)
-    chosen = mx.where((~q_bad_pad[acc_idx]) & (mx.sum(res) > 1e-12), res, p_row)
+    res_sum = mx.sum(res)
+    use_res = (~q_bad_pad[acc_idx]) & mx.isfinite(res_sum) & (res_sum > 1e-12)
+    chosen = mx.where(use_res, res, p_row)
     bonus_tok = _sample_categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf), rng)
     return acc_idx, bonus_tok
 
@@ -297,8 +309,9 @@ def block_verify_sparse(
     q_idx = q_sparse.indices.astype(p_idx.dtype)
     q_val = q_sparse.probs
     k_width = int(q_idx.shape[1])
-    q_row_bad = mx.any(mx.isnan(q_val), axis=-1)
-    q_clean = mx.where(mx.isnan(q_val), 0.0, q_val)
+    q_bad_elem = (~mx.isfinite(q_val)) | (q_val < 0.0)
+    q_row_bad = mx.any(q_bad_elem, axis=-1)
+    q_clean = mx.where(q_bad_elem, 0.0, q_val)
 
     p_sel = mx.sum(mx.where(p_idx[:n_draft] == d1[:, None], p_val[:n_draft], 0.0), axis=-1)
     q_sel = mx.sum(mx.where(q_idx == d1[:, None], q_clean, 0.0), axis=-1)
@@ -342,7 +355,9 @@ def block_verify_sparse(
         axis=-1,
     )
     res = mx.maximum(scale_table[acc_idx] * p_row_val - q_at_p, 0.0)
-    chosen = mx.where((~q_bad_pad[acc_idx]) & (mx.sum(res) > 1e-12), res, p_row_val)
+    res_sum = mx.sum(res)
+    use_res = (~q_bad_pad[acc_idx]) & mx.isfinite(res_sum) & (res_sum > 1e-12)
+    chosen = mx.where(use_res, res, p_row_val)
     local_bonus = _sample_categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf), rng)
     bonus_tok = p_row_idx[local_bonus]
     return acc_idx, bonus_tok
