@@ -285,6 +285,7 @@ def load_mlx_model(provider: Any) -> None:
         from heylook_llm.models._primitives.ple import verify_qwen4_ple_constants
 
         verify_qwen4_ple_constants(provider.model)
+        provider.kv_bits_skipped = None
         kv_bits = provider.config.get("kv_bits")
         if kv_bits is not None:
             cfg_kv = getattr(provider.model, "configure_kv_quantization", None) or getattr(
@@ -300,11 +301,11 @@ def load_mlx_model(provider: Any) -> None:
                     int(kv_bits),
                 )
             else:
-                logging.warning(
-                    "%s: kv_bits=%d is not supported by this model family; leaving KV cache unquantized",
-                    provider.model_id,
-                    int(kv_bits),
+                provider.kv_bits_skipped = (
+                    f"kv_bits={int(kv_bits)} is not supported by this model family; "
+                    f"KV cache is unquantized"
                 )
+                logging.warning("%s: %s", provider.model_id, provider.kv_bits_skipped)
         provider._apc = vlm_engine.make_prefix_cache_store()
         pipe_grp = getattr(provider, "_pipeline_group", None)
         if pipe_grp is not None and int(pipe_grp.size()) > 1:
@@ -558,6 +559,7 @@ def unload_mlx_provider(
         except Exception:
             pass
     provider._draft = None
+    provider.kv_bits_skipped = None
     provider._prefix_snapshot_report = None
 
     if drain and getattr(provider, "_pipeline_group", None) is not None:
@@ -600,6 +602,36 @@ def unload_mlx_provider(
             f"Skipping mx.clear_cache() on unload of {provider.model_id}: global generation gate busy"
         )
     provider.mark_unloaded()
+
+
+def wrap_mlx_generation_error(
+    provider: Any,
+    exc: Exception,
+    *,
+    label: str = "MLX generation failed",
+    gc_collect_fn: Callable = gc.collect,
+) -> Exception:
+    """Cleanup after an MLX failure and return a typed ``GenerationFailed``."""
+    from ..base import GenerationFailed, describe_oom_headroom
+    from .embedding import is_oom_error
+
+    try:
+        gc_collect_fn()
+        mx.synchronize()
+    except Exception as cleanup_error:
+        logging.debug(f"Cleanup error (non-critical): {cleanup_error}")
+    if is_oom_error(exc):
+        return GenerationFailed(
+            describe_oom_headroom(
+                provider.model_id,
+                provider.config,
+                engine_label="MLX",
+                raw_error=str(exc),
+                hard_working_set=True,
+            ),
+            is_oom=True,
+        )
+    return GenerationFailed(f"{label}: {exc}")
 
 
 def collect_mlx_metrics(provider: Any) -> Any:

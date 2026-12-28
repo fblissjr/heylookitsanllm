@@ -26,6 +26,7 @@ Apple Silicon inference server: FastAPI (`src/heylook_llm/`), pure-MLX (`models/
 ## Core rules
 
 - **Derive, never hand-copy.** Extend canonical tuples/schemas; keep intermediates `None`/omitted until the terminal resolver.
+- **Hardware:** 192 GB unified-memory dual-die Apple Silicon (~800 GB/s). Size caches/KV/tiles accordingly.
 - **No migrations.** Solo deploy: drop/recreate SQLite tables or config cleanly.
 - **Parallel sessions.** Stage files by name (never `git add -A`/`-u`/`.` or `git commit -a`); check `git status` before committing.
 - **Git.** Commits OK; never push unless asked. On 1Password GPG errors: `git -c commit.gpgsign=false commit`. `GIT_CONFIG_GLOBAL=/dev/null` only for read-only git commands.

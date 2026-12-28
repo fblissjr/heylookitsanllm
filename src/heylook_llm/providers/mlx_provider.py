@@ -32,9 +32,7 @@ from .base import (
     GenerationFailed,
     InvalidGenerationRequest,
     SamplingReport,
-    describe_oom_headroom,
 )
-from .common.embedding import is_oom_error
 from .common.generation_core import continuation_detokenizer, detokenizer_source
 from .common.generation_gate import GenerationCancelled, get_process_gate
 from .common.loader_routing import (
@@ -51,6 +49,7 @@ from .common.mlx_loader import (
     load_vlm_with_fallback,
     unload_mlx_provider,
     warmup_mlx_provider,
+    wrap_mlx_generation_error,
 )
 from .common.mlx_strategies import (
     UnifiedTextStrategy,
@@ -99,6 +98,7 @@ class MLXProvider(BaseProvider):
         self._apc = None
         self._draft = None
         self.drafter_skipped = None
+        self.kv_bits_skipped: Optional[str] = None
         self._prefix_snapshot_report = None
         self._stop_tokens = frozenset()
         self._context_used = None
@@ -318,22 +318,7 @@ class MLXProvider(BaseProvider):
                     raise
                 except Exception as exc:
                     logging.error(f"MLX model call failed: {exc}", exc_info=True)
-                    try:
-                        gc.collect()
-                        mx.synchronize()
-                    except Exception as cleanup_error:
-                        logging.debug(f"Cleanup error (non-critical): {cleanup_error}")
-                    if is_oom_error(exc):
-                        raise GenerationFailed(
-                            describe_oom_headroom(
-                                self.model_id,
-                                self.config,
-                                engine_label="MLX",
-                                raw_error=str(exc),
-                                hard_working_set=True,
-                            )
-                        ) from exc
-                    raise GenerationFailed(f"MLX generation failed: {exc}") from exc
+                    raise wrap_mlx_generation_error(self, exc, gc_collect_fn=gc.collect) from exc
                 finally:
                     # Clear MLX allocator cache BEFORE _active_generations decrements
                     # and BEFORE _gen_gate.release() so unload() cannot overlap it.
@@ -426,7 +411,9 @@ class MLXProvider(BaseProvider):
                     raise
                 except Exception as exc:
                     logging.error("MLX branch call failed: %s", exc, exc_info=True)
-                    raise GenerationFailed(f"MLX branch generation failed: {exc}") from exc
+                    raise wrap_mlx_generation_error(
+                        self, exc, label="MLX branch generation failed", gc_collect_fn=gc.collect
+                    ) from exc
                 finally:
                     mx.clear_cache()
         finally:

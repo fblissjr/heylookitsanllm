@@ -698,3 +698,32 @@ def test_qsa_quantized_kv_cache_roundtrip_trim_compact_export_and_salt_isolation
     out_ver = lm(mx.array([[12, 13, 14]], dtype=mx.int32), cache=q_caches)
     mx.eval(out_ver.logits)
     assert bool(mx.all(mx.isfinite(out_ver.logits)).item())
+
+
+@pytest.mark.unit
+def test_qsa_quantized_step_and_truthful_kv_bits_skipped():
+    _, _, _, _, _, _, _ = _import_qsa()
+    from heylook_llm.models._primitives.caches import QSAQuantizedKVCache
+    from heylook_llm.providers import mlx_describe
+
+    assert QSAQuantizedKVCache.step == 1024
+
+    provider = SimpleNamespace(
+        model_id="non-qsa-test",
+        config={"kv_bits": 8, "model_path": "/nonexistent"},
+        model=None,
+        processor=None,
+        is_vlm=False,
+        _apc=None,
+        _draft=None,
+        drafter_skipped=None,
+        kv_bits_skipped="kv_bits=8 is not supported by this model family; KV cache is unquantized",
+        loaded_chat_template=None,
+        _strategies={},
+    )
+    obs = mlx_describe.observe_mlx_provider(provider)
+    assert "kv_bits" in obs.settings
+    assert obs.settings["kv_bits"].value is None
+    assert obs.settings["kv_bits"].configured == 8
+    assert obs.settings["kv_bits"].provenance == "observed"
+    assert "not supported" in obs.settings["kv_bits"].reason

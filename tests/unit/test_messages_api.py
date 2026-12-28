@@ -896,3 +896,69 @@ class TestWave1MessageValidationAndStopReason:
             ImageBlock(source_type="url", url="")
         with pytest.raises(ValidationError, match="media_type"):
             ImageBlock(source_type="base64", data="AAAA")
+
+    @pytest.mark.asyncio
+    async def test_generation_failed_oom_maps_to_503_and_sse_overloaded_error(self):
+        import time
+        from fastapi import HTTPException
+        from heylook_llm.messages_api import (
+            StreamOutcome,
+            StreamingEventTranslator,
+            _non_stream_messages,
+            translate_stream,
+        )
+        from heylook_llm.perf_collector import ChunkTelemetry
+        from heylook_llm.providers.base import GenerationFailed
+        from heylook_llm.schema.messages import MessageCreateRequest
+
+        def _failing_gen(is_oom: bool):
+            raise GenerationFailed("Metal OOM", is_oom=is_oom)
+            yield  # pragma: no cover
+
+        out_oom = StreamOutcome()
+        frames_oom = [
+            f
+            async for f in translate_stream(
+                _failing_gen(True),
+                StreamingEventTranslator("msg_oom", "m"),
+                ChunkTelemetry(),
+                out_oom,
+                http_request=None,
+                abort_event=None,
+                abort_on_disconnect=False,
+                log_prefix="[TEST]",
+            )
+        ]
+        assert out_oom.error == "oom"
+        assert '"overloaded_error"' in "".join(frames_oom)
+
+        out_gen = StreamOutcome()
+        frames_gen = [
+            f
+            async for f in translate_stream(
+                _failing_gen(False),
+                StreamingEventTranslator("msg_gen", "m"),
+                ChunkTelemetry(),
+                out_gen,
+                http_request=None,
+                abort_event=None,
+                abort_on_disconnect=False,
+                log_prefix="[TEST]",
+            )
+        ]
+        assert out_gen.error == "failed"
+        assert '"api_error"' in "".join(frames_gen)
+
+        msg_req = MessageCreateRequest(
+            model="m",
+            max_tokens=16,
+            stream=False,
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        with pytest.raises(HTTPException) as exc_oom:
+            await _non_stream_messages(_failing_gen(True), msg_req, "req_oom", time.time())
+        assert exc_oom.value.status_code == 503
+
+        with pytest.raises(HTTPException) as exc_gen:
+            await _non_stream_messages(_failing_gen(False), msg_req, "req_gen", time.time())
+        assert exc_gen.value.status_code == 500

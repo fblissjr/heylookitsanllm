@@ -1574,6 +1574,7 @@ class QSAQuantizedKVCache(QuantizedKVCache):
 
     cache_kind = "qsa_kv"
     preserve_auxiliary_kv_state = True
+    step = 1024
 
     def __init__(self, group_size: int = 64, bits: int = 8) -> None:
         super().__init__(group_size=group_size, bits=bits)

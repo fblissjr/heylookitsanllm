@@ -278,6 +278,7 @@ def resolve_effective_sampling_trace(
             sources[k] = "vendor"
 
     request_thinking = getattr(request, 'enable_thinking', None)
+    request_depth = getattr(request, 'reasoning_effort', None)
     config_thinking = model_config.get('enable_thinking')
     thinking_active = bool(
         request_thinking if request_thinking is not None
@@ -303,6 +304,14 @@ def resolve_effective_sampling_trace(
         if value is not None:
             merged[field] = value
             sources[field] = "request"
+
+    if request_thinking is None and thinking is not None and request_depth is not None:
+        from heylook_llm.thinking_controls import is_off_depth
+
+        if is_off_depth(request_depth, thinking):
+            thinking_active = False
+            merged['enable_thinking'] = False
+            sources['enable_thinking'] = "request"
 
     # Explicit request thinking_budget_tokens == 0 is the uncap sentinel:
     # override any model-level default and remove the key so neither engine

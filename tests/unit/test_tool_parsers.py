@@ -292,3 +292,65 @@ def test_extractor_unterminated_errors_and_inkling_non_tool_frames():
     )
     assert len(classic.calls) == 2
     assert [json.loads(c["function"]["arguments"])["city"] for c in classic.calls] == ["A", "B"]
+
+
+@pytest.mark.unit
+def test_atem_schema_aware_and_qwen3_coder_unions_and_oom_needles():
+    from heylook_llm.providers.base import GenerationFailed
+    from heylook_llm.providers.common.embedding import is_oom_error
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup_item",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "item_id": {"type": "string"},
+                        "count": {"type": ["integer", "null"]},
+                        "score": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+                        "meta": {"$ref": "#/$defs/meta"},
+                    },
+                    "$defs": {
+                        "meta": {
+                            "type": "object",
+                            "properties": {"tag": {"type": "string"}},
+                        }
+                    },
+                },
+            },
+        }
+    ]
+
+    atem_mod = load_tool_module("atem")
+    parsed_atem = atem_mod.parse_tool_call(
+        '<atem:function_calls><atem:invoke name="lookup_item">'
+        '<atem:parameter name="item_id">007</atem:parameter>'
+        '<atem:parameter name="count">42</atem:parameter>'
+        '<atem:parameter name="score">NaN</atem:parameter>'
+        "</atem:invoke></atem:function_calls>",
+        tools,
+    )
+    assert parsed_atem["arguments"]["item_id"] == "007"
+    assert parsed_atem["arguments"]["count"] == 42
+    assert parsed_atem["arguments"]["score"] == "NaN"
+
+    q3_mod = load_tool_module("qwen3_coder")
+    parsed_q3 = q3_mod.parse_tool_call(
+        "<function=lookup_item>\n"
+        "<parameter=item_id>\n007\n</parameter>\n"
+        "<parameter=count>\nnull\n</parameter>\n"
+        "<parameter=score>\n3.5\n</parameter>\n"
+        '<parameter=meta>\n{"tag": "ok"}\n</parameter>\n'
+        "</function>\n</tool_call>",
+        tools,
+    )
+    assert parsed_q3 == {
+        "name": "lookup_item",
+        "arguments": {"item_id": "007", "count": None, "score": 3.5, "meta": {"tag": "ok"}},
+    }
+
+    assert is_oom_error(RuntimeError("[metal::malloc] Resource limit (163840 MB) exceeded"))
+    assert GenerationFailed("oom", is_oom=True).is_oom is True
+    assert GenerationFailed("other").is_oom is False

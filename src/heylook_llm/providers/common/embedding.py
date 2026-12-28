@@ -125,6 +125,8 @@ _OOM_NEEDLES = (
     "unable to allocate",
     "failed to allocate",
     "iogpu",
+    "metal::malloc",
+    "resource limit",
 )
 
 

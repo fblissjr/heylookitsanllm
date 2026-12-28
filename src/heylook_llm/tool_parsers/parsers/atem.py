@@ -17,11 +17,19 @@ _PARAMETER_PATTERN = re.compile(
 )
 
 
-def _parse_value(value: str):
-    """Parse JSON values while preserving ATEM's unquoted string form."""
+def _parse_value(value: str, param_schema=None, root_schema=None):
+    """Parse JSON values using schema when present while preserving ATEM's unquoted string form."""
+    from heylook_llm.tool_calling import SchemaParamCodec
+
+    if root_schema is not None:
+        return SchemaParamCodec.parse_param_value(value, param_schema, root_schema)
     try:
-        return json.loads(value)
-    except (json.JSONDecodeError, TypeError):
+        return json.loads(
+            value,
+            parse_float=SchemaParamCodec.parse_finite_float,
+            parse_constant=SchemaParamCodec.parse_finite_float,
+        )
+    except (json.JSONDecodeError, ValueError, TypeError):
         return value
 
 
@@ -52,14 +60,24 @@ def _normalize_tool_name(name: str, registered: set[str]) -> str:
 
 def parse_tool_call(text: str, tools=None):
     """Return one or more ATEM invocations in the common parser shape."""
+    from heylook_llm.tool_calling import SchemaParamCodec
+
     registered = _registered_tool_names(tools)
     calls = []
     for invoke in _INVOKE_PATTERN.finditer(text):
+        name = _normalize_tool_name(invoke.group("name").strip(), registered)
+        fn = SchemaParamCodec.find_function(name, tools) if tools else None
+        raw_params = fn.get("parameters") if isinstance(fn, dict) else None
+        root_schema = raw_params if isinstance(raw_params, dict) else None
+        props = SchemaParamCodec.schema_properties(root_schema) if root_schema is not None else {}
         arguments = {
-            parameter.group("name"): _parse_value(parameter.group("value"))
+            parameter.group("name"): _parse_value(
+                parameter.group("value"),
+                props.get(parameter.group("name")) if root_schema is not None else None,
+                root_schema,
+            )
             for parameter in _PARAMETER_PATTERN.finditer(invoke.group("body"))
         }
-        name = _normalize_tool_name(invoke.group("name").strip(), registered)
         calls.append({"name": name, "arguments": arguments})
 
     if not calls:

@@ -447,3 +447,43 @@ class TestPerModelDefaultsAndBudgetUncap:
         assert loaded["creative-anti-cliche-xtc"].params["top_n_sigma"] == 2.0
         assert loaded["ideation-brainstorm"].params["thinking_budget_tokens"] == 384
         assert loaded["ideation-brainstorm"].params["top_n_sigma"] == 2.2
+
+
+@pytest.mark.unit
+def test_request_off_depth_overrides_preset_enable_thinking():
+    from types import SimpleNamespace
+    from heylook_llm.samplers import resolve_effective_sampling_trace
+
+    controls = {
+        "switch": "enable_thinking",
+        "depth": {
+            "variable": "reasoning_effort",
+            "values": ["none", "low", "medium", "high"],
+            "aliases": {"off": "none"},
+            "default": "medium",
+            "unknown": "fallback",
+            "changes_prefix": True,
+            "off": ["none"],
+            "off_rejects_depth": False,
+        },
+    }
+    req = SimpleNamespace(enable_thinking=None, reasoning_effort="none")
+    trace = resolve_effective_sampling_trace(
+        req,
+        {"enable_thinking": True},
+        thinking_capable=True,
+        thinking=controls,
+    )
+    assert trace.values["enable_thinking"] is False
+    assert trace.sources["enable_thinking"] == "request"
+
+    # Alias detected by template also turns thinking off and overrides preset
+    req_alias = SimpleNamespace(enable_thinking=None, reasoning_effort="off")
+    trace_alias = resolve_effective_sampling_trace(
+        req_alias,
+        {"enable_thinking": True},
+        thinking_capable=True,
+        thinking=controls,
+    )
+    assert trace_alias.values["enable_thinking"] is False
+    assert trace_alias.sources["enable_thinking"] == "request"

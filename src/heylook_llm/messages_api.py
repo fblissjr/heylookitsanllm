@@ -744,7 +744,8 @@ async def _non_stream_messages(
     except InvalidGenerationRequest as e:
         raise HTTPException(status_code=400, detail=str(e))
     except GenerationFailed as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        status = 503 if getattr(e, "is_oom", False) else 500
+        raise HTTPException(status_code=status, detail=str(e))
 
     # Parse thinking with the model's format-aware parser (harmony channels,
     # gemma channels, or <think> markers -- one selection for every route)
@@ -1003,10 +1004,12 @@ async def translate_stream(generator, translator, telemetry, outcome, *,
     except GenerationFailed as e:
         # Mid-stream failure: headers already sent -- an error event, never
         # content.
-        outcome.error, outcome.error_message = "failed", str(e)
+        is_oom = bool(getattr(e, "is_oom", False))
+        outcome.error = "oom" if is_oom else "failed"
+        outcome.error_message = str(e)
         yield translator._sse("error", {
             "type": "error",
-            "error": {"type": "api_error", "message": str(e)},
+            "error": {"type": "overloaded_error" if is_oom else "api_error", "message": str(e)},
         })
         return
 

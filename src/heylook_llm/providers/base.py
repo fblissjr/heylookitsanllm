@@ -258,8 +258,13 @@ class GenerationFailed(RuntimeError):
     loudly by default rather than silently concatenating error text into
     results (the bug that had the since-removed RLM reasoning over "Error: MLX
     generation failed..." as if the model said it). API routes translate: HTTP 500
-    non-streaming, an SSE error payload when headers are already out.
+    (or 503 when ``is_oom=True``) non-streaming, an SSE error payload when
+    headers are already out.
     """
+
+    def __init__(self, message: str = "", *, is_oom: bool = False):
+        super().__init__(message)
+        self.is_oom = bool(is_oom)
 
 
 class InvalidGenerationRequest(GenerationFailed):

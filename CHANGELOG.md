@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.590] - 2026-12-28
+
+192 GB workstation defaults, `QSAQuantizedKVCache` step alignment & truthful `kv_bits` reporting, Metal OOM `503` / `overloaded_error` mapping, template-derived `is_off_depth` cascade override, and schema-aware ATEM / Qwen3-Coder tool-call parsers.
+
+- **QSA quantized KV & truthful `kv_bits` (`caches.py`, `mlx_provider.py`, `mlx_loader.py`, `mlx_describe.py`):** aligned `QSAQuantizedKVCache.step = 1024` with `QSAKVCache` to avoid 256-token reallocations on long prefills, recorded `provider.kv_bits_skipped` on model families without `configure_kv_quantization`, and surfaced observed `settings["kv_bits"].value = None` with its reason in `observe_mlx_provider`.
+- **Metal OOM `503` & SSE `overloaded_error` (`embedding.py`, `base.py`, `mlx_provider.py`, `messages_api.py`):** added `"metal::malloc"` and `"resource limit"` to `_OOM_NEEDLES`, added `GenerationFailed(is_oom=...)`, marked OOM raises in MLX chat and branch generation (cleaning up via `gc.collect()` + `mx.synchronize()` on branch OOM as well), and mapped OOM errors to HTTP `503` non-streaming and `"overloaded_error"` on mid-stream SSE.
+- **Template-derived `is_off_depth` cascade fix (`samplers.py`):** when a request omits `enable_thinking` and sends a template-detected `is_off_depth` `reasoning_effort`, `resolve_effective_sampling_trace` now flips `enable_thinking` to `False` (`source="request"`) so it cleanly overrides presets/model defaults without hardcoding level names.
+- **Schema-aware ATEM & Qwen3-Coder parsers (`tool_parsers/parsers/{atem,qwen3_coder}.py`):** routed ATEM parameter decoding through `SchemaParamCodec.parse_param_value` (preserving string-typed numeric IDs like `"007"` and rejecting non-finite floats), added `SchemaParamCodec` union / `anyOf` / `oneOf` / `$ref` / `type: ["integer", "null"]` / boolean schema support to `qwen3_coder.py`, and accepted trailing `</tool_call>` and multiple `<function=...>` blocks.
+- **Hardware note (`AGENTS.md`):** documented the primary 192 GB unified-memory dual-die Apple Silicon workstation target.
+
 ## [2.0.589] - 2026-12-28
 
 Qwen 4 affine KV cache quantization (`QSAQuantizedKVCache` + `kv_bits`), speculative non-finite/negative draft-prob hardening, Muse Glimmer fused-norm dtype/shape guards, and ATEM float-overflow parity.

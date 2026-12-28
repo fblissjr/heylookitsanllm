@@ -1091,6 +1091,15 @@ def observe_mlx_provider(provider: Any):
                 provenance="observed",
                 effect=field_effect(MLXModelConfig.model_fields["draft_model_path"]),
             )
+    if getattr(provider, "kv_bits_skipped", None):
+        settings_observed["kv_bits"] = Setting(
+            value=None,
+            configured=provider.config.get("kv_bits"),
+            auto=None,
+            reason=provider.kv_bits_skipped,
+            provenance="observed",
+            effect=field_effect(MLXModelConfig.model_fields["kv_bits"]),
+        )
 
     return Observed(
         loaded_template=provider.loaded_chat_template,
