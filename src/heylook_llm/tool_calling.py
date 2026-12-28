@@ -967,12 +967,14 @@ class SchemaParamCodec:
     def parse_param_value(
         cls,
         raw_value: str,
-        param_schema: Optional[dict[str, Any]],
+        param_schema: Optional[Union[dict[str, Any], bool]],
         root_schema: Optional[dict[str, Any]],
     ) -> Any:
+        if param_schema is False:
+            return raw_value
         allowed = (
             cls.schema_types(param_schema, root_schema)
-            if param_schema is not None
+            if isinstance(param_schema, dict)
             else None
         )
         if allowed == cls.STRING_ONLY:
@@ -1333,9 +1335,33 @@ _ATEM_PARAM_RE = re.compile(
 )
 
 
+def _normalize_atem_tool_name(
+    name: str, tools: Optional[Sequence[dict[str, Any]]]
+) -> str:
+    """Normalize dotted bare tool names (e.g. ``functions.bash``, ``bash.bash``, ``bash.``)."""
+    if not tools or SchemaParamCodec.find_function(name, tools) is not None:
+        return name
+    head, sep, tail = name.partition(".")
+    if not sep:
+        return name
+    if (
+        head == "functions"
+        and tail
+        and SchemaParamCodec.find_function(tail, tools) is not None
+    ):
+        return tail
+    if (
+        head
+        and tail in ("", head)
+        and SchemaParamCodec.find_function(head, tools) is not None
+    ):
+        return head
+    return name
+
+
 def _atem_parse_param_value(
     raw_value: str,
-    param_schema: Optional[dict[str, Any]],
+    param_schema: Optional[Union[dict[str, Any], bool]],
     root_schema: Optional[dict[str, Any]],
 ) -> Any:
     return SchemaParamCodec.parse_param_value(raw_value, param_schema, root_schema)
@@ -1355,10 +1381,11 @@ def parse_atem_tool_calls(
 
     inner = text[block_start + len(_ATEM_OPEN) : block_end]
     for inv_match in _ATEM_INVOKE_RE.finditer(inner):
-        name = html.unescape(inv_match.group(1)).strip()
+        raw_name = html.unescape(inv_match.group(1)).strip()
         body = inv_match.group(2)
-        if not name:
+        if not raw_name:
             continue
+        name = _normalize_atem_tool_name(raw_name, tools)
         function = SchemaParamCodec.find_function(name, tools)
         root_schema = (
             function.get("parameters")
@@ -1379,7 +1406,8 @@ def parse_atem_tool_calls(
                 val = val[:-2]
             elif val.endswith("\n"):
                 val = val[:-1]
-            p_schema = properties.get(key) if isinstance(properties.get(key), dict) else None
+            raw_prop = properties.get(key)
+            p_schema = raw_prop if isinstance(raw_prop, (dict, bool)) else None
             arguments[key] = SchemaParamCodec.parse_param_value(val, p_schema, root_schema)
         calls.append({"name": name, "arguments": arguments})
 

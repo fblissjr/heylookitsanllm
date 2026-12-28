@@ -526,3 +526,263 @@ def test_wrapper_and_language_forward_capture_skip_return_hidden():
     assert tuple(w_cap.logits.shape) == (1, 2, 128)
     assert isinstance(w_cap.hidden_states, list) and len(w_cap.hidden_states) == 1
     assert tuple(w_cap.hidden_states[0].shape) == (1, 4, 64)
+
+
+def test_muse_fused_norm_kernel_reach_ulp_parity_and_env_off(monkeypatch):
+    from heylook_llm.models.muse_glimmer import norm_kernels
+    from heylook_llm.models.muse_glimmer.language import (
+        _centered_rms_norm,
+        _finish_mlp,
+        _prepare_mlp_input,
+    )
+
+    mx.random.seed(101)
+    # Test both tiny unit-test width (64) and wide >1024-cell width (6656, real Glimmer 1.5).
+    for dim in (64, 6656):
+        n1 = CenteredRMSNorm(dim, eps=1e-5)
+        n2 = CenteredRMSNorm(dim, eps=1e-8)
+        n1.weight = (mx.random.normal((dim,)) * 0.1).astype(mx.bfloat16)
+        n2.weight = (mx.random.normal((dim,)) * 0.1).astype(mx.bfloat16)
+        r = mx.random.normal((1, 5, dim)).astype(mx.bfloat16)
+        y = mx.random.normal((1, 5, dim)).astype(mx.bfloat16)
+        mx.eval(n1.weight, n2.weight, r, y)
+
+        assert norm_kernels.fits(y) is True
+        single_got = norm_kernels.norm_add_norm(None, y, n1)
+        single_ref = _centered_rms_norm(y, n1.weight, n1.eps)
+        pair_h, pair_n = norm_kernels.norm_add_norm(r, y, n1, n2)
+        ref_h, ref_n = _prepare_mlp_input(r, y, n1.weight, n2.weight, n1.eps, n2.eps)
+        fin_got = norm_kernels.norm_add_norm(r, y, n2)
+        fin_ref = _finish_mlp(r, y, n2.weight, n2.eps)
+        mx.eval(single_got, single_ref, pair_h, pair_n, ref_h, ref_n, fin_got, fin_ref)
+
+        for got, ref in ((single_got, single_ref), (pair_h, ref_h), (pair_n, ref_n), (fin_got, fin_ref)):
+            tol = float(mx.abs(ref.astype(mx.float32)).max().item()) * (2.0**-7)
+            assert float(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32)).max().item()) <= max(tol, 1e-5)
+
+    # Real model forward reaches norm_add_norm and respects HEYLOOK_MUSE_NORM_KERNEL=0.
+    cfg = _tiny_text_cfg(hidden_size=128, intermediate_size=256, head_dim=32, num_hidden_layers=2)
+    lm = MuseGlimmerLanguageModel(cfg)
+    mx.eval(lm.parameters())
+    assert "muse_fused_norm" in lm.observed_kernels()
+
+    launches = {"n": 0}
+    real_nan = norm_kernels.norm_add_norm
+
+    def _spy_nan(*args, **kwargs):
+        launches["n"] += 1
+        return real_nan(*args, **kwargs)
+
+    monkeypatch.setattr(norm_kernels, "norm_add_norm", _spy_nan)
+    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    out_on = lm(ids).logits
+    mx.eval(out_on)
+    # Per layer: input_layernorm (1) + post_attn/pre_ffn pair (1) + post_ffn (1) = 3 launches * 2 layers = 6
+    assert launches["n"] == 6
+
+    launches["n"] = 0
+    monkeypatch.setenv("HEYLOOK_MUSE_NORM_KERNEL", "0")
+    assert "muse_fused_norm" not in lm.observed_kernels()
+    out_off = lm(ids).logits
+    mx.eval(out_off)
+    assert launches["n"] == 0
+    assert float(mx.max(mx.abs(out_on.astype(mx.float32) - out_off.astype(mx.float32))).item()) < 2e-2
+
+
+def test_muse_glimmer_1_5_video_pooling_processor_cache_and_capability_gate(tmp_path):
+    import json
+    import numpy as np
+    from PIL import Image
+    from heylook_llm.models.muse_glimmer.config import video_pool_factor
+    from heylook_llm.models.muse_glimmer.processor import (
+        MuseGlimmerImageProcessor,
+        MuseGlimmerProcessor,
+        MuseGlimmerVideoProcessor,
+    )
+    from heylook_llm.providers.common.loader_routing import serves_video_for_config
+
+    assert video_pool_factor(1) == 1
+    assert video_pool_factor(4) == 2
+    with pytest.raises(ValueError, match="perfect square"):
+        video_pool_factor(3)
+
+    # 1. Capability gate: Glimmer 1.5 (video_compression_ratio=4 or video_processor) -> True; Glimmer 1.0 -> False.
+    d15 = tmp_path / "glimmer15"
+    d15.mkdir()
+    (d15 / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "muse_glimmer",
+                "image_token_id": 200092,
+                "video_token_id": 200091,
+                "vision_config": {"use_ij_pos_encoding": True, "video_compression_ratio": 4},
+                "text_config": {"hidden_size": 64},
+            }
+        ),
+        encoding="utf-8",
+    )
+    d10 = tmp_path / "glimmer10"
+    d10.mkdir()
+    (d10 / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "muse_glimmer",
+                "image_token_id": 200092,
+                "vision_config": {"use_ij_pos_encoding": False},
+                "text_config": {"hidden_size": 64},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert serves_video_for_config("mlx", {"model_path": str(d15), "vision": True}) is True
+    assert serves_video_for_config("mlx", {"model_path": str(d10), "vision": True}) is False
+
+    # 2. VisionModel video pooling (ratio=4 -> pool_factor=2, merge_size=2 -> 16x reduction per group)
+    #    plus max_patches=16384 temporal chunking equivalence.
+    mx.random.seed(55)
+    vcfg = _tiny_vision_cfg(
+        patch_size=2, patch_temporal=2, merge_size=2, video_compression_ratio=4
+    )
+    model = MuseGlimmerModelWrapper(
+        _tiny_vlm_cfg(vision_config=vcfg, out_hidden_size=128, projector_hidden_size=64)
+    )
+    mx.eval(model.parameters())
+
+    # Grid [2, 8, 8] -> 128 patches -> image (pool=1, merge=2) = 2 * 16 = 32 tokens;
+    # video (pool=2, merge=2) = 2 * 4 = 8 tokens!
+    pv_vid = mx.random.normal((128, 2 * 3 * 2 * 2)).astype(mx.bfloat16)
+    vid_grid = mx.array([[2, 8, 8]], dtype=mx.int32)
+    img_like = model.encode_image(pv_vid, image_grid_thw=vid_grid)
+    vid_feats = model.encode_video(pv_vid, video_grid_thw=vid_grid)
+    mx.eval(img_like, vid_feats)
+    assert img_like.shape == (32, 64)
+    assert vid_feats.shape == (8, 64)
+
+    # Verify temporal chunking across >16384 patches matches direct _encode per group.
+    # 3 temporal groups of 80x80 = 6400 patches each -> 19200 > 16384 (step = 2, so chunks 2 + 1).
+    big_patches = mx.random.normal((3 * 64 * 64 * 5, 2 * 3 * 2 * 2)).astype(mx.bfloat16)
+    # Use grid [5, 64, 64] -> 5 * 4096 = 20480 > 16384 (step = 4, chunks 4 + 1).
+    big_patches = big_patches[:20480]
+    big_grid = mx.array([[5, 64, 64]], dtype=mx.int32)
+    chunked_out = model.vision_tower(big_patches, big_grid, is_video=True)
+    direct_out = model.vision_tower._encode(big_patches, [[5, 64, 64]], pool_factor=2)
+    mx.eval(chunked_out, direct_out)
+    assert chunked_out.shape == (5 * (64 // 4) * (64 // 4), 128)
+    assert mx.allclose(chunked_out, direct_out, atol=1e-4).item()
+
+    # 3. MuseGlimmerVideoProcessor + MuseGlimmerProcessor timestamped prompt expansion
+    class _StubTokenizer:
+        model_input_names = ["input_ids", "attention_mask"]
+        pad_token = "<pad>"
+        eos_token = "<eos>"
+        chat_template = None
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return {"<|patch|>": 200, "<|video|>": 201}.get(tok, 1)
+
+        def __call__(self, texts, add_special_tokens=False, **kwargs):
+            # Tokenize <|patch|>, <|video|>, and structural delimiters deterministically
+            ids_batch = []
+            for txt in texts:
+                row = []
+                i = 0
+                while i < len(txt):
+                    if txt.startswith("<|patch|>", i):
+                        row.append(200)
+                        i += len("<|patch|>")
+                    elif txt.startswith("<|video|>", i):
+                        row.append(201)
+                        i += len("<|video|>")
+                    elif txt.startswith("<|vid_frame_separator|>", i):
+                        row.append(202)
+                        i += len("<|vid_frame_separator|>")
+                    else:
+                        row.append(10 + (ord(txt[i]) % 50))
+                        i += 1
+                ids_batch.append(row)
+            max_l = max(len(r) for r in ids_batch)
+            padded = [r + [0] * (max_l - len(r)) for r in ids_batch]
+            return {"input_ids": np.asarray(padded, dtype=np.int32), "attention_mask": np.ones_like(padded)}
+
+    img_proc = MuseGlimmerImageProcessor(patch_size=2, temporal_patch_size=2, merge_size=2, max_image_tokens=16)
+    vid_proc = MuseGlimmerVideoProcessor(
+        patch_size=2,
+        temporal_patch_size=2,
+        merge_size=2,
+        max_video_frame_tokens=16,
+        fps=2.0,
+        video_compression_ratio=4,
+    )
+    proc = MuseGlimmerProcessor(
+        image_processor=img_proc,
+        video_processor=vid_proc,
+        tokenizer=_StubTokenizer(),
+    )
+    frames = [np.full((16, 16, 3), fill_value=20 * k, dtype=np.uint8) for k in range(4)]
+    img_pil = Image.fromarray(np.full((8, 8, 3), 128, dtype=np.uint8))
+    batch = proc(
+        images=[img_pil],
+        videos=[frames],
+        video_metadata=[{"frames_indices": [0, 1, 2, 3], "fps": 2.0}],
+        text="Img: <|patch|> Vid: <|video|>?",
+    )
+    input_ids = batch["input_ids"]
+    assert "pixel_values" in batch and "pixel_values_videos" in batch
+    assert tuple(batch["video_grid_thw"].tolist()) == ([2, 8, 8],)
+    # 16x16 image with patch=2, merge=2 (resized to <=16 tokens -> 8x8 -> grid [1, 4, 4] -> 4 <|patch|> tokens)
+    # 4-frame video with temporal=2 -> 2 groups of [8, 8] / (4 * 4) -> 2 * 4 = 8 <|video|> tokens (split by separator 202!)
+    flat_ids = input_ids[0].tolist()
+    assert flat_ids.count(200) == 4
+    assert flat_ids.count(201) == 8
+    assert 202 in flat_ids
+
+    # 4. Mixed image + video forward AND VisionFeatureCache hit + prefix-skip parity
+    out_uncached = model(
+        input_ids,
+        pixel_values=batch["pixel_values"],
+        image_grid_thw=batch["image_grid_thw"],
+        pixel_values_videos=batch["pixel_values_videos"],
+        video_grid_thw=batch["video_grid_thw"],
+    ).logits
+    vc = VisionFeatureCache(max_bytes=1 << 20)
+    img_spans = vlm_engine.find_media_spans(flat_ids, {200})
+    vid_spans = vlm_engine.find_logical_video_spans(flat_ids, {201}, batch["video_grid_thw"])
+    assert img_spans is not None and len(img_spans) == 1
+    assert vid_spans is not None and len(vid_spans) == 1
+
+    raw_mm = {
+        "pixel_values": batch["pixel_values"],
+        "image_grid_thw": batch["image_grid_thw"],
+        "pixel_values_videos": batch["pixel_values_videos"],
+        "video_grid_thw": batch["video_grid_thw"],
+    }
+    cached_feats, hits0, tot0 = prepare_per_image_vision_features(
+        model,
+        raw_mm,
+        vision_cache=vc,
+        per_image_keys=["im0"],
+        per_video_keys=["vid0"],
+        image_spans=img_spans,
+        video_spans=vid_spans,
+    )
+    assert (hits0, tot0) == (0, 2)
+    assert cached_feats is not None and cached_feats.shape == (12, 64)
+    out_cached = model(
+        input_ids,
+        cached_image_features=cached_feats,
+        **raw_mm,
+    ).logits
+    mx.eval(out_uncached, out_cached)
+    assert mx.allclose(out_uncached, out_cached, atol=1e-4).item()
+
+    # Second call hits VisionFeatureCache for both image and video!
+    _, hits1, tot1 = prepare_per_image_vision_features(
+        model,
+        raw_mm,
+        vision_cache=vc,
+        per_image_keys=["im0"],
+        per_video_keys=["vid0"],
+        image_spans=img_spans,
+        video_spans=vid_spans,
+    )
+    assert (hits1, tot1) == (2, 2)

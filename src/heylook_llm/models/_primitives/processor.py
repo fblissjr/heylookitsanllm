@@ -68,6 +68,7 @@ _VIDEO_CAPABLE_MODEL_TYPES = frozenset(
         "gemma4",
         "gemma4_unified",
         "embedding_gemma2",
+        "muse_glimmer",
         "qwen3_5",
         "qwen3_5_moe",
         "qwen4",

@@ -37,6 +37,7 @@ from .._primitives.moe import swiglu
 from .._primitives.protocol import LanguageModelOutput, ModelRuntimeCapabilities
 from .._primitives.rope import initialize_rope
 from .._primitives.verify_linear import target_verify_quantized_argmax
+from . import norm_kernels
 from .config import MuseGlimmerTextConfig
 
 
@@ -86,6 +87,11 @@ def _finish_mlp(
     )
 
 
+@partial(mx.compile, shapeless=True)
+def _rescale_qk(x: mx.array, factor: float) -> mx.array:
+    return (x.astype(mx.float32) * factor).astype(x.dtype)
+
+
 class RMSNormNoScale(nn.Module):
     def __init__(self, eps: float) -> None:
         super().__init__()
@@ -104,6 +110,8 @@ class CenteredRMSNorm(nn.Module):
         self.eps = eps
 
     def __call__(self, x: mx.array) -> mx.array:
+        if norm_kernels.fits(x):
+            return norm_kernels.norm_add_norm(None, x, self)
         return _centered_rms_norm(x, self.weight, self.eps)
 
 
@@ -204,9 +212,9 @@ class MuseGlimmerAttention(nn.Module):
             v_raw = self.v_proj(x)
             gate = self.gate_proj(x)
 
-        queries = self.qk_norm(q_raw.reshape(batch, length, self.n_heads, self.head_dim))
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
+        queries = _rescale_qk(
+            self.qk_norm(q_raw.reshape(batch, length, self.n_heads, self.head_dim)),
+            self.qk_scale_factor,
         )
         queries = queries.transpose(0, 2, 1, 3)
         keys = self.qk_norm(
@@ -263,6 +271,18 @@ class MuseGlimmerDecoderLayer(nn.Module):
     ) -> mx.array:
         residual = x
         x = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
+        if norm_kernels.fits(x):
+            residual, mlp_input = norm_kernels.norm_add_norm(
+                residual,
+                x,
+                self.post_attention_layernorm,
+                self.pre_feedforward_layernorm,
+            )
+            return norm_kernels.norm_add_norm(
+                residual,
+                self.mlp(mlp_input),
+                self.post_feedforward_layernorm,
+            )
         residual, mlp_input = _prepare_mlp_input(
             residual,
             x,
@@ -431,6 +451,8 @@ class MuseGlimmerLanguageModel(nn.Module):
             for l in self.model.layers
         ):
             out.append("fused_qkv_gate")
+        if norm_kernels.muse_norm_kernel_enabled():
+            out.append("muse_fused_norm")
         return tuple(out)
 
     def chunked_prefill_policy(

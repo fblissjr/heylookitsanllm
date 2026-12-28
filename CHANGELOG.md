@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.588] - 2026-12-28
+
+MLX `0.34.0.dev` `_bm_64_bn_32` prefill crossover, Muse Glimmer 1.5 video pooling & fused centered RMSNorm, Qwen 4 QSA paired-head & quantized KV gather-dequant, `oQe` panel refinement, and runtime/parser hardening.
+
+- **`DensePrefillQuantizedLinear` crossover (`capabilities.py`, `linear_kernels.py`):** detect MLX `#5249`'s 64-row `_bm_64_bn_32` `affine_qmm_t` kernel in `mlx.metallib` (`mlx_has_bm64_affine_qmm_t()`, surfaced as `bm64_affine_qmm_t` in `mlx_build_info()`) and raise `DENSE_PREFILL_MIN_ROWS` from `512` to `2048` when present (`affine_qmm_t` measured 1.5%–21% faster across Gemma 4 31B, Gemma 4 26B-A4B, and Qwen 4 36B layers for `512 <= M < 2048` on Apple Silicon while avoiding transient BF16 weight dequantization).
+- **Muse Glimmer 1.5 video & fused norm (`models/muse_glimmer/`):** added pure-MLX video spatial mean-pooling (`video_compression_ratio`, `video_pool_factor`, FP32 `(2, 4)` spatial pooling before `merge_size`, `max_patches = 16384` temporal chunking, timestamped `<MM:SS.f>` `<|patch|>` expansion, `VisionFeatureCache` integration, and truthful `serves_video_for_config` gating) plus fused FP32 `CenteredRMSNorm` + residual Metal kernel (`norm_kernels.py`, `HEYLOOK_MUSE_NORM_KERNEL` off-switch).
+- **Qwen 4 QSA & `oQe` quantization (`models/qwen4/qsa_kernel.py`, `scripts/_quant_ops.py`):** pair adjacent GQA query heads (`float2` independent online softmax states sharing K/V loads, `HEYLOOK_QWEN4_QSA_PAIRED` off-switch), add 1-pass 4/8-bit affine QSA sparse KV gather-dequant (`gather_dequant_affine_kv_rows`, `HEYLOOK_QWEN4_QSA_QUANT_GATHER` off-switch) instead of falling back to dense masks on quantized KV caches, and batch MACaQ Flip-Refinement in 1,024-column panels (`_OQE_REFINE_PANEL_COLS`).
+- **DFlash, Mistral 5, speculative NaN safety & parsers (`dflash.py`, `models/mistral5/`, `speculative_verify.py`, `reasoning_parser.py`, `tool_parsers/parsers/atem.py`, `chat_template_files.py`):** skip anchor-row norm in DFlash (`h[:, 1:]`), add Mistral 5 per-layer cached prefill (`T > 256`) and 8-layer decode/verify `mx.async_eval` hand-off (`HEYLOOK_MISTRAL5_LAYER_HANDOFF`) plus 1-by-1 mixed-aspect multi-image encoding, guard all 4 speculative verifiers against NaN draft probabilities, restrict `GemmaChannelParser` `thought` routing to leading thought blocks, normalize dotted ATEM bare tool names (`functions.foo` / `foo.foo` / `foo.`) and boolean JSON property schemas, and add `isalnum` to `LLAMA_JINJA_METHODS`.
+
 ## [2.0.587] - 2026-12-25
 
 Gemma 4 vision token budgets: keep the `1120` tier intact in `/image-plan`, default `max_soft_tokens` cleanly, and clarify the API docs.

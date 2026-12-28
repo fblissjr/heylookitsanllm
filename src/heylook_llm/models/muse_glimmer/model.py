@@ -61,6 +61,21 @@ def _sanitize_muse_glimmer_weights(
     return sanitized
 
 
+def _insert_vision_features(
+    embeddings: mx.array,
+    mask: mx.array,
+    features: mx.array,
+    modality: str,
+) -> mx.array:
+    count = int(mask.sum().item())
+    if count != int(features.shape[0]):
+        raise ValueError(
+            f"{modality} features and {modality.lower()} tokens do not match: "
+            f"tokens={count}, features={features.shape[0]}"
+        )
+    return masked_scatter_mlx(embeddings, mask, features.astype(embeddings.dtype))
+
+
 class MuseGlimmerModelWrapper(nn.Module):
     is_native_model = True
     supports_cached_image_features = True
@@ -81,20 +96,37 @@ class MuseGlimmerModelWrapper(nn.Module):
         )
         self.perception_emb_norm = RMSNormNoScale(config.text_config.rms_norm_eps)
 
-    def encode_image(
-        self, pixel_values: mx.array, image_grid_thw: Optional[mx.array] = None
+    def _encode_vision(
+        self,
+        pixel_values: mx.array,
+        grid_thw: Optional[mx.array],
+        *,
+        is_video: bool = False,
     ) -> mx.array:
-        if image_grid_thw is None:
+        if grid_thw is None:
+            modality = "video" if is_video else "image"
             raise ValueError(
-                "image_grid_thw is required to encode Muse Glimmer images."
+                f"{modality}_grid_thw is required to encode Muse Glimmer {modality}s."
             )
         dtype = module_compute_dtype(
             self.vision_tower.patch_embedder.patch_embedding, fallback=mx.bfloat16
         )
-        features = self.vision_tower(pixel_values.astype(dtype), image_grid_thw)
+        features = self.vision_tower(
+            pixel_values.astype(dtype), grid_thw, is_video=is_video
+        )
         features = self.vision_adapter(features)
         features = self.vision_projection(features)
         return self.perception_emb_norm(features)
+
+    def encode_image(
+        self, pixel_values: mx.array, image_grid_thw: Optional[mx.array] = None
+    ) -> mx.array:
+        return self._encode_vision(pixel_values, image_grid_thw, is_video=False)
+
+    def encode_video(
+        self, pixel_values: mx.array, video_grid_thw: Optional[mx.array] = None
+    ) -> mx.array:
+        return self._encode_vision(pixel_values, video_grid_thw, is_video=True)
 
     @property
     def vision_hidden_size(self) -> Optional[int]:
@@ -122,6 +154,7 @@ class MuseGlimmerModelWrapper(nn.Module):
             or getattr(vision_cfg, "spatial_merge_size", 2)
             or 2
         )
+        video_ratio = int(getattr(vision_cfg, "video_compression_ratio", 1) or 1)
         return plan_grid_vision_items(
             raw_inputs,
             per_image_keys=per_image_keys,
@@ -129,14 +162,20 @@ class MuseGlimmerModelWrapper(nn.Module):
             image_spans=image_spans,
             video_spans=video_spans,
             merge_size=merge_size,
+            video_compression_ratio=video_ratio,
             image_key_prefix="grid_img",
-            allow_video=False,
+            video_key_prefix="grid_vid",
+            allow_video=True,
         )
 
     def encode_vision_item(self, payload: Any) -> Optional[mx.array]:
-        _kind, pixels, grid_row, grid_dtype = payload
+        kind, pixels, grid_row, grid_dtype = payload
         grid_i = mx.array([grid_row], dtype=grid_dtype)
-        enc = self.encode_image(pixels, image_grid_thw=grid_i)
+        enc = (
+            self.encode_video(pixels, video_grid_thw=grid_i)
+            if kind == "video"
+            else self.encode_image(pixels, image_grid_thw=grid_i)
+        )
         if isinstance(enc, tuple):
             enc = enc[0]
         mx.eval(enc)
@@ -165,30 +204,41 @@ class MuseGlimmerModelWrapper(nn.Module):
         inner = self.language_model.model
         inputs_embeds = inner.embed_norm(inner.embed_tokens(input_ids))
         cached = kwargs.get("cached_image_features")
-        if pixel_values is None:
-            pixel_values = kwargs.get("pixel_values_videos")
-        if pixel_values is None and cached is None:
+        if cached is not None:
+            # Assembled cached features already hold image and video spans in token order.
+            token_mask = (input_ids == self.config.image_token_id) | (
+                input_ids == self.config.video_token_id
+            )
+            return InputEmbeddingsFeatures(
+                inputs_embeds=_insert_vision_features(
+                    inputs_embeds, token_mask, cached, "Image"
+                )
+            )
+
+        video_values = kwargs.get("pixel_values_videos")
+        image_grid = kwargs.get("image_grid_thw")
+        video_grid = kwargs.get("video_grid_thw")
+        if video_values is None and video_grid is not None and image_grid is None:
+            video_values, pixel_values = pixel_values, None
+        if pixel_values is None and video_values is None:
             return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
-        grid_thw = kwargs.get("image_grid_thw")
-        if grid_thw is None:
-            grid_thw = kwargs.get("video_grid_thw")
-        image_features = (
-            cached
-            if cached is not None
-            else self.encode_image(pixel_values, image_grid_thw=grid_thw)
-        ).astype(inputs_embeds.dtype)
-
-        token_mask = (input_ids == self.config.image_token_id) | (
-            input_ids == self.config.video_token_id
-        )
-        n_tokens = int(token_mask.sum().item())
-        if n_tokens != int(image_features.shape[0]):
-            raise ValueError(
-                "Image features and image tokens do not match: "
-                f"tokens={n_tokens}, features={image_features.shape[0]}"
+        if pixel_values is not None:
+            image_features = self.encode_image(pixel_values, image_grid_thw=image_grid)
+            inputs_embeds = _insert_vision_features(
+                inputs_embeds,
+                input_ids == self.config.image_token_id,
+                image_features,
+                "Image",
             )
-        inputs_embeds = masked_scatter_mlx(inputs_embeds, token_mask, image_features)
+        if video_values is not None:
+            video_features = self.encode_video(video_values, video_grid_thw=video_grid)
+            inputs_embeds = _insert_vision_features(
+                inputs_embeds,
+                input_ids == self.config.video_token_id,
+                video_features,
+                "Video",
+            )
         return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
     def __call__(

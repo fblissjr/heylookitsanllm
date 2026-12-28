@@ -4,6 +4,7 @@ from .config import (
     MuseGlimmerModelConfig,
     MuseGlimmerTextConfig,
     MuseGlimmerVisionConfig,
+    video_pool_factor,
 )
 from .language import (
     CenteredRMSNorm,
@@ -48,4 +49,5 @@ __all__ = [
     "VisionMLP",
     "VisionModel",
     "_sanitize_muse_glimmer_weights",
+    "video_pool_factor",
 ]

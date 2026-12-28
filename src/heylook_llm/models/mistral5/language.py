@@ -17,6 +17,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .._primitives.caches import ArraysCache, KVCache
+from .._primitives.capabilities import env_enabled
 from .._primitives.gdp import GatedDeltaProduct
 from .._primitives.moe import QuantizedSwitchLinear, _gather_sort
 from .._primitives.mxfp4 import (
@@ -349,6 +350,11 @@ class Mistral5DecoderLayer(nn.Module):
         return self.ffn_connection.write(y, update)
 
 
+_HAND_OFF_MIN_TOKENS = 256
+_DECODE_HAND_OFF_LAYERS = 8
+ENV_MISTRAL5_LAYER_HANDOFF = "HEYLOOK_MISTRAL5_LAYER_HANDOFF"
+
+
 class Mistral5Model(nn.Module):
     def __init__(self, config: Mistral5TextConfig) -> None:
         super().__init__()
@@ -379,15 +385,27 @@ class Mistral5Model(nn.Module):
         streams = mx.broadcast_to(
             x[..., None, :], (*x.shape[:2], self.num_residuals, x.shape[-1])
         )
+        has_cache = cache is not None and any(c is not None for c in cache)
         if cache is None:
             cache = [None] * len(self.layers)
+        hand_off = has_cache and env_enabled(ENV_MISTRAL5_LAYER_HANDOFF, default=True)
+        prefill = hand_off and int(x.shape[1]) > _HAND_OFF_MIN_TOKENS
+        num_layers = len(self.layers)
         shared_topk: Optional[tuple[mx.array, mx.array]] = None
-        for layer, entry in zip(self.layers, cache, strict=True):
+        for idx, (layer, entry) in enumerate(zip(self.layers, cache, strict=True)):
             streams = layer(
                 streams, cache=entry, gdn_states=gdn_states, shared_topk=shared_topk
             )
             if not layer.is_linear and getattr(layer.attention, "dsa_mode", "full") == "full":
                 shared_topk = getattr(layer.attention, "_last_topk", None)
+            if prefill and idx + 1 < num_layers and entry is not None:
+                mx.async_eval(streams, entry.state)
+            elif (
+                hand_off
+                and not prefill
+                and (idx + 1) % _DECODE_HAND_OFF_LAYERS == 0
+            ):
+                mx.async_eval(streams)
         return self.norm(self.wide_residual_readout(streams))
 
 

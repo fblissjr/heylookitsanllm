@@ -1363,5 +1363,78 @@ def test_pixtral_vision_cross_thread_stream_and_feature_cache() -> None:
     assert out["diff"] == 0.0
 
 
+@pytest.mark.unit
+def test_mistral5_layer_async_eval_handoff_and_mixed_aspect_encode_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mx = _require_metal()
+    from heylook_llm.models.mistral5 import Mistral5ModelConfig, Mistral5ModelWrapper
+    from heylook_llm.models.mistral5 import language as m5_lang
+
+    params = _tiny_mistral5_params(include_vision=True, include_mtp=False)
+    # 18-slot hybrid pattern -> 9 decoder layers (so decode handoff fires once at layer 8).
+    params["n_layers"] = 18
+    params["hybrid_layer_pattern"] = "M-ME*E" * 3
+    cfg = Mistral5ModelConfig.from_dict(params)
+    model = Mistral5ModelWrapper(cfg)
+    mx.eval(model.parameters())
+
+    async_calls: list[int] = []
+    real_async_eval = mx.async_eval
+
+    def _spy_async_eval(*args: Any) -> None:
+        async_calls.append(len(args))
+        real_async_eval(*args)
+
+    monkeypatch.setattr(m5_lang.mx, "async_eval", _spy_async_eval)
+
+    # 1. Prefill (> 256 tokens) with cache hands off streams + cache.state on layers 0..N-2.
+    toks_prefill = mx.ones((1, 260), dtype=mx.int32)
+    c_on = model.language_model.make_cache()
+    out_on = model.language_model(toks_prefill, cache=c_on)
+    mx.eval(out_on.logits)
+    assert len(async_calls) == len(model.language_model.layers) - 1
+    assert all(n == 2 for n in async_calls)
+
+    # 2. Cached decode/verify (<= 256 tokens) hands off streams only every 8 layers.
+    async_calls.clear()
+    tok_step = mx.array([[2, 3, 4]], dtype=mx.int32)
+    out_step = model.language_model(tok_step, cache=c_on)
+    mx.eval(out_step.logits)
+    assert async_calls == [1]
+
+    # 3. Off-switch produces bit-identical prefill & step logits with zero async_eval calls.
+    async_calls.clear()
+    monkeypatch.setenv("HEYLOOK_MISTRAL5_LAYER_HANDOFF", "0")
+    c_off = model.language_model.make_cache()
+    out_off = model.language_model(toks_prefill, cache=c_off)
+    out_step_off = model.language_model(tok_step, cache=c_off)
+    mx.eval(out_off.logits, out_step_off.logits)
+    assert async_calls == []
+    assert mx.array_equal(out_on.logits, out_off.logits).item()
+    assert mx.array_equal(out_step.logits, out_step_off.logits).item()
+    monkeypatch.delenv("HEYLOOK_MISTRAL5_LAYER_HANDOFF", raising=False)
+
+    # 4. Mixed-aspect list pixel_values and padded 4D multi-image stack encode 1-by-1 cleanly.
+    img_tall = mx.random.normal((3, 64, 32), dtype=mx.float32).astype(mx.bfloat16)
+    img_wide = mx.random.normal((3, 32, 64), dtype=mx.float32).astype(mx.bfloat16)
+    mx.eval(img_tall, img_wide)
+
+    feat_list = model.encode_image([img_tall, img_wide], image_sizes=[(64, 32), (32, 64)])
+    feat_0 = model.encode_image(img_tall, image_sizes=[(64, 32)])
+    feat_1 = model.encode_image(img_wide, image_sizes=[(32, 64)])
+    padded = mx.zeros((2, 3, 64, 64), dtype=mx.bfloat16)
+    padded[0, :, :64, :32] = img_tall
+    padded[1, :, :32, :64] = img_wide
+    feat_stacked = model.encode_image(padded, image_sizes=[(64, 32), (32, 64)])
+    mx.eval(feat_list, feat_0, feat_1, feat_stacked)
+
+    expected = mx.concatenate([feat_0, feat_1], axis=1)
+    mx.eval(expected)
+    assert feat_list.shape == (1, 4, cfg.text_config.hidden_size)
+    assert mx.array_equal(feat_list, expected).item()
+    assert mx.array_equal(feat_stacked, expected).item()
+
+
 
 

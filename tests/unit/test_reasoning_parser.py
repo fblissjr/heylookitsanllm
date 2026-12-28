@@ -196,6 +196,29 @@ class TestGemmaChannelParser:
         assert content == ""
         assert thinking == "half a plan"
 
+    def test_only_leading_thought_channel_routes_to_thinking(self):
+        # Leading whitespace before the leading thought block still tags thought.
+        content, thinking = _collect(
+            self._parser(), ["  <|channel>thought\nplan<channel|>Answer."]
+        )
+        assert (content, thinking) == ("  Answer.", "plan")
+
+        # Empty thought channel after visible text drops markers without reopening thinking.
+        p_empty = self._parser()
+        content, thinking = _collect(p_empty, ["Answer.<|channel>thought\n<channel|>"])
+        assert (content, thinking) == ("Answer.", "")
+        assert p_empty.in_thinking is False
+
+        # Non-empty later thought channel after leading thought + visible text stays in content.
+        content, thinking = _collect(
+            self._parser(),
+            [
+                "<|channel>thought\nlead<channel|>Part 1."
+                "<|channel>thought\ninline note<channel|> Part 2."
+            ],
+        )
+        assert (content, thinking) == ("Part 1.inline note Part 2.", "lead")
+
 
 class TestAbortMidControlToken:
     """The final flush emits the WHOLE buffer, so a trailing partial control
@@ -635,6 +658,10 @@ class TestParserInvariants:
             _Pinned(tuple("Hi<|channel> to the movies!"), "Hi to the movies!"),
             _Pinned(("<|channel>thought\nplanning<channel|>Answer.",),
                     "Answer.", "planning"),
+            _Pinned(("  <|channel>thought\nlead<channel|>Visible<|channel>thought\n<channel|>",),
+                    "  Visible", "lead"),
+            _Pinned(("<|channel>thought\nlead<channel|>A<|channel>thought\nB<channel|>C",),
+                    "ABC", "lead"),
         ],
         "recipient": [
             _RECIPIENT_REPRODUCER,

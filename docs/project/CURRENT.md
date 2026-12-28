@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-25, v2.0.587, `main`.
+Last updated: 2026-12-28, v2.0.588, `main`.
 
 Session-start dashboard: active multi-day mini-projects, live caveats, and recent verification. Rules live in `AGENTS.md` and `docs/rules/`, small items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), release history in `CHANGELOG.md`, and the 2026-12-20 research/plans index in [2026-12-20_research_and_plans_index.md](./2026-12-20_research_and_plans_index.md).
 
@@ -27,7 +27,7 @@ Keep only the latest 3 releases with a recorded full or live run; older history 
 
 | Release | Result |
 |---|---|
+| v2.0.588 | `pytest tests/unit tests/contract` with Metal (2,897 passed) and `scripts/syntax_check.py` green on 2026-12-28, plus live checkpoint A/B parity smoke on Muse Glimmer 1.5 30B INT4 (fused norm + `<|video|>` forward), Qwen 4 35B-A3B (paired-head QSA), NemoChonk 95B-A7B (T=300 layer hand-off), and Gemma 4 26B-A4B. |
 | v2.0.582 | `pytest tests/unit tests/contract` with Metal, `scripts/syntax_check.py` and the live Chrome E2E suite (Gemma 4 26B) all green on 2026-12-22. One unit-test run beside the E2E suite hung once in the gguf group and did not hang again in repeated runs; cause unknown. |
 | v2.0.579 | `pytest tests/unit tests/contract` with Metal, `node --test tests/e2e/*.test.mjs`, `scripts/syntax_check.py` and the live Chrome E2E suite (Gemma 4 26B) all green on 2026-12-22. The gguf changes have no live run. |
 | v2.0.575 | `pytest tests/unit tests/contract` with Metal, `node --test tests/e2e/*.test.mjs` and `scripts/syntax_check.py` all green on 2026-12-21. No live E2E or smoke run. |
-| v2.0.564 | Live check of the stored Thinking opener through Chat on an isolated server (Gemma 4 26B, Qwen 4 35B, MLX); records are named in the `CHANGELOG.md` entry. |

@@ -827,3 +827,110 @@ class TestFusedSparseAttention4Bar:
         )
         assert prefill_diff < 2e-2, f"SparseMQAAttention prefill fused vs gather drift: {prefill_diff}"
         assert block_diff < 2e-2, f"SparseMQAAttention block fused vs gather drift: {block_diff}"
+
+    def test_qsa_paired_query_heads_and_quantized_kv_gather_dequant(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        mx = require_metal()
+        from heylook_llm.models.qwen4 import qsa_kernel as qk
+
+        mx.random.seed(303)
+        # 1. Paired-head QSA kernel (HEADS_PER_TG=2 at d=128/1024t and d=256/512t)
+        #    matches single-head (HEYLOOK_QWEN4_QSA_PAIRED=0) bit-identically across B=1 and B=2!
+        monkeypatch.setenv("HEYLOOK_SPARSE_ATTN_KERNEL", "0")
+        for batch in (1, 2):
+            for d_size in (128, 256):
+                q_heads, kv_heads, q_len, key_len = 8, 2, 6, 64
+                block_size, topk_blocks = 4, 4
+                q = (mx.random.normal((batch, q_heads, q_len, d_size)) * 0.2).astype(mx.bfloat16)
+                k = (mx.random.normal((batch, kv_heads, key_len, d_size)) * 0.2).astype(mx.bfloat16)
+                v = (mx.random.normal((batch, kv_heads, key_len, d_size)) * 0.2).astype(mx.bfloat16)
+                q_ends = mx.broadcast_to(
+                    mx.arange(key_len - q_len + 1, key_len + 1, dtype=mx.int32)[None, :],
+                    (batch, q_len),
+                )
+                blocks = mx.broadcast_to(
+                    mx.array([[0, 2, 4, 6]], dtype=mx.int32)[:, None, :],
+                    (batch, q_len, topk_blocks),
+                )
+
+                monkeypatch.setenv("HEYLOOK_QWEN4_QSA_PAIRED", "1")
+                out_paired = qk.qsa_sparse_attention(
+                    q, k, v, blocks, q_ends, scale=d_size**-0.5, block_size=block_size
+                )
+                monkeypatch.setenv("HEYLOOK_QWEN4_QSA_PAIRED", "0")
+                out_single = qk.qsa_sparse_attention(
+                    q, k, v, blocks, q_ends, scale=d_size**-0.5, block_size=block_size
+                )
+                mx.eval(out_paired, out_single)
+                assert mx.array_equal(out_paired, out_single).item(), (batch, d_size)
+        monkeypatch.delenv("HEYLOOK_QWEN4_QSA_PAIRED", raising=False)
+        monkeypatch.delenv("HEYLOOK_SPARSE_ATTN_KERNEL", raising=False)
+
+        # 2. 1-pass 4-bit and 8-bit group_size=64 gather-dequant matches take_along_axis + dequantize
+        #    even on non-contiguous sliced KV buffers, and drives dispatch_qsa_attention on quantized caches!
+        for bits in (4, 8):
+            d_size = 256
+            kv_heads, q_heads, key_len, cap_len = 2, 8, 96, 128
+            raw_k = (mx.random.normal((1, kv_heads, cap_len, d_size)) * 0.25).astype(mx.bfloat16)
+            raw_v = (mx.random.normal((1, kv_heads, cap_len, d_size)) * 0.25).astype(mx.bfloat16)
+            kw_full, ks_full, kb_full = mx.quantize(raw_k, group_size=64, bits=bits, mode="affine")
+            vw_full, vs_full, vb_full = mx.quantize(raw_v, group_size=64, bits=bits, mode="affine")
+            # Slice to key_len < cap_len to exercise strided / pre-allocated QuantizedKVCache views.
+            k_tuple = (kw_full[:, :, :key_len, :], ks_full[:, :, :key_len, :], kb_full[:, :, :key_len, :])
+            v_tuple = (vw_full[:, :, :key_len, :], vs_full[:, :, :key_len, :], vb_full[:, :, :key_len, :])
+            idx_3d = mx.array([[[0, 7, 19, 63], [3, 12, 44, 95]]], dtype=mx.int32)
+
+            monkeypatch.setenv("HEYLOOK_QWEN4_QSA_QUANT_GATHER", "1")
+            got_rows = qk.gather_dequant_affine_kv_rows(
+                k_tuple, idx_3d, bits=bits, group_size=64, out_dtype=mx.bfloat16
+            )
+            monkeypatch.setenv("HEYLOOK_QWEN4_QSA_QUANT_GATHER", "0")
+            ref_rows = qk.gather_dequant_affine_kv_rows(
+                k_tuple, idx_3d, bits=bits, group_size=64, out_dtype=mx.bfloat16
+            )
+            mx.eval(got_rows, ref_rows)
+            assert got_rows.shape == (1, 2, kv_heads, 4, d_size)
+            assert mx.array_equal(got_rows, ref_rows).item(), f"gather_dequant {bits}-bit mismatch"
+            monkeypatch.delenv("HEYLOOK_QWEN4_QSA_QUANT_GATHER", raising=False)
+
+            # End-to-end dispatch_qsa_attention with quantized KV tuple vs dequantized reference
+            q_step = (mx.random.normal((1, q_heads, 2, d_size)) * 0.2).astype(mx.bfloat16)
+            blocks = mx.array([[[1, 3, 5, 7], [2, 4, 6, 8]]], dtype=mx.int32)
+            q_ends = mx.array([[95, 96]], dtype=mx.int32)
+            q_cache = SimpleNamespace(bits=bits, group_size=64, mode="affine")
+
+            def _should_not_build_dense_mask():
+                raise AssertionError("Quantized QSA dispatch fell back to dense mask_factory")
+
+            out_q = qk.dispatch_qsa_attention(
+                q_step,
+                k_tuple,
+                v_tuple,
+                blocks,
+                q_ends,
+                cache=q_cache,
+                scale=d_size**-0.5,
+                block_size=4,
+                causal=True,
+                mask=None,
+                mask_factory=_should_not_build_dense_mask,
+                allow_sparse_decode=True,
+            )
+            k_deq = mx.dequantize(*k_tuple, group_size=64, bits=bits, mode="affine").astype(mx.bfloat16)
+            v_deq = mx.dequantize(*v_tuple, group_size=64, bits=bits, mode="affine").astype(mx.bfloat16)
+            out_ref = qk.qsa_sparse_attention(
+                q_step,
+                k_deq,
+                v_deq,
+                blocks,
+                q_ends,
+                scale=d_size**-0.5,
+                block_size=4,
+                allow_sparse_decode=True,
+            )
+            mx.eval(out_q, out_ref)
+            diff = float(mx.max(mx.abs(out_q.astype(mx.float32) - out_ref.astype(mx.float32))).item())
+            assert diff < 1e-2, f"Quantized QSA dispatch {bits}-bit drift: {diff}"

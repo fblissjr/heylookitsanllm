@@ -7,9 +7,21 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import math
 from typing import Any, Optional, Union
 
 from .._primitives.protocol import BaseModelConfig, config_kwargs
+
+
+def video_pool_factor(ratio: int) -> int:
+    if (
+        isinstance(ratio, bool)
+        or not isinstance(ratio, int)
+        or ratio < 1
+        or math.isqrt(ratio) ** 2 != ratio
+    ):
+        raise ValueError("video_compression_ratio must be a positive perfect square.")
+    return math.isqrt(ratio)
 
 
 @dataclass
@@ -30,9 +42,10 @@ class MuseGlimmerVisionConfig(BaseModelConfig):
     rope_parameters: Optional[dict[str, Any]] = None
     layer_types: Optional[list[str]] = None
     use_ij_pos_encoding: bool = False
-    video_compression_ratio: int = 4
+    video_compression_ratio: int = 1
 
     def __post_init__(self) -> None:
+        video_pool_factor(self.video_compression_ratio)
         if self.rope_parameters is None:
             self.rope_parameters = {"rope_theta": 10000.0, "rope_type": "default"}
         if self.layer_types is None:
@@ -153,4 +166,5 @@ __all__ = [
     "MuseGlimmerModelConfig",
     "MuseGlimmerTextConfig",
     "MuseGlimmerVisionConfig",
+    "video_pool_factor",
 ]

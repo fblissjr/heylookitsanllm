@@ -6,6 +6,6 @@
   - MLX stack: `scripts/build_mlx.py` -> `~/.heylook/mlx/overlay` and `~/.heylook/overlays/<pkg>` (relocatable via `$HEYLOOK_OVERLAYS_DIR`)
 - `src/heylook_llm/mlx_overlay.py` (`activate_all_overlays()`, wired into `server.py`, `scripts/mlx_pipeline_worker.py`, `scripts/vlm_parity_probe.py`, `scripts/perf_ab.py`) auto-discovers overlays before imports, standing down on ABI mismatch or when `.venv` PyPI is strictly newer. `$HEYLOOK_OVERLAYS=0` disables all; `$HEYLOOK_MLX_OVERLAY` / `$HEYLOOK_<PKG>_OVERLAY` override one package.
 - `scripts/guard_stable_channel.sh` blocks external `git` sources, local paths, and `latest` overrides in staged `pyproject.toml` / `uv.lock` unless `HEYLOOK_ALLOW_CHANNEL_COMMIT=1` is set.
-- Check upstream `ml-explore` (`mlx`, `mlx-lm`) and `llama.cpp` before writing custom kernels or workarounds, and verify breakage first.
+- Check upstream `ml-explore` (`mlx`, `mlx-lm`) and `llama.cpp` before writing custom kernels or workarounds, verify breakage first, and pull + compile fresh local upstream builds (`uv run scripts/build_mlx.py`, `uv run scripts/build_llama.py`) as standard practice whenever landing upstream kernel or runtime work.
 
 Why and history: [sharp_edges/repo-and-tests.md#engine-pins-and-dependencies](../architecture/sharp_edges/repo-and-tests.md#engine-pins-and-dependencies).

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import os
+from pathlib import Path
 from typing import Any, Optional
 
 _SDPA_WINDOW_SUPPORT_CACHE: Optional[tuple[int, bool]] = None
@@ -17,6 +18,7 @@ _DEVICE_IS_NAX_CACHE: Optional[tuple[str, bool]] = None
 _APPLE_GPU_GENERATION: Optional[int] = None
 _APPLE_GPU_IS_ULTRA: Optional[bool] = None
 _BATCHED_GDN_SUPPORTED: Optional[bool] = None
+_MLX_HAS_BM64_AFFINE_QMM_T: Optional[bool] = None
 
 
 def env_enabled(name: str, default: bool = True) -> bool:
@@ -285,12 +287,33 @@ def qmv_mma_min_rows(bits: int, mode: str = "affine") -> int:
     return 6
 
 
+def mlx_has_bm64_affine_qmm_t() -> bool:
+    """True when ``mlx.metallib`` contains the 64-row ``affine_qmm_t`` kernel (``mlx#5249``)."""
+    global _MLX_HAS_BM64_AFFINE_QMM_T
+    if _MLX_HAS_BM64_AFFINE_QMM_T is not None:
+        return _MLX_HAS_BM64_AFFINE_QMM_T
+    found = False
+    try:
+        import mlx.core as mx
+
+        mx_file = getattr(mx, "__file__", None)
+        if mx_file:
+            metallib = Path(mx_file).resolve().parent / "lib" / "mlx.metallib"
+            if metallib.is_file():
+                found = b"_bm_64_bn_32" in metallib.read_bytes()
+    except Exception:
+        found = False
+    _MLX_HAS_BM64_AFFINE_QMM_T = found
+    return found
+
+
 def mlx_build_info() -> dict[str, Any]:
     """Summarize MLX version and runtime Metal capabilities without failing on CPU hosts."""
     info: dict[str, Any] = {
         "version": None,
         "metal": False,
         "sdpa_window_size": False,
+        "bm64_affine_qmm_t": False,
         "native_gdn": False,
         "native_gdn_mask": False,
         "native_gdn_intermediate": False,
@@ -308,6 +331,7 @@ def mlx_build_info() -> dict[str, Any]:
     metal_ok = bool(mx.metal.is_available())
     info["metal"] = metal_ok
     info["sdpa_window_size"] = mlx_sdpa_supports_window_size()
+    info["bm64_affine_qmm_t"] = mlx_has_bm64_affine_qmm_t()
     avail, has_mask, has_inter = native_gdn_caps()
     info["native_gdn"] = bool(avail and native_gdn_enabled())
     info["native_gdn_mask"] = bool(has_mask)
@@ -330,6 +354,7 @@ __all__ = [
     "env_enabled",
     "mlx_build_info",
     "mlx_d512_sdpa_min_kl",
+    "mlx_has_bm64_affine_qmm_t",
     "mlx_has_native_gdn",
     "mlx_sdpa_supports_window_size",
     "native_gdn_caps",

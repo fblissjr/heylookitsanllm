@@ -19,7 +19,7 @@ import numpy as np
 
 from .._primitives.attention import ensure_fused_sdpa
 from .._primitives.rope import rotate_half
-from .config import MuseGlimmerVisionConfig
+from .config import MuseGlimmerVisionConfig, video_pool_factor
 
 
 @partial(mx.compile, shapeless=True)
@@ -246,6 +246,7 @@ class VisionModel(nn.Module):
     def __init__(self, config: MuseGlimmerVisionConfig) -> None:
         super().__init__()
         self.config = config
+        self.video_pool_factor = video_pool_factor(config.video_compression_ratio)
         self.patch_embedder = PatchEmbedder(config)
         self.ln_pre = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.layers = [VisionBlock(config) for _ in range(config.num_hidden_layers)]
@@ -271,7 +272,10 @@ class VisionModel(nn.Module):
         return mx.cos(freqs), mx.sin(freqs)
 
     def _pixel_shuffle(
-        self, hidden_states: mx.array, grid: Sequence[Sequence[int]]
+        self,
+        hidden_states: mx.array,
+        grid: Sequence[Sequence[int]],
+        pool_factor: int = 1,
     ) -> mx.array:
         merge = self.config.merge_size
         dim = int(hidden_states.shape[-1])
@@ -281,7 +285,23 @@ class VisionModel(nn.Module):
             temporal, height, width = int(temporal), int(height), int(width)
             count = temporal * height * width
             chunk = hidden_states[offset : offset + count]
-            chunk = chunk.reshape(temporal, height, width, dim)
+            if height % (merge * pool_factor) or width % (merge * pool_factor):
+                raise ValueError(
+                    "Patch grid must be divisible by the pooling and merge factors."
+                )
+            if pool_factor > 1:
+                height //= pool_factor
+                width //= pool_factor
+                chunk = chunk.reshape(
+                    temporal, height, pool_factor, width, pool_factor, dim
+                )
+                chunk = (
+                    chunk.astype(mx.float32)
+                    .mean(axis=(2, 4))
+                    .astype(hidden_states.dtype)
+                )
+            else:
+                chunk = chunk.reshape(temporal, height, width, dim)
             chunk = chunk.reshape(
                 temporal,
                 height // merge,
@@ -294,8 +314,12 @@ class VisionModel(nn.Module):
             offset += count
         return mx.concatenate(outputs, axis=0)
 
-    def __call__(self, pixel_values: mx.array, grid_thw: mx.array) -> mx.array:
-        grid = grid_thw.tolist()
+    def _encode(
+        self,
+        pixel_values: mx.array,
+        grid: Sequence[Sequence[int]],
+        pool_factor: int,
+    ) -> mx.array:
         full_split_points = _cu_seqlens(grid)[1:-1]
         window_side = self.config.pos_emb_height
         window_index, window_cu = _window_index(grid, window_side)
@@ -320,7 +344,37 @@ class VisionModel(nn.Module):
         if window_index is not None:
             hidden_states = hidden_states[mx.argsort(window_index)]
         hidden_states = self.ln_post(hidden_states)
-        return self._pixel_shuffle(hidden_states, grid)
+        return self._pixel_shuffle(hidden_states, grid, pool_factor)
+
+    def __call__(
+        self,
+        pixel_values: mx.array,
+        grid_thw: mx.array,
+        *,
+        is_video: bool = False,
+    ) -> mx.array:
+        grid = grid_thw.tolist()
+        pool = self.video_pool_factor if is_video else 1
+        # Temporal groups attend independently; bound ViT working set for long clips.
+        max_patches = 16384
+        if int(pixel_values.shape[0]) <= max_patches:
+            return self._encode(pixel_values, grid, pool)
+
+        outputs = []
+        offset = 0
+        for temporal, height, width in grid:
+            temporal, height, width = int(temporal), int(height), int(width)
+            step = max(1, max_patches // (height * width))
+            for start in range(0, temporal, step):
+                groups = min(step, temporal - start)
+                end = offset + groups * height * width
+                features = self._encode(
+                    pixel_values[offset:end], [(groups, height, width)], pool
+                )
+                mx.eval(features)
+                outputs.append(features)
+                offset = end
+        return mx.concatenate(outputs, axis=0)
 
 
 __all__ = [

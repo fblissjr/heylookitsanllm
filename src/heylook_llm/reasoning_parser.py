@@ -629,8 +629,9 @@ class GemmaChannelParser(_BufferedChannelParser):
     Simpler state machine than harmony: content is the default state (the
     model turn starts as visible text unless the model opens a channel), the
     channel name runs from ``<|channel>`` to the first newline, and
-    ``<channel|>`` returns to content. Unknown channel bodies route to
-    content, ``thought`` routes to thinking.
+    ``<channel|>`` returns to content. Only the leading ``thought`` block
+    (before any non-whitespace visible content) routes to thinking; unknown
+    channel bodies and any subsequent ``thought`` blocks route to content.
     """
 
     _control_tokens = _GEMMA_CONTROL_TOKENS
@@ -643,15 +644,34 @@ class GemmaChannelParser(_BufferedChannelParser):
         self._initial_thinking = initial_thinking
         self.reset()
 
+    @property
+    def in_thinking(self) -> bool:
+        return (
+            self._state == "in_body"
+            and self._allow_thought
+            and self._current_channel in _GEMMA_THINKING_CHANNELS
+        )
+
     def reset(self) -> None:
         self._buffer = ""
         self._channel_name_buf = ""
+        self._allow_thought = True
         if self._initial_thinking:
             self._state = "in_body"
             self._current_channel = "thought"
         else:
             self._state = "content"
             self._current_channel = None
+
+    def _emit_content(self, text: str) -> ParserDelta:
+        if not text.isspace():
+            self._allow_thought = False
+        return ("content", text)
+
+    def _close_channel(self) -> None:
+        if self._allow_thought and self._current_channel in _GEMMA_THINKING_CHANNELS:
+            self._allow_thought = False
+        self._current_channel = None
 
     def _drain_buffer(self, final: bool) -> list[ParserDelta]:
         out: list[ParserDelta] = []
@@ -663,7 +683,7 @@ class GemmaChannelParser(_BufferedChannelParser):
                 m = _GEMMA_CONTROL_PATTERN.search(self._buffer)
                 if m is not None:
                     if m.start() > 0:
-                        out.append(("content", self._buffer[:m.start()]))
+                        out.append(self._emit_content(self._buffer[:m.start()]))
                     token = m.group()
                     self._buffer = self._buffer[m.end():]
                     if token == "<|channel>":
@@ -674,7 +694,7 @@ class GemmaChannelParser(_BufferedChannelParser):
                 else:
                     safe_len = self._safe_prefix(final)
                     if safe_len > 0:
-                        out.append(("content", self._buffer[:safe_len]))
+                        out.append(self._emit_content(self._buffer[:safe_len]))
                         self._buffer = self._buffer[safe_len:]
                         progress = True
 
@@ -697,7 +717,7 @@ class GemmaChannelParser(_BufferedChannelParser):
                         self._channel_name_buf = ""
                     else:
                         self._state = "content"
-                        self._current_channel = None
+                        self._close_channel()
                     progress = True
                 else:
                     safe_len = self._safe_prefix(final)
@@ -715,8 +735,9 @@ class GemmaChannelParser(_BufferedChannelParser):
                     self._buffer = self._buffer[m.end():]
                     if token == "<channel|>":
                         self._state = "content"
-                        self._current_channel = None
+                        self._close_channel()
                     else:
+                        self._close_channel()
                         self._channel_name_buf = ""
                         self._state = "in_name"
                     progress = True
@@ -738,15 +759,15 @@ class GemmaChannelParser(_BufferedChannelParser):
         # inside a LEGIT header surfaces a fragment ("thou"); losing a whole
         # answer is the worse failure.
         if final and self._state == "in_name" and self._channel_name_buf:
-            out.append(("content", self._channel_name_buf))
+            out.append(self._emit_content(self._channel_name_buf))
             self._channel_name_buf = ""
 
         return out
 
     def _route_text(self, text: str) -> ParserDelta:
-        if self._current_channel in _GEMMA_THINKING_CHANNELS:
+        if self._allow_thought and self._current_channel in _GEMMA_THINKING_CHANNELS:
             return ("thinking", text)
-        return ("content", text)
+        return self._emit_content(text)
 
 
 # NOTE (2026-08-07): `resolve_enable_thinking` / `effective_thinking_flag`

@@ -243,6 +243,7 @@ def serves_vision_for_config(provider: str, config: dict) -> Optional[bool]:
 # MLX VLM families whose mlx-vlm models + processors support video inputs
 # (`pixel_values_videos` / `video_grid_thw`) on POST /v1/messages.
 MLX_VIDEO_CHAT_MODEL_TYPES: frozenset[str] = frozenset({
+    "muse_glimmer",
     "qwen4",
     "qwen4_exp",
     "qwen4_moe",
@@ -284,4 +285,13 @@ def serves_video_for_config(provider: str, config: dict) -> bool:
                 return True
         except Exception:
             pass
+    if mt.lower() == "muse_glimmer":
+        from ...modality_detect import read_model_config_json
+
+        cfg_data = read_model_config_json(d) or {}
+        vcfg = cfg_data.get("vision_config")
+        if isinstance(vcfg, dict):
+            ratio = vcfg.get("video_compression_ratio")
+            if isinstance(ratio, int) and not isinstance(ratio, bool) and ratio > 1:
+                return True
     return False

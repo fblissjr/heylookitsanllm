@@ -885,11 +885,12 @@ def thinking_replay_stability(body: Optional[str]) -> tuple[Optional[bool], str]
 # the other build tables are: test_jinja_method_table_matches_the_build pins it.
 LLAMA_JINJA_METHODS = frozenset({
     "abs", "append", "capitalize", "default", "dictsort", "endswith", "first",
-    "float", "format", "get", "indent", "int", "items", "join", "keys", "last",
-    "length", "list", "lower", "lstrip", "map", "max", "min", "pop", "reject",
-    "rejectattr", "replace", "reverse", "rsplit", "rstrip", "safe", "select",
-    "selectattr", "slice", "sort", "split", "startswith", "string", "strip",
-    "sum", "title", "tojson", "truncate", "unique", "upper", "values", "wordcount",
+    "float", "format", "get", "indent", "int", "isalnum", "items", "join", "keys",
+    "last", "length", "list", "lower", "lstrip", "map", "max", "min", "pop",
+    "reject", "rejectattr", "replace", "reverse", "rsplit", "rstrip", "safe",
+    "select", "selectattr", "slice", "sort", "split", "startswith", "string",
+    "strip", "sum", "title", "tojson", "truncate", "unique", "upper", "values",
+    "wordcount",
 })
 
 

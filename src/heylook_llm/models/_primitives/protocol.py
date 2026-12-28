@@ -307,6 +307,7 @@ def plan_grid_vision_items(
     image_spans: Sequence[tuple[int, int]] = (),
     video_spans: Sequence[tuple[int, int]] = (),
     merge_size: int = 2,
+    video_compression_ratio: int = 1,
     image_key_prefix: str = "qwen_img",
     video_key_prefix: str = "qwen_vid",
     allow_video: bool = True,
@@ -393,12 +394,15 @@ def plan_grid_vision_items(
         vid_grid_dtype = video_grid_thw.dtype
         vid_rows = [[int(x) for x in row] for row in video_grid_thw.tolist()]
         vid_patches = [t * h * w for t, h, w in vid_rows]
+        ratio = max(1, int(video_compression_ratio))
+        vid_merge = merge_sq * ratio
         if sum(vid_patches) != int(pixel_values_videos.shape[0]) or any(
-            p <= 0 or (p % merge_sq) != 0 for p in vid_patches
+            p <= 0 or (p % vid_merge) != 0 for p in vid_patches
         ):
             return None
-        vid_toks = [p // merge_sq for p in vid_patches]
+        vid_toks = [p // vid_merge for p in vid_patches]
         eff_vid_spans = video_spans if len(video_spans) == n_videos else ()
+        ratio_tag = f":r{ratio}" if ratio > 1 else ""
         cur = 0
         for idx in range(n_videos):
             t, h, w = vid_rows[idx]
@@ -408,7 +412,7 @@ def plan_grid_vision_items(
             items.append(
                 VisionCacheItem(
                     sort_pos=sort_pos,
-                    cache_key=f"{video_key_prefix}:{per_video_keys[idx]}:{t}x{h}x{w}",
+                    cache_key=f"{video_key_prefix}:{per_video_keys[idx]}:{t}x{h}x{w}{ratio_tag}",
                     expected_tokens=vid_toks[idx],
                     span=sp,
                     payload=("video", pixel_values_videos[cur : cur + p], [t, h, w], vid_grid_dtype),

@@ -1510,3 +1510,33 @@ def test_convert_qwen3_5_preserves_and_quantizes_bundled_mtp_shard(tmp_path: Pat
     )
 
 
+@pytest.mark.unit
+def test_oqe_panel_macac_refinement_matches_per_group_refinement(monkeypatch):
+    mx.random.seed(909)
+    in_dim = 512
+    w = (mx.random.normal((12, in_dim)) * 0.12).astype(mx.bfloat16)
+    x = mx.random.normal((32, in_dim)).astype(mx.float32)
+    gram = (x.T @ x) / 32.0 + mx.eye(in_dim, dtype=mx.float32) * 0.1
+    monkeypatch.setenv("HEYLOOK_OQE_METAL", "1")
+
+    wq, sc, bi = _CONV.weighted_affine_quantize_oqe(
+        w, group_size=64, bits=4, scale_dtype=mx.bfloat16
+    )
+    ref_panel = _CONV.macac_flip_refine_affine(
+        w, wq, sc, bi, gram[None], bits=4, group_size=64, panel_cols=256
+    )
+    ref_single = _CONV.macac_flip_refine_affine(
+        w, wq, sc, bi, gram[None], bits=4, group_size=64, panel_cols=64
+    )
+    assert ref_panel is not None and ref_single is not None
+    wq_p, before_p, after_p = ref_panel
+    wq_s, before_s, after_s = ref_single
+    assert after_p <= before_p
+    assert np.isclose(before_p, before_s, rtol=1e-5)
+    assert np.isclose(after_p, after_s, rtol=1e-4, atol=1e-5)
+    codes_p = np.asarray(_CONV._QOPS.unpack_affine_codes_f32(wq_p, bits=4, group_size=64, in_dim=in_dim))
+    codes_s = np.asarray(_CONV._QOPS.unpack_affine_codes_f32(wq_s, bits=4, group_size=64, in_dim=in_dim))
+    agreement = float(np.mean(codes_p == codes_s))
+    assert agreement >= 0.999, f"Panel vs single-group code agreement too low: {agreement}"
+
+

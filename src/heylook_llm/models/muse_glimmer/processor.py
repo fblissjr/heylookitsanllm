@@ -1,9 +1,10 @@
+from dataclasses import dataclass, fields
 import itertools
 import json
 import math
 import re
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import ClassVar, List, Optional, Union
 
 import numpy as np
 from PIL import Image
@@ -12,7 +13,7 @@ from transformers.image_processing_utils import ImageProcessingMixin
 from transformers.processing_utils import ProcessorMixin
 
 from .._primitives.processor import load_chat_template, to_mlx
-from .config import MuseGlimmerModelConfig as ModelConfig
+from .config import MuseGlimmerModelConfig as ModelConfig, video_pool_factor
 
 _USER_CHANNEL_RE = re.compile(r"to\s*=\s*user\s*<\|message\|>")
 _CHANNEL_END_RE = re.compile(r"<\|(?:eom|return|end)\|>")
@@ -27,6 +28,123 @@ def _extract_final_channel(text: str) -> str:
     body = _CHANNEL_END_RE.split(body, maxsplit=1)[0]
     body = _CHANNEL_MARKER_RE.sub("", body)
     return body.strip()
+
+
+def expand_media(prompts: List[str], marker: str, replacements: List[str]) -> List[str]:
+    count = sum(prompt.count(marker) for prompt in prompts)
+    if count != len(replacements):
+        raise ValueError(
+            f"The text has {count} {marker} placeholders for {len(replacements)} inputs."
+        )
+    rep_iter = iter(replacements)
+    expanded = []
+    for prompt in prompts:
+        parts = prompt.split(marker)
+        expanded.append(
+            parts[0] + "".join(next(rep_iter) + part for part in parts[1:])
+        )
+    return expanded
+
+
+def video_replacements(
+    marker: str,
+    processor: "MuseGlimmerVideoProcessor",
+    video_inputs: dict,
+    compression_ratio: int = 1,
+) -> List[str]:
+    merge = processor.merge_size**2 * compression_ratio
+    replacements = []
+    for (_, height, width), times in zip(
+        video_inputs["video_grid_thw"], video_inputs.pop("timestamps")
+    ):
+        tokens = marker * int(height * width // merge)
+        groups = [
+            processor.frame_timestamp_format.format(timestamp=t) + tokens
+            for t in times
+        ]
+        replacements.append(
+            "<|vid_start|>" + "<|vid_frame_separator|>".join(groups) + "<|vid_end|>"
+        )
+    return replacements
+
+
+def _least_distortion_fit(
+    i_nph: float,
+    i_npw: float,
+    *,
+    img_h: int,
+    img_w: int,
+    patch_h: int,
+    patch_w: int,
+    min_tokens: int,
+    max_tokens: int,
+):
+    rows = [math.floor(i_nph), math.ceil(i_nph)]
+    cols = [math.floor(i_npw), math.ceil(i_npw)]
+    candidates = [
+        (h, w)
+        for h, w in set(itertools.product(rows, cols))
+        if h > 0 and w > 0 and min_tokens <= h * w <= max_tokens
+    ]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda c: abs((c[0] * patch_h) / (c[1] * patch_w) - (img_h / img_w)),
+    )
+
+
+def _least_distance_fit(
+    i_nph: float,
+    i_npw: float,
+    *,
+    patch_h: int,
+    patch_w: int,
+    min_tokens: int,
+    max_tokens: int,
+) -> tuple[int, int]:
+    nph = np.arange(1, max_tokens + 1)
+    npw_upper = np.floor(max_tokens / nph)
+    npw_lower = np.ceil(min_tokens / nph)
+    valid = npw_upper >= npw_lower
+    if not valid.any():
+        raise ValueError(
+            f"No grid of tokens fits min_tokens={min_tokens} and max_tokens={max_tokens}."
+        )
+    npw = np.clip(i_npw, npw_lower, npw_upper)[valid]
+    nph = nph[valid]
+    l2 = ((nph - i_nph) * patch_h) ** 2 + ((npw - i_npw) * patch_w) ** 2
+    idx = int(np.argmin(l2))
+    return int(nph[idx]), int(npw[idx])
+
+
+def _find_resize_target(
+    img_h: int,
+    img_w: int,
+    *,
+    patch_h: int,
+    patch_w: int,
+    min_tokens: int,
+    max_tokens: int,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    i_nph = img_h / patch_h
+    i_npw = img_w / patch_w
+    ratio = (img_w / patch_w) / (img_h / patch_h)
+    if i_nph * i_npw > max_tokens:
+        i_nph = (max_tokens / ratio) ** 0.5
+        i_npw = i_nph * ratio
+    elif i_nph * i_npw < min_tokens:
+        i_nph = (min_tokens / ratio) ** 0.5
+        i_npw = i_nph * ratio
+    bounds = {
+        "patch_h": patch_h,
+        "patch_w": patch_w,
+        "min_tokens": min_tokens,
+        "max_tokens": max_tokens,
+    }
+    grid = _least_distortion_fit(i_nph, i_npw, img_h=img_h, img_w=img_w, **bounds)
+    nph, npw = grid or _least_distance_fit(i_nph, i_npw, **bounds)
+    return (nph * patch_h, npw * patch_w), (nph, npw)
 
 
 def smart_resize(height: int, width: int, patch_size: int, max_tokens: int):
@@ -147,6 +265,214 @@ class MuseGlimmerImageProcessor(ImageProcessingMixin):
         return self(images, **kwargs)
 
 
+@dataclass
+class MuseGlimmerVideoProcessor(ImageProcessingMixin):
+    """NumPy/PIL video preprocessor for Muse Glimmer 1.5 temporal patch groups."""
+
+    model_input_names: ClassVar[List[str]] = ["pixel_values_videos", "video_grid_thw"]
+    sample_frames_in_loader: ClassVar[bool] = True
+
+    patch_size: int = 14
+    temporal_patch_size: int = 2
+    merge_size: int = 2
+    max_video_frame_tokens: int = 256
+    num_frames: int = 600
+    fps: float = 2.0
+    video_compression_ratio: int = 1
+    frame_timestamp_format: str = "Time: {timestamp:.1f}s"
+    image_mean: tuple[float, ...] = (0.5, 0.5, 0.5)
+    image_std: tuple[float, ...] = (0.5, 0.5, 0.5)
+
+    def __post_init__(self) -> None:
+        if (
+            min(
+                self.patch_size,
+                self.temporal_patch_size,
+                self.merge_size,
+                self.max_video_frame_tokens,
+                self.num_frames,
+            )
+            <= 0
+        ):
+            raise ValueError(
+                "Video patch sizes and token/frame limits must be positive."
+            )
+        if not np.isfinite(self.fps) or self.fps <= 0:
+            raise ValueError("Video fps must be positive and finite.")
+        video_pool_factor(self.video_compression_ratio)
+
+    def video_sampling_defaults(self) -> dict:
+        return {
+            "fps": self.fps,
+            "min_frames": 1,
+            "max_frames": self.num_frames,
+            "frame_factor": 1,
+        }
+
+    def sample_frames(self, metadata, fps=None, max_frames=None) -> np.ndarray:
+        source_fps = metadata.fps if metadata.fps is not None else 24.0
+        rate = self.fps if fps is None else fps
+        limit = self.num_frames if max_frames is None else max_frames
+        total = metadata.total_num_frames
+        if (
+            total <= 0
+            or limit <= 0
+            or not np.isfinite(rate)
+            or rate <= 0
+            or not np.isfinite(source_fps)
+            or source_fps <= 0
+        ):
+            raise ValueError(
+                "Video sampling requires positive frame counts and finite positive fps."
+            )
+        count = min(int(total * rate / source_fps), limit, total)
+        count = max(
+            min(self.temporal_patch_size, limit, total),
+            count // self.temporal_patch_size * self.temporal_patch_size,
+        )
+        return np.linspace(0, total - 1, int(count)).astype(np.int64)
+
+    @staticmethod
+    def _clips(videos):
+        if isinstance(videos, np.ndarray):
+            return list(videos) if videos.ndim == 5 else [videos]
+        videos = list(videos) if not isinstance(videos, (str, bytes)) else [videos]
+        if videos and (
+            isinstance(videos[0], Image.Image) or getattr(videos[0], "ndim", None) == 3
+        ):
+            return [videos]
+        return videos
+
+    @staticmethod
+    def _frames(video):
+        if isinstance(video, (str, bytes, Path)):
+            raise TypeError("Use prepare_inputs() to decode video paths.")
+        frames = []
+        for frame in video:
+            if isinstance(frame, Image.Image):
+                frame = np.asarray(frame.convert("RGB"))
+            else:
+                frame = np.asarray(frame)
+                if frame.ndim == 3 and frame.shape[0] == 3:
+                    frame = frame.transpose(1, 2, 0)
+            if frame.ndim != 3 or frame.shape[-1] != 3 or frame.dtype != np.uint8:
+                raise ValueError("Video frames must be uint8 RGB arrays or PIL images.")
+            frames.append(frame)
+        if not frames or any(frame.shape != frames[0].shape for frame in frames):
+            raise ValueError("A video must contain nonempty frames of one size.")
+        return frames
+
+    @staticmethod
+    def _timestamps(count: int, metadata, fps):
+        if isinstance(metadata, dict):
+            explicit = metadata.get("timestamps")
+            indices = metadata.get("frames_indices", list(range(count)))
+            source_fps = metadata.get("fps")
+        else:
+            indices = getattr(metadata, "frames_indices", None)
+            explicit = (
+                getattr(metadata, "timestamps", None)
+                if metadata is not None and indices is None
+                else None
+            )
+            if indices is None:
+                indices = list(range(count))
+            source_fps = getattr(metadata, "fps", None)
+        if explicit is not None:
+            timestamps = np.asarray(explicit, dtype=np.float64)
+        else:
+            rate = source_fps if source_fps is not None else fps
+            if rate is None or not np.isfinite(rate) or rate <= 0:
+                raise ValueError("Video fps must be positive and finite.")
+            timestamps = np.asarray(indices, dtype=np.float64) / rate
+        if timestamps.shape != (count,):
+            raise ValueError("Video frame indices must match the decoded frame count.")
+        if (
+            not np.all(np.isfinite(timestamps))
+            or np.any(timestamps < 0)
+            or np.any(np.diff(timestamps) < 0)
+        ):
+            raise ValueError(
+                "Video timestamps must be finite, nonnegative, and ordered."
+            )
+        return timestamps
+
+    def _preprocess(self, frames):
+        pool_factor = video_pool_factor(self.video_compression_ratio)
+        height, width = frames[0].shape[:2]
+        side = self.patch_size * self.merge_size * pool_factor
+        (height, width), _ = _find_resize_target(
+            height,
+            width,
+            patch_h=side,
+            patch_w=side,
+            min_tokens=1,
+            max_tokens=self.max_video_frame_tokens,
+        )
+        pixels = (
+            np.stack(
+                [
+                    np.asarray(
+                        Image.fromarray(frame).resize(
+                            (width, height), Image.Resampling.LANCZOS
+                        ),
+                        dtype=np.float32,
+                    )
+                    for frame in frames
+                ]
+            )
+            / 255.0
+        )
+        pixels = (pixels - np.asarray(self.image_mean, dtype=np.float32)) / np.asarray(
+            self.image_std, dtype=np.float32
+        )
+        pixels = pixels.transpose(0, 3, 1, 2)
+        temporal, patch = self.temporal_patch_size, self.patch_size
+        if padding := -len(pixels) % temporal:
+            pixels = np.concatenate([pixels, np.repeat(pixels[-1:], padding, axis=0)])
+        grid_t = len(pixels) // temporal
+        grid_h = height // patch
+        grid_w = width // patch
+        pixels = pixels.reshape(grid_t, temporal, 3, grid_h, patch, grid_w, patch)
+        pixels = pixels.transpose(0, 3, 5, 1, 2, 4, 6)
+        return pixels.reshape(grid_t * grid_h * grid_w, temporal * 3 * patch**2), [
+            grid_t,
+            grid_h,
+            grid_w,
+        ]
+
+    def __call__(self, videos, video_metadata=None, fps=None):
+        clips = self._clips(videos)
+        if not clips:
+            raise ValueError("Video input contains no clips.")
+        metadata = [None] * len(clips) if video_metadata is None else video_metadata
+        rates = (
+            fps
+            if isinstance(fps, (list, tuple))
+            else [fps if fps is not None else self.fps] * len(clips)
+        )
+        if len(metadata) != len(clips) or len(rates) != len(clips):
+            raise ValueError("Expected one metadata entry and fps value per video.")
+        pixels, grids, timestamps = [], [], []
+        for clip, meta, rate in zip(clips, metadata, rates):
+            frames = self._frames(clip)
+            times = self._timestamps(len(frames), meta, rate)
+            patches, grid = self._preprocess(frames)
+            pixels.append(patches)
+            grids.append(grid)
+            timestamps.append(times[:: self.temporal_patch_size].tolist())
+        return {
+            "pixel_values_videos": np.concatenate(pixels),
+            "video_grid_thw": np.asarray(grids, dtype=np.int64),
+            "timestamps": timestamps,
+        }
+
+    def to_dict(self):
+        data = super().to_dict()
+        data.pop("image_processor_type", None)
+        return data
+
+
 class MuseGlimmerProcessor(ProcessorMixin):
     attributes = ["image_processor", "tokenizer"]
     valid_kwargs = ["chat_template"]
@@ -169,6 +495,8 @@ class MuseGlimmerProcessor(ProcessorMixin):
         self.image_end_token = "<|image_end|>"
         self.video_token = "<|video|>"
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
+        self.video_token_id = tokenizer.convert_tokens_to_ids(self.video_token)
+        self.video_processor = kwargs.pop("video_processor", None)
         super().__init__(
             image_processor, tokenizer, chat_template=chat_template, **kwargs
         )
@@ -180,43 +508,47 @@ class MuseGlimmerProcessor(ProcessorMixin):
         text: Optional[Union[str, List[str]]] = None,
         add_special_tokens: bool = False,
         max_image_tokens: Optional[int] = None,
+        videos=None,
+        video_metadata=None,
+        fps=None,
         **kwargs,
     ):
-        image_inputs = {}
+        text_list = list(text) if isinstance(text, list) else [text]
+        media: dict = {}
         if images is not None:
-            image_inputs = self.image_processor(
-                images=images, max_image_tokens=max_image_tokens
+            media.update(
+                self.image_processor(images=images, max_image_tokens=max_image_tokens)
             )
-
-        if not isinstance(text, list):
-            text = [text]
-        text = list(text)
-        if images is not None:
-            grids = image_inputs["image_grid_thw"]
-            merge_length = self.image_processor.merge_size**2
-            image_idx = 0
-            for prompt_idx, prompt in enumerate(text):
-                while self.image_token in prompt:
-                    count = int(np.prod(grids[image_idx]) // merge_length)
-                    replacement = (
-                        self.image_start_token
-                        + "<|image_placeholder|>" * count
-                        + self.image_end_token
-                    )
-                    text[prompt_idx] = text[prompt_idx].replace(
-                        self.image_token, replacement, 1
-                    )
-                    prompt = text[prompt_idx]
-                    image_idx += 1
-                text[prompt_idx] = text[prompt_idx].replace(
-                    "<|image_placeholder|>", self.image_token
-                )
+            merge = self.image_processor.merge_size**2
+            text_list = expand_media(
+                text_list,
+                self.image_token,
+                [
+                    self.image_start_token
+                    + self.image_token * int(np.prod(grid) // merge)
+                    + self.image_end_token
+                    for grid in media["image_grid_thw"]
+                ],
+            )
+        if videos is not None:
+            if self.video_processor is None:
+                raise ValueError("This Muse Glimmer checkpoint has no video processor.")
+            media.update(
+                self.video_processor(videos, video_metadata=video_metadata, fps=fps)
+            )
+            replacements = video_replacements(
+                self.video_token,
+                self.video_processor,
+                media,
+                self.video_processor.video_compression_ratio,
+            )
+            text_list = expand_media(text_list, self.video_token, replacements)
 
         return_tensors = kwargs.pop("return_tensors", None)
         text_inputs = self.tokenizer(
-            text, add_special_tokens=add_special_tokens, **kwargs
+            text_list, add_special_tokens=add_special_tokens, **kwargs
         )
-        data = to_mlx({**text_inputs, **image_inputs})
+        data = to_mlx({**text_inputs, **media})
         return BatchFeature(data=data, tensor_type=return_tensors)
 
     def batch_decode(self, *args, **kwargs):
@@ -238,6 +570,8 @@ class MuseGlimmerProcessor(ProcessorMixin):
         output = super().to_dict()
         # The model config is not part of the processor config.
         output.pop("config", None)
+        if self.video_processor is not None:
+            output["video_processor"] = self.video_processor.to_dict()
         return output
 
     @property
@@ -246,6 +580,11 @@ class MuseGlimmerProcessor(ProcessorMixin):
             dict.fromkeys(
                 self.tokenizer.model_input_names
                 + self.image_processor.model_input_names
+                + (
+                    self.video_processor.model_input_names
+                    if self.video_processor is not None
+                    else []
+                )
             )
         )
 
@@ -283,8 +622,36 @@ class MuseGlimmerProcessor(ProcessorMixin):
             image_std=image_config.get("image_std", [0.5, 0.5, 0.5]),
             rescale_factor=image_config.get("rescale_factor", 1 / 255.0),
         )
+        vision = model_config.vision_config
+        video_config = processor_config.get("video_processor") or {}
+        video_processor = None
+        if video_config or vision.video_compression_ratio > 1:
+            video_args = {
+                f.name: video_config[f.name]
+                for f in fields(MuseGlimmerVideoProcessor)
+                if f.name in video_config
+            }
+            if "image_mean" in video_args and isinstance(video_args["image_mean"], list):
+                video_args["image_mean"] = tuple(video_args["image_mean"])
+            if "image_std" in video_args and isinstance(video_args["image_std"], list):
+                video_args["image_std"] = tuple(video_args["image_std"])
+            ratio = video_args.get(
+                "video_compression_ratio", vision.video_compression_ratio
+            )
+            if ratio != vision.video_compression_ratio:
+                raise ValueError(
+                    "Processor and model video_compression_ratio must match."
+                )
+            video_args.update(
+                patch_size=vision.patch_size,
+                temporal_patch_size=vision.patch_temporal,
+                merge_size=vision.merge_size,
+                video_compression_ratio=ratio,
+            )
+            video_processor = MuseGlimmerVideoProcessor(**video_args)
         return cls(
             image_processor=image_processor,
+            video_processor=video_processor,
             tokenizer=tokenizer,
             chat_template=getattr(tokenizer, "chat_template", None),
             config=model_config,

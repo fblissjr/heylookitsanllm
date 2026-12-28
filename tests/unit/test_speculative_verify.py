@@ -481,3 +481,74 @@ def test_mtp_walk_applies_penalties_per_position_greedy_and_stochastic():
         base_position=0,
     )
     assert (acc_s, toks_s) == (2, [2, 3, 4])
+
+
+@pytest.mark.unit
+def test_nan_draft_probabilities_always_reject_and_resample_from_target():
+    mx = pytest.importorskip("mlx.core")
+    from heylook_llm.providers.common import samplers, speculative_verify
+    from heylook_llm.providers.common.samplers import (
+        SparseDraftProbs,
+        block_verify_dense,
+        block_verify_sparse,
+        leviathan_verify_sparse,
+    )
+
+    nan = float("nan")
+    # Target distribution puts 100% support on tokens {2, 3}, 0% on tokens {0, 1}.
+    p_probs = mx.array(
+        [
+            [0.0, 0.0, 0.75, 0.25],
+            [0.0, 0.0, 0.25, 0.75],
+            [0.0, 0.0, 0.50, 0.50],
+        ],
+        dtype=mx.float32,
+    )
+    p_idx = mx.broadcast_to(mx.arange(4, dtype=mx.int32)[None, :], (3, 4))
+    proposals = mx.array([2, 3], dtype=mx.int32)
+
+    # Case A: NaN directly on proposed draft token -> must reject at pos 0 and draw in {2, 3}.
+    # Case B: NaN on a non-proposed column of row 0 -> distribution-level reject & target fallback.
+    for q_bad in (
+        mx.array([[nan, 0.0, nan, 0.0], [0.0, 0.0, 0.25, 0.75]], dtype=mx.float32),
+        mx.array([[nan, 0.0, 0.75, 0.25], [0.0, 0.0, 0.25, 0.75]], dtype=mx.float32),
+    ):
+        q_sp = SparseDraftProbs(p_idx[:2], q_bad, 4)
+        for fn in (
+            lambda: block_verify_dense(proposals, p_probs, q_bad),
+            lambda: block_verify_sparse(proposals, p_idx, p_probs, q_sp),
+            lambda: leviathan_verify_sparse(proposals, p_idx, p_probs, q_sp),
+        ):
+            acc, bonus = fn()
+            mx.eval(acc, bonus)
+            assert int(acc.item()) == 0
+            assert int(bonus.item()) in (2, 3)
+
+        # Full verify_speculative_round dense & sparse paths (block_verify False & True).
+        logits_2d = mx.array(
+            [
+                [-1e9, -1e9, 1.0986, 0.0],
+                [-1e9, -1e9, 0.0, 1.0986],
+                [-1e9, -1e9, 0.0, 0.0],
+            ],
+            dtype=mx.float32,
+        )
+        st_sampler, _ = samplers.build({"temperature": 1.0, "seed": 123})
+        for use_bv in (False, True):
+            for q_arg in (q_bad, q_sp):
+                acc_r, toks_r = speculative_verify.verify_speculative_round(
+                    logits_2d,
+                    proposals[None, :],
+                    q_arg,
+                    sampler=st_sampler,
+                    proxy_sampler=st_sampler,
+                    greedy=False,
+                    penalty_processors=[],
+                    gen_history=[],
+                    positioned=False,
+                    use_block_verify=use_bv,
+                    budget=4,
+                    base_position=0,
+                )
+                assert acc_r == 0
+                assert len(toks_r) == 1 and toks_r[0] in (2, 3)

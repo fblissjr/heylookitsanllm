@@ -64,6 +64,7 @@ _OQE_REFINE_SHRINK = 3.0
 _OQE_REFINE_SWEEPS = 4
 _OQE_REFINE_PASSES = 2
 _OQE_REFINE_CHUNK_ELEMS = 1 << 25
+_OQE_REFINE_PANEL_COLS = 1024
 
 # Deterministic diverse offline calibration corpus (chat, code, JSON tools,
 # reasoning, multilingual). Zero network download required.
@@ -1321,6 +1322,7 @@ def macac_flip_refine_affine(
     shrink: float = _OQE_REFINE_SHRINK,
     sweeps: int = _OQE_REFINE_SWEEPS,
     passes: int = _OQE_REFINE_PASSES,
+    panel_cols: int = _OQE_REFINE_PANEL_COLS,
 ) -> Optional[tuple[mx.array, float, float]]:
     """MACaQ Flip-Refinement (arXiv:2611.10649) over affine integer codes.
 
@@ -1374,13 +1376,20 @@ def macac_flip_refine_affine(
             if use_metal:
                 kernel = _code_refine_metal_kernel()
                 blocks: list[mx.array] = []
+                eff_panel = max(group_size, int(panel_cols))
+                p0 = 0
+                deltas: list[mx.array] = []
                 for g in range(in_dim // group_size):
                     c0, c1 = g * group_size, (g + 1) * group_size
+                    r_group = r[..., c0:c1]
+                    if deltas:
+                        panel = mx.concatenate(deltas, axis=-1)
+                        r_group = r_group + panel @ hessian[:, p0:c0, c0:c1]
                     new_c, delta = kernel(
                         inputs=[
                             mx.contiguous(c_blk[..., c0:c1].reshape(n_exp * rows, group_size)),
                             mx.contiguous(s_blk[..., g].reshape(n_exp * rows)),
-                            mx.contiguous(r[..., c0:c1].reshape(n_exp * rows, group_size)),
+                            mx.contiguous(r_group.reshape(n_exp * rows, group_size)),
                             mx.contiguous(hessian[:, c0:c1, c0:c1]),
                         ],
                         template=[
@@ -1395,10 +1404,12 @@ def macac_flip_refine_affine(
                         output_shapes=[(n_exp * rows, group_size)] * 2,
                         output_dtypes=[mx.float32, mx.float32],
                     )
-                    r = r + delta.reshape(n_exp, rows, group_size) @ hessian[:, c0:c1, :]
+                    deltas.append(delta.reshape(n_exp, rows, group_size))
                     blocks.append(new_c.reshape(n_exp, rows, group_size))
-                    if g % 8 == 7:
+                    if (c1 - p0) >= eff_panel or c1 == in_dim:
+                        r = r + mx.concatenate(deltas, axis=-1) @ hessian[:, p0:c1, :]
                         mx.eval(r, blocks)
+                        p0, deltas = c1, []
                 c_blk = mx.concatenate(blocks, axis=-1)
             else:
                 # Exact pure-numpy CPU fallback for headless/non-Metal runs.

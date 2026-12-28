@@ -167,16 +167,19 @@ def leviathan_verify_sparse(
     q_val = q_sparse.probs
     k_width = int(q_idx.shape[1])
 
+    q_row_bad = mx.any(mx.isnan(q_val), axis=-1)
+    q_clean = mx.where(mx.isnan(q_val), 0.0, q_val)
     p_sel = mx.sum(mx.where(p_idx[:n_draft] == d1[:, None], p_val[:n_draft], 0.0), axis=-1)
-    q_sel = mx.sum(mx.where(q_idx == d1[:, None], q_val, 0.0), axis=-1)
+    q_sel = mx.sum(mx.where(q_idx == d1[:, None], q_clean, 0.0), axis=-1)
     u = _sample_uniform((n_draft,), rng)
-    rej = (u * q_sel) >= p_sel
+    rej = (~((u * q_sel) < p_sel)) | q_row_bad | mx.isnan(p_sel)
     acc_idx = mx.argmax(mx.concatenate([rej, mx.array([True])]).astype(mx.int32))
 
     p_row_idx = p_idx[acc_idx]
     p_row_val = p_val[acc_idx]
     q_idx_pad = mx.concatenate([q_idx, mx.zeros((1, k_width), dtype=q_idx.dtype)], axis=0)
-    q_val_pad = mx.concatenate([q_val, mx.zeros((1, k_width), dtype=q_val.dtype)], axis=0)
+    q_val_pad = mx.concatenate([q_clean, mx.zeros((1, k_width), dtype=q_val.dtype)], axis=0)
+    q_bad_pad = mx.concatenate([q_row_bad, mx.array([False])], axis=0)
     q_row_idx = q_idx_pad[acc_idx]
     q_row_val = q_val_pad[acc_idx]
 
@@ -185,16 +188,25 @@ def leviathan_verify_sparse(
         axis=-1,
     )
     res = mx.maximum(p_row_val - q_at_p, 0.0)
-    chosen = mx.where(mx.sum(res) > 1e-12, res, p_row_val)
+    chosen = mx.where((~q_bad_pad[acc_idx]) & (mx.sum(res) > 1e-12), res, p_row_val)
     local_bonus = _sample_categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf), rng)
     bonus_tok = p_row_idx[local_bonus]
     return acc_idx, bonus_tok
 
 
-def _block_prefix_ratios(p_sel: mx.array, q_sel: mx.array, n_draft: int) -> mx.array:
+def _block_prefix_ratios(
+    p_sel: mx.array,
+    q_sel: mx.array,
+    n_draft: int,
+    valid_rows: mx.array | None = None,
+) -> mx.array:
     """Cumulative prefix ratios r_i = min(1, r_{i-1} * p_i / q_i) for Sun et al. block verify."""
-    valid_q = (q_sel > 0.0) & (q_sel <= 1.0)
-    ratios = mx.where(valid_q, p_sel / mx.maximum(q_sel, 1e-30), 0.0)
+    valid_q = (~mx.isnan(p_sel)) & (~mx.isnan(q_sel)) & (q_sel > 0.0) & (q_sel <= 1.0)
+    if valid_rows is not None:
+        valid_q = valid_q & valid_rows
+    safe_p = mx.where(valid_q, p_sel, 0.0)
+    safe_q = mx.where(valid_q, q_sel, 1.0)
+    ratios = mx.where(valid_q, safe_p / mx.maximum(safe_q, 1e-30), 0.0)
     r_list = []
     r_cur = mx.array(1.0, dtype=mx.float32)
     for i in range(n_draft):
@@ -231,13 +243,15 @@ def block_verify_dense(
     """
     n_draft = int(proposals_1d.shape[0])
     d1 = proposals_1d.astype(mx.int32)
+    q_row_bad = mx.any(mx.isnan(q_probs), axis=-1)
+    q_clean = mx.where(mx.isnan(q_probs), 0.0, q_probs)
     p_sel = mx.take_along_axis(p_probs[:n_draft], d1[:, None], axis=-1).squeeze(-1)
-    q_sel = mx.take_along_axis(q_probs, d1[:, None], axis=-1).squeeze(-1)
-    r_vec = _block_prefix_ratios(p_sel, q_sel, n_draft)
+    q_sel = mx.take_along_axis(q_clean, d1[:, None], axis=-1).squeeze(-1)
+    r_vec = _block_prefix_ratios(p_sel, q_sel, n_draft, valid_rows=~q_row_bad)
 
     if n_draft > 1:
         res_mass = mx.sum(
-            mx.maximum(r_vec[:-1, None] * p_probs[1:n_draft] - q_probs[1:n_draft], 0.0),
+            mx.maximum(r_vec[:-1, None] * p_probs[1:n_draft] - q_clean[1:n_draft], 0.0),
             axis=-1,
         )
     else:
@@ -253,13 +267,14 @@ def block_verify_dense(
         axis=0,
     )
     q_padded = mx.concatenate(
-        [q_probs, mx.zeros((1, int(p_probs.shape[1])), dtype=p_probs.dtype)],
+        [q_clean, mx.zeros((1, int(p_probs.shape[1])), dtype=p_probs.dtype)],
         axis=0,
     )
+    q_bad_pad = mx.concatenate([q_row_bad, mx.array([False])], axis=0)
     p_row = p_probs[acc_idx]
     q_row = q_padded[acc_idx]
     res = mx.maximum(scale_table[acc_idx] * p_row - q_row, 0.0)
-    chosen = mx.where(mx.sum(res) > 1e-12, res, p_row)
+    chosen = mx.where((~q_bad_pad[acc_idx]) & (mx.sum(res) > 1e-12), res, p_row)
     bonus_tok = _sample_categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf), rng)
     return acc_idx, bonus_tok
 
@@ -282,16 +297,18 @@ def block_verify_sparse(
     q_idx = q_sparse.indices.astype(p_idx.dtype)
     q_val = q_sparse.probs
     k_width = int(q_idx.shape[1])
+    q_row_bad = mx.any(mx.isnan(q_val), axis=-1)
+    q_clean = mx.where(mx.isnan(q_val), 0.0, q_val)
 
     p_sel = mx.sum(mx.where(p_idx[:n_draft] == d1[:, None], p_val[:n_draft], 0.0), axis=-1)
-    q_sel = mx.sum(mx.where(q_idx == d1[:, None], q_val, 0.0), axis=-1)
-    r_vec = _block_prefix_ratios(p_sel, q_sel, n_draft)
+    q_sel = mx.sum(mx.where(q_idx == d1[:, None], q_clean, 0.0), axis=-1)
+    r_vec = _block_prefix_ratios(p_sel, q_sel, n_draft, valid_rows=~q_row_bad)
 
     if n_draft > 1:
         q_at_p_mid = mx.sum(
             mx.where(
                 p_idx[1:n_draft, :, None] == q_idx[1:n_draft, None, :],
-                q_val[1:n_draft, None, :],
+                q_clean[1:n_draft, None, :],
                 0.0,
             ),
             axis=-1,
@@ -315,7 +332,8 @@ def block_verify_sparse(
     p_row_idx = p_idx[acc_idx]
     p_row_val = p_val[acc_idx]
     q_idx_pad = mx.concatenate([q_idx, mx.zeros((1, k_width), dtype=q_idx.dtype)], axis=0)
-    q_val_pad = mx.concatenate([q_val, mx.zeros((1, k_width), dtype=q_val.dtype)], axis=0)
+    q_val_pad = mx.concatenate([q_clean, mx.zeros((1, k_width), dtype=q_val.dtype)], axis=0)
+    q_bad_pad = mx.concatenate([q_row_bad, mx.array([False])], axis=0)
     q_row_idx = q_idx_pad[acc_idx]
     q_row_val = q_val_pad[acc_idx]
 
@@ -324,7 +342,7 @@ def block_verify_sparse(
         axis=-1,
     )
     res = mx.maximum(scale_table[acc_idx] * p_row_val - q_at_p, 0.0)
-    chosen = mx.where(mx.sum(res) > 1e-12, res, p_row_val)
+    chosen = mx.where((~q_bad_pad[acc_idx]) & (mx.sum(res) > 1e-12), res, p_row_val)
     local_bonus = _sample_categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf), rng)
     bonus_tok = p_row_idx[local_bonus]
     return acc_idx, bonus_tok

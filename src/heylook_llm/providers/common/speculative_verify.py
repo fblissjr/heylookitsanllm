@@ -326,32 +326,39 @@ def verify_speculative_round(
             if use_block_verify:
                 return block_verify_dense(proposals[0], p_probs, q_dense, rng=rng)
             draft_1d = proposals[0].astype(mx.int32)
+            q_row_bad = (
+                mx.any(mx.isnan(q_probs.probs), axis=-1)
+                if isinstance(q_probs, SparseDraftProbs)
+                else mx.any(mx.isnan(q_dense), axis=-1)
+            )
+            q_clean = mx.where(mx.isnan(q_dense), 0.0, q_dense)
             p_sel = mx.take_along_axis(
                 p_probs[:n_draft], draft_1d[:, None], axis=-1
             ).squeeze(-1)
             q_sel = mx.take_along_axis(
-                q_dense, draft_1d[:, None], axis=-1
+                q_clean, draft_1d[:, None], axis=-1
             ).squeeze(-1)
             u = (
                 mx.random.uniform(shape=(n_draft,), key=rng.next_key())
                 if rng is not None
                 else mx.random.uniform(shape=(n_draft,))
             )
-            rej = (u * q_sel) >= p_sel
+            rej = (~((u * q_sel) < p_sel)) | q_row_bad | mx.isnan(p_sel)
             rej_padded = mx.concatenate([rej, mx.array([True])])
             acc_i = mx.argmax(rej_padded.astype(mx.int32))
             q_padded = mx.concatenate(
                 [
-                    q_dense,
+                    q_clean,
                     mx.zeros((1, p_probs.shape[1]), dtype=p_probs.dtype),
                 ],
                 axis=0,
             )
+            q_bad_pad = mx.concatenate([q_row_bad, mx.array([False])], axis=0)
             p_row = p_probs[acc_i]
             q_row = q_padded[acc_i]
             res = mx.maximum(p_row - q_row, 0.0)
             res_sum = mx.sum(res)
-            chosen = mx.where(res_sum > 1e-12, res, p_row)
+            chosen = mx.where((~q_bad_pad[acc_i]) & (res_sum > 1e-12), res, p_row)
             log_dist = mx.where(chosen > 0, mx.log(chosen), -mx.inf)
             b_tok = (
                 mx.random.categorical(log_dist, key=rng.next_key())

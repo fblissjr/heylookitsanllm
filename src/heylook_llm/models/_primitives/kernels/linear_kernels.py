@@ -13,7 +13,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ..capabilities import apple_gpu_generation, env_enabled, qmv_mma_min_rows
+from ..capabilities import (
+    apple_gpu_generation,
+    env_enabled,
+    mlx_has_bm64_affine_qmm_t,
+    qmv_mma_min_rows,
+)
 
 MIN_QMV_OUT_ROWS = 32768
 MIN_VERIFY_T = 2
@@ -22,16 +27,20 @@ ENV_VERIFY_PAD4 = "HEYLOOK_VERIFY_PAD4"
 
 # Dense prefill: an affine-quantized projection over at least this many rows
 # dequantizes its weight and runs MLX's dense GEMM instead of
-# ``quantized_matmul``. On M1/M2-class GPUs the dense GEMM outruns ``qmm`` on
-# wide projections from about this row count, while a weight's one-off
-# dequantize stays small next to a prefill chunk. omlx measured the same route
-# slower than ``qmm`` on an M3-class GPU (coderef/omlx commit 6d4b7d53), so it is
-# limited to the generations where it was measured to win. Both paths
-# accumulate in fp32 over the same dequantized values, so they agree to bf16
-# rounding (bit-identical on the gemma-4 31B prefill shapes; a different GEMM
-# tiling can move the last bit elsewhere). Decode and speculative verify rows
-# never reach it. Measurement record: ``internal/log/log_2026-12-20.md``.
-DENSE_PREFILL_MIN_ROWS = 512
+# ``quantized_matmul``. On M1/M2-class GPUs without ``mlx#5249`` (32-row
+# ``affine_qmm_t``), dense GEMM outruns ``qmm`` from ~512 rows; once
+# ``mlx.metallib`` includes ``mlx#5249``'s 64-row ``_bm_64_bn_32`` kernel,
+# ``affine_qmm_t`` wins across full Gemma 4 / Qwen 4 layers up to ``M < 2048``
+# while avoiding temporary BF16 weight allocations, crossing over at 2048 rows.
+# omlx measured the dense route slower than ``qmm`` on M3-class GPUs
+# (coderef/omlx commit 6d4b7d53), so it remains limited to M1/M2.
+DENSE_PREFILL_MIN_ROWS_LEGACY = 512
+DENSE_PREFILL_MIN_ROWS_BM64 = 2048
+DENSE_PREFILL_MIN_ROWS = (
+    DENSE_PREFILL_MIN_ROWS_BM64
+    if mlx_has_bm64_affine_qmm_t()
+    else DENSE_PREFILL_MIN_ROWS_LEGACY
+)
 DENSE_PREFILL_MIN_OUT_ROWS = 256
 DENSE_PREFILL_MAX_OUT_ROWS = 131072
 DENSE_PREFILL_GPU_GENERATIONS = frozenset({13, 14})

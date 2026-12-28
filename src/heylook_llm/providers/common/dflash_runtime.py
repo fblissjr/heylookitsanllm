@@ -419,11 +419,25 @@ def _dflash_draft_hidden(
     draft_cache: list[Any],
     *,
     use_conv_kernel: Optional[bool] = None,
+    skip_anchor_norm: bool = False,
 ) -> mx.array:
     """Run one DFlash / DFlash2 block forward using already-ingested context KV."""
     native_forward = getattr(draft, "draft_block_hidden", None)
     if callable(native_forward):
-        return native_forward(inputs, draft_cache, use_conv_kernel=use_conv_kernel)
+        code = getattr(native_forward, "__code__", None)
+        if (
+            skip_anchor_norm
+            and code is not None
+            and "skip_anchor_norm" in code.co_varnames
+        ):
+            return native_forward(
+                inputs,
+                draft_cache,
+                use_conv_kernel=use_conv_kernel,
+                skip_anchor_norm=True,
+            )
+        out = native_forward(inputs, draft_cache, use_conv_kernel=use_conv_kernel)
+        return out[:, 1:] if skip_anchor_norm else out
     conv_fast = (
         _env_enabled("HEYLOOK_DFLASH_CONV_KERNEL", default=True)
         if use_conv_kernel is None
@@ -466,7 +480,12 @@ def _dflash_draft_hidden(
         else:
             h = h + _dflash_layer_attend(layer, layer.input_layernorm(h), draft.rope, c)
             h = h + layer.mlp(layer.post_attention_layernorm(h))
+    if skip_anchor_norm:
+        h = h[:, 1:]
     return draft.norm(h)
+
+
+_dflash_draft_hidden._supports_skip_anchor_norm = True  # type: ignore[attr-defined]
 
 
 def _select_dflash2_proposals(
@@ -595,14 +614,26 @@ class DFlashSession:
             dtype=self.dtype,
         )
         inputs = mx.concatenate([anchor[:, None], masks], axis=1)
-        draft_hidden = _dflash_draft_hidden(
-            self.draft,
-            inputs,
-            self.draft_cache,
-            use_conv_kernel=self._use_conv_kernel,
-        )
-        if not sample_from_anchor:
-            draft_hidden = draft_hidden[:, 1:]
+        skip_anchor = not sample_from_anchor
+        if skip_anchor and getattr(
+            _dflash_draft_hidden, "_supports_skip_anchor_norm", False
+        ):
+            draft_hidden = _dflash_draft_hidden(
+                self.draft,
+                inputs,
+                self.draft_cache,
+                use_conv_kernel=self._use_conv_kernel,
+                skip_anchor_norm=True,
+            )
+        else:
+            draft_hidden = _dflash_draft_hidden(
+                self.draft,
+                inputs,
+                self.draft_cache,
+                use_conv_kernel=self._use_conv_kernel,
+            )
+            if skip_anchor:
+                draft_hidden = draft_hidden[:, 1:]
 
         if markov_head is not None:
             base_logits = self.draft._logits(draft_hidden)

@@ -820,6 +820,7 @@ class DFlashDraftModel(nn.Module):
         draft_cache: list[Any],
         *,
         use_conv_kernel: Optional[bool] = None,
+        skip_anchor_norm: bool = False,
     ) -> mx.array:
         conv_fast = (
             dflash_conv_kernel_enabled()
@@ -831,6 +832,8 @@ class DFlashDraftModel(nn.Module):
             h = layer.forward_cached_block(
                 h, self.rope, c, use_conv_kernel=conv_fast
             )
+        if skip_anchor_norm:
+            h = h[:, 1:]
         return self.norm(h)
 
     def reset(self, target_model: Any) -> list[Any]:
@@ -875,7 +878,12 @@ class DFlashDraftModel(nn.Module):
         return logits
 
     def _hidden(
-        self, inputs: mx.array, target_hidden: mx.array, cache: list[Any]
+        self,
+        inputs: mx.array,
+        target_hidden: mx.array,
+        cache: list[Any],
+        *,
+        skip_anchor_norm: bool = False,
     ) -> mx.array:
         h = self._embed_input_tokens(inputs)
         h_ctx = self.hidden_norm(self.fc(target_hidden))
@@ -883,6 +891,8 @@ class DFlashDraftModel(nn.Module):
         for idx, (layer, c) in enumerate(zip(self.layers, cache)):
             layer_ctx = None if projected_context is None else projected_context[idx]
             h = layer(h, h_ctx, self.rope, c, layer_ctx)
+        if skip_anchor_norm:
+            h = h[:, 1:]
         return self.norm(h)
 
     def __call__(
@@ -906,8 +916,8 @@ class DFlashDraftModel(nn.Module):
             b = last_bonus.shape[0]
             masks = mx.full((b, block_size - 1), mask_id, dtype=token_dtype)
             block = mx.concatenate([last_bonus[:, None].astype(token_dtype), masks], axis=1)
-        draft_hidden = self._hidden(block, hidden, cache)
-        return sampler(self._logits(draft_hidden[:, 1:]))
+        draft_hidden = self._hidden(block, hidden, cache, skip_anchor_norm=True)
+        return sampler(self._logits(draft_hidden))
 
 
 def _grouped_dynamic_convolve(
@@ -1115,7 +1125,9 @@ class DFlash2DraftModel(DFlashDraftModel):
             dtype=token_dtype,
         )
         draft_inputs = mx.concatenate([anchor[:, None], masks], axis=1)
-        draft_hidden = self._hidden(draft_inputs, hidden, cache)[:, 1:]
+        draft_hidden = self._hidden(
+            draft_inputs, hidden, cache, skip_anchor_norm=True
+        )
         return self.candidate_selector.select(
             draft_hidden, self._logits(draft_hidden), anchor, sampler
         ).astype(token_dtype)

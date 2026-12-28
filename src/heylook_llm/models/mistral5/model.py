@@ -313,21 +313,57 @@ class Mistral5ModelWrapper(nn.Module):
             or self.vision_language_adapter is None
         ):
             raise RuntimeError("Mistral 5 vision tower is not configured on this model.")
-        if isinstance(pixel_values, list):
-            pixel_values = mx.stack(pixel_values)
-        if pixel_values.ndim == 3:
-            pixel_values = pixel_values[None]
-        if image_sizes is None:
-            image_sizes = [tuple(int(s) for s in pixel_values.shape[-2:])] * int(
-                pixel_values.shape[0]
+        if isinstance(pixel_values, (list, tuple)):
+            raw_items = [
+                pv if isinstance(pv, mx.array) else mx.array(pv)
+                for pv in pixel_values
+            ]
+        else:
+            pv_arr = (
+                pixel_values
+                if isinstance(pixel_values, mx.array)
+                else mx.array(pixel_values)
             )
+            if pv_arr.ndim == 3:
+                pv_arr = pv_arr[None]
+            raw_items = [pv_arr[i : i + 1] for i in range(int(pv_arr.shape[0]))]
+        if not raw_items:
+            raise ValueError("Mistral 5 encode_image requires at least one image.")
+        norm_items = [pv[None] if pv.ndim == 3 else pv for pv in raw_items]
+        if image_sizes is None:
+            sizes_list = [
+                (int(pv.shape[-2]), int(pv.shape[-1])) for pv in norm_items
+            ]
         elif isinstance(image_sizes, mx.array):
-            image_sizes = image_sizes.tolist()
-        features, _ = self.vision_tower(
-            pixel_values.transpose(0, 2, 3, 1), image_sizes=image_sizes
+            sizes_list = [tuple(int(s) for s in row) for row in image_sizes.tolist()]
+        else:
+            sizes_list = [
+                tuple(int(s) for s in (row.tolist() if hasattr(row, "tolist") else row))
+                for row in image_sizes
+            ]
+        if len(sizes_list) != len(norm_items):
+            raise ValueError(
+                f"Mistral 5 image_sizes length ({len(sizes_list)}) "
+                f"must match image count ({len(norm_items)})"
+            )
+        adapted_parts: list[mx.array] = []
+        for pv_i, sz_i in zip(norm_items, sizes_list, strict=True):
+            features, _ = self.vision_tower(
+                pv_i.transpose(0, 2, 3, 1), image_sizes=[sz_i]
+            )
+            merged = self.patch_merger(
+                self.pre_mm_projector_norm(features), [sz_i]
+            )
+            adapted = self.vision_language_adapter(merged)
+            if len(norm_items) > 1:
+                mx.eval(adapted)
+            adapted_parts.append(adapted)
+        joined = (
+            adapted_parts[0]
+            if len(adapted_parts) == 1
+            else mx.concatenate(adapted_parts, axis=0)
         )
-        merged = self.patch_merger(self.pre_mm_projector_norm(features), image_sizes)
-        return self.vision_language_adapter(merged)[None]
+        return joined[None]
 
     def get_input_embeddings(
         self,

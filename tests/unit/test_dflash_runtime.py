@@ -593,3 +593,72 @@ def test_dflash_b1_supported_and_load_drafter_fail_closed(monkeypatch):
     assert p_dflash._load_drafter() is None
     assert p_dflash.drafter_skipped and "not supported by b1_runner" in p_dflash.drafter_skipped
     assert quant_or_bind_called == []
+
+
+def test_dflash_skips_anchor_norm_before_lm_head(monkeypatch):
+    import mlx.core as mx
+    from heylook_llm.models.qwen4 import language as q4
+    from heylook_llm.models._primitives.dflash import DFlash2Config, DFlash2DraftModel
+    from heylook_llm.providers.common import samplers as hl_samplers
+    from heylook_llm.providers.common.dflash_runtime import (
+        DFlashPrefiller,
+        DFlashSession,
+        _dflash_draft_hidden,
+        bind_dflash_target,
+    )
+
+    mx.random.seed(41)
+    tcfg = _tiny_qwen4_text_config()
+    lm = q4.Qwen4LanguageModel(tcfg)
+    wrapper = SimpleNamespace(language_model=lm)
+    dcfg = DFlash2Config.from_dict(
+        _tiny_dflash2_params(target_layer_ids=[0, 2], sliding_window=16, is_causal=True, block_size=4)
+    )
+    drafter = DFlash2DraftModel(dcfg)
+    drafter.bind(wrapper)
+    mx.eval(lm.parameters(), drafter.parameters())
+    bind_dflash_target(wrapper, drafter, "dflash")
+
+    prompt = mx.array([[1, 2, 3]], dtype=mx.int32)
+    cache = lm.make_cache()
+    prefiller = DFlashPrefiller(wrapper, drafter, cached_len=0)
+    p_out = lm(prompt, cache=cache, capture_layer_ids=[0, 2])
+    prefiller.feed_chunk(p_out.hidden_states)
+
+    norm_shapes: list[tuple[int, ...]] = []
+    real_norm = prefiller.draft.norm
+
+    def _spy_norm(h):
+        norm_shapes.append(tuple(int(d) for d in h.shape))
+        return real_norm(h)
+
+    monkeypatch.setattr(prefiller.draft, "norm", _spy_norm)
+
+    # Full block vs skip_anchor_norm=True must match bit-identically on drafted rows 1..3.
+    block_in = mx.array([[4, 63, 63, 63]], dtype=mx.int32)
+    c_full = prefiller.draft.make_cache()
+    c_skip = prefiller.draft.make_cache()
+    for cf, cs, src in zip(c_full, c_skip, prefiller.draft_cache):
+        cf.keys, cf.values, cf.offset = mx.array(src.keys), mx.array(src.values), int(src.offset)
+        if hasattr(src, "_idx"):
+            cf._idx = int(src._idx)
+        cs.keys, cs.values, cs.offset = mx.array(src.keys), mx.array(src.values), int(src.offset)
+        if hasattr(src, "_idx"):
+            cs._idx = int(src._idx)
+
+    full_h = _dflash_draft_hidden(prefiller.draft, block_in, c_full, skip_anchor_norm=False)
+    skip_h = _dflash_draft_hidden(prefiller.draft, block_in, c_skip, skip_anchor_norm=True)
+    mx.eval(full_h, skip_h)
+    assert norm_shapes == [(1, 4, 32), (1, 3, 32)]
+    assert mx.array_equal(full_h[:, 1:], skip_h).item()
+
+    # DFlashSession._draft_block normalizes only the 3 drafted rows, not the anchor row.
+    norm_shapes.clear()
+    greedy_sampler, _ = hl_samplers.build({"temperature": 0.0})
+    session = DFlashSession(
+        wrapper, drafter, cache, 4, 4, greedy_sampler, mx.int32, True, prefiller=prefiller
+    )
+    proposals, _ = session._draft_block(4, 4)
+    mx.eval(proposals)
+    assert proposals.shape == (1, 3)
+    assert norm_shapes == [(1, 3, 32)]

@@ -840,3 +840,88 @@ class TestQwen4ToolCalling:
         out_none = p_none.process_chunk(raw_stream) + p_none.flush()
         assert "".join(t for k, t in out_none if k == "content") == ""
         assert "<function=edit_file>" in "".join(t for k, t in out_none if k == "thinking")
+
+
+@pytest.mark.unit
+def test_atem_normalizes_dotted_bare_tool_names_and_boolean_schemas():
+    from heylook_llm.tool_calling import AtemToolStreamFilter, parse_atem_tool_calls
+    from heylook_llm.tool_parsers.parsers import atem as atem_parser
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string"},
+                        "any_meta": True,
+                        "forbidden": False,
+                    },
+                    "required": ["cmd"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "web.search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                },
+            },
+        },
+    ]
+
+    for emitted, expected_name in (
+        ("functions.bash", "bash"),
+        ("bash.bash", "bash"),
+        ("bash.", "bash"),
+        ("web.search", "web.search"),
+        ("other.unknown", "other.unknown"),
+    ):
+        xml = (
+            "Checking.\n<atem:function_calls>\n"
+            f'<atem:invoke name="{emitted}">\n'
+            '<atem:parameter name="cmd">ls -la</atem:parameter>\n'
+            '<atem:parameter name="any_meta">{"ok": 1}</atem:parameter>\n'
+            '<atem:parameter name="forbidden">123</atem:parameter>\n'
+            "</atem:invoke>\n"
+            "</atem:function_calls>"
+        )
+        calls, rem = parse_atem_tool_calls(xml, tools)
+        assert len(calls) == 1
+        assert calls[0]["name"] == expected_name
+        assert rem == "Checking.\n"
+        if expected_name == "bash":
+            # String param stays str, True schema parses JSON dict, False schema keeps raw string.
+            assert calls[0]["arguments"] == {
+                "cmd": "ls -la",
+                "any_meta": {"ok": 1},
+                "forbidden": "123",
+            }
+        parsed_mod = atem_parser.parse_tool_call(xml, tools=tools)
+        assert parsed_mod["name"] == expected_name
+
+    # Streaming AtemToolStreamFilter normalizes dotted bare names across chunk splits.
+    filt = AtemToolStreamFilter(tools)
+    sample = (
+        'Done.<atem:function_calls><atem:invoke name="functions.bash">'
+        '<atem:parameter name="cmd">pwd</atem:parameter>'
+        "</atem:invoke></atem:function_calls>"
+    )
+    prose_parts = []
+    out_calls = []
+    for ch in sample:
+        p_txt, c_list = filt.feed(ch)
+        prose_parts.append(p_txt)
+        out_calls.extend(c_list)
+    p_tail, c_tail = filt.flush()
+    prose_parts.append(p_tail)
+    out_calls.extend(c_tail)
+    assert "".join(prose_parts) == "Done."
+    assert len(out_calls) == 1
+    assert out_calls[0]["function"]["name"] == "bash"
+    assert json.loads(out_calls[0]["function"]["arguments"]) == {"cmd": "pwd"}
