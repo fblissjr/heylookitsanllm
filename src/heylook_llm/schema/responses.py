@@ -108,7 +108,6 @@ DraftBlockedReason = Literal[
     "layer_contrast",
     "logits_processor",
     "max_context",
-    "pipeline_parallel",
 ]
 
 

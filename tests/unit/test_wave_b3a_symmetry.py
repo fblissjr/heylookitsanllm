@@ -258,7 +258,6 @@ def test_mlx_observed_key_parity_diffusion_cache_and_dropped_drafter(tmp_path: P
         config=dict(cfg),
         is_vlm=False,
         model=SimpleNamespace(
-            _pipeline_assignment=None,
             language_model=SimpleNamespace(),
         ),
         _apc=None,

@@ -140,12 +140,11 @@ slot, was removed with LLM activation steering in v2.0.403.)
   (the drafter's config.json `model_type`), `drafter_backend` (`native`), `block_size` (derived or observed effective block total), `in_force` (`unknown` until load; then `observed`:
   true, or false with why -- the drafter would not load or did not fit, or none is set). On
   `kind == "mtp"` (since v2.0.250) and `kind == "dflash"` (`DFlash`/`DFlash2`, since v2.0.421), `presence_penalty` and `repetition_penalty` draft and a
-  thinking budget drafts (since v2.0.223); `layer_contrast`, `pipeline_parallel`, and prompts exceeding `draft_max_context` run undrafted and carry no
+  thinking budget drafts (since v2.0.223); `layer_contrast` and prompts exceeding `draft_max_context` run undrafted and carry no
   `performance.speculative`. Unsupported drafters fail closed at model load (`drafter_skipped`).
 - `decoding` (v2.0.147), Facts: `mode` (`autoregressive`), `request_fields` (the request fields that engine path
   reads; null = every sampler field), and on MLX models
-  `runner` (`b1_runner` for heylook's single-row runner), `model_backend` (`native`), observed `kernels` (active fused Metal kernel flags after load), plus optional observed `pipeline` (asymmetric distributed
-  pipeline rank summary) and
+  `runner` (`b1_runner` for heylook's single-row runner), `model_backend` (`native`), observed `kernels` (active fused Metal kernel flags after load), plus optional observed
   `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: autoregressive, null, `derived` / `observed`.
 - `health_warnings` (v2.0.510): optional list of lightweight checkpoint warnings (`[{code, severity, message}]`, e.g. unquantized >35 GiB checkpoint, `<= 4-bit` tied embeddings or vision tower, or high default `reasoning_effort`). They come from metadata, plus a few rows of embedding scales on a 4-bit Gemma 4 build: an embedding packed from a QAT checkpoint's Q4_0 grid (v2.0.574) raises no tied-embeddings warning. Null when none apply.
 - `thinking.budget` (v2.0.147): `{enforced, reason}` for a model with a thinking switch,

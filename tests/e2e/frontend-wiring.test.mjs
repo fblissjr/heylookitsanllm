@@ -319,7 +319,7 @@ test('chat formatStats & buildTelemetryDetailsEl surface prefill, vision split, 
       hit_cap_rate: 0.5,
     },
     decoding: {
-      draft_blocked: 'pipeline_parallel',
+      draft_blocked: 'max_context',
     },
   };
 
@@ -330,7 +330,7 @@ test('chat formatStats & buildTelemetryDetailsEl surface prefill, vision split, 
   assert.match(summary, /cache 2k\/3k \(67%\)/);
   assert.match(summary, /v-hit 2\/2 \(feat 1, prefix 1\)/);
   assert.match(summary, /draft 72% \(72\/100, 3\.40 t\/r\)/);
-  assert.match(summary, /draft off \(pipeline\)/);
+  assert.match(summary, /draft off \(context cap\)/);
   assert.match(summary, /24\.3 GB peak/);
 
   const details = buildTelemetryDetailsEl(stats);

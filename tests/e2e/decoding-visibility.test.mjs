@@ -62,11 +62,6 @@ test('formatDecodingStats renders DoLa and draft-blocked stamps', () => {
   );
 
   assert.deepEqual(
-    formatDecodingStats({ draft_blocked: 'pipeline_parallel' }),
-    ['draft off (pipeline)'],
-  );
-
-  assert.deepEqual(
     formatDecodingStats({
       thinking_loop_guard: 'strict',
       thinking_loop_broken_at: 412,

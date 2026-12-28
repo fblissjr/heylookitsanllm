@@ -3,9 +3,8 @@
 Covers:
 - Core parser/template/discovery plumbing (CPU-only): ``[THINK]``/``[/THINK]``
   streaming parser, ``MISTRAL5_CHAT_TEMPLATE`` + ``thinking_controls``,
-  ``[TOOL_CALLS]``/``[ARGS]`` preservation, ``params.json`` + ``tekken.json``
-  modality/importer/context-length discovery, and multi-Mac ``mlx_pipeline``
-  sublayer-slot filtering.
+  ``[TOOL_CALLS]``/``[ARGS]`` preservation, and ``params.json`` + ``tekken.json``
+  modality/importer/context-length discovery.
 - Reusable ``_primitives/`` numerical & kernel parity (Metal): ``gdp.py``
   (inverse kernel + prefill/decode equivalence + ``omlx#6605`` conv buffer
   contiguity), ``sparse_attention.py`` (dense->sparse cutoff, verify parity,

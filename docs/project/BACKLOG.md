@@ -22,7 +22,7 @@ Parked designs, upstream watches, and lower-priority follow-ups (not read at ses
 - [ ] **GGUF `Continue` on Gemma 4:** Compare `llama-server`'s `/apply-template` for history + generation prompt vs continuation render (MLX fixed Gemma 4's empty thought channel in `v2.0.85`).
 - [ ] **Gemma 4 E2B/E4B mixed image+audio `_make_masks` guard:** Suppress the bidirectional vision overlay in `Gemma4TextModel._make_masks` when audio tokens (`mm_token_type_ids == 3`) are present in the same prompt (matching `chunked_prefill_policy`; not triggered on 26B-A4B or 31B where `audio_config` is null).
 - [ ] **`Qwen3.8-Flash-Next` split `MTP/` drafter:** Lacks `token_embd.weight` so `llama-server` cannot load it; drop `unset = ["draft_model_path"]` from its `model.heylook.toml` once upstream supports split heads.
-- [ ] **`mlx_vlm_supports` import-failure distinction:** Distinguish an import/environment error from an unregistered `model_type` so an install issue does not silently drop `vision` capability on `loader=auto` models.
+- [ ] **`native_vlm_supports` import-failure distinction:** Distinguish an import/environment error from an unregistered `model_type` so an install issue does not silently drop `vision` capability on `loader=auto` models.
 - [ ] **Intermittent Metal fault cascade under heavy load-unload churn:** Investigate `kIOGPUCommandBufferCallbackErrorSubmissionsIgnored` cascade observed under repeated load/unload churn; candidate mitigation is detecting the fault signature and surfacing a restart hint.
 - [ ] **List-form `chat_template` handling:** Decide whether `_read_embedded_template` picks the `"default"` entry from HF's `[{"name", "template"}]` list format or logs the list case explicitly.
 

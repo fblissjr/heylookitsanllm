@@ -245,9 +245,6 @@ def generate_b1(
             draft_max_context=draft_max_context,
             layer_contrast=layer_contrast,
             b1_dflash_penalties=True,
-            pipeline_parallel=bool(
-                getattr(getattr(model, "_pipeline_assignment", None), "world_size", 1) > 1
-            ),
         )
         if blocker_info is None:
             drafting = True

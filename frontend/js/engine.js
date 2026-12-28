@@ -386,8 +386,6 @@ export function formatDecodingStats(decoding) {
       parts.push('draft off (context cap)');
     } else if (decoding.draft_blocked === 'logits_processor') {
       parts.push('draft off (processor)');
-    } else if (decoding.draft_blocked === 'pipeline_parallel') {
-      parts.push('draft off (pipeline)');
     } else if (decoding.draft_blocked === 'layer_contrast' && !lcActive) {
       parts.push('draft off (DoLa)');
     }

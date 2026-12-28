@@ -1225,7 +1225,6 @@ def drafting_blocker_info(
     draft_max_context: Optional[int] = None,
     layer_contrast: Optional[float] = None,
     b1_dflash_penalties: bool = True,
-    pipeline_parallel: bool = False,
 ) -> Optional[tuple[str, str]]:
     """Return ``(code, reason)`` for why this request cannot draft, or ``None`` when it can.
 
@@ -1236,11 +1235,6 @@ def drafting_blocker_info(
     processors (structured output, custom logit bias), ``draft_max_context``
     overruns, and ``layer_contrast > 0`` disable drafting for the request.
     """
-    if pipeline_parallel:
-        return (
-            "pipeline_parallel",
-            "distributed pipeline mode runs undrafted (B=1)",
-        )
     if layer_contrast is not None and float(layer_contrast) > 0.0:
         return (
             "layer_contrast",
