@@ -414,6 +414,17 @@ class ModelImporter:
                     models.append(model)
                     logging.info(f"Added GGUF model: {model['id']}")
             elif self._is_mlx_model(root_path):
+                from heylook_llm.models.registry import resolve_loader_backend
+
+                backend, resolved_mt = resolve_loader_backend(
+                    root_path, model_type=(config_data or {}).get("model_type")
+                )
+                if backend == "unsupported":
+                    logging.info(
+                        f"Skipping unsupported MLX checkpoint (model_type={resolved_mt!r}): {rel_path}"
+                    )
+                    dirs.clear()
+                    continue
                 logging.info(f"Found MLX model in: {rel_path}")
                 is_embedding = (
                     (config_data or {}).get("model_type") == EMBEDDING_GEMMA2["mlx"]

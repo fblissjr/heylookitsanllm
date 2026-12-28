@@ -345,3 +345,26 @@ def test_gemma4_embedding_warning_skips_embeddings_packed_from_the_qat_grid(tmp_
                 )
             codes_out = {w["code"] for w in checkpoint_health_warnings(d)}
             assert ("quantized_4bit_tied_embeddings" in codes_out) == (kind == "rtn"), (kind, layout)
+
+
+def test_importer_skips_unsupported_mlx_model_types(tmp_path, monkeypatch):
+    """Unsupported MLX checkpoints (e.g. inkling2_loop without mlx-lm) are skipped at scan time."""
+    from heylook_llm.models import registry as reg
+
+    monkeypatch.setattr(reg, "_mlx_lm_available", lambda: False)
+    importer = ModelImporter()
+
+    def _mk(name: str, cfg: dict):
+        d = tmp_path / name
+        d.mkdir(parents=True)
+        (d / "config.json").write_text(json.dumps(cfg))
+        (d / "model.safetensors").write_bytes(b"\x00" * 1024)
+        return d
+
+    _mk("Inkling-2-Mini", {"model_type": "inkling2_loop"})
+    _mk("gemma-4-ok", {"model_type": "gemma4"})
+    _mk("qwen3_5-ok", {"model_type": "qwen3_5"})
+    _mk("emb-gemma2-ok", {"model_type": "embedding_gemma2"})
+
+    found = sorted(e["id"] for e in importer.scan_directory(str(tmp_path)))
+    assert found == ["emb-gemma2-ok", "gemma-4-ok", "qwen3_5-ok"]

@@ -807,7 +807,7 @@ class TestWave1AudioAdditions:
     def test_model_importer_does_not_descend_into_mlx_audio_tokenizer(self, tmp_path):
         omni = tmp_path / "LiquidAI" / "LFM3-Omni-2B-MLX-8bit"
         omni.mkdir(parents=True)
-        (omni / "config.json").write_text(json.dumps({"model_type": "lfm3_omni"}), encoding="utf-8")
+        (omni / "config.json").write_text(json.dumps({"model_type": "gemma4"}), encoding="utf-8")
         (omni / "model.safetensors").write_bytes(b"stub")
         tok = omni / "audio_tokenizer"
         tok.mkdir()

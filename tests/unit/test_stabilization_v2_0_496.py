@@ -54,7 +54,7 @@ def test_discovered_model_prefix_snapshot_path_stays_relative_and_classifies(
     model_dir = scan_dir / "org" / "my-model"
     model_dir.mkdir(parents=True)
     (model_dir / "config.json").write_text(
-        json.dumps({"model_type": "qwen3", "num_hidden_layers": 2}), encoding="utf-8"
+        json.dumps({"model_type": "qwen3_5", "num_hidden_layers": 2}), encoding="utf-8"
     )
     (model_dir / "model.safetensors").write_bytes(b"weights")
     (model_dir / "model.heylook.toml").write_text(

@@ -108,8 +108,8 @@ class TestAssistantCheckpointSkipped:
     # collaterally swallow legitimate MLX checkpoints, with or without an
     # `architectures` list.
     @pytest.mark.parametrize("config", [
-        {"architectures": ["LlamaForCausalLM"], "model_type": "llama"},
-        {"model_type": "llama"},
+        {"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4"},
+        {"model_type": "gemma4"},
     ], ids=["with_architectures", "model_type_only"])
     def test_regular_mlx_dir_with_safetensors_still_detected(self, importer, tmp_path, config):
         d = tmp_path / "real-mlx-model"
@@ -137,7 +137,7 @@ def test_an_mlx_drafter_folder_pairs_onto_its_models_and_is_not_one(importer, tm
     mlx_dir("m", "qwen3_5", 64)
     mlx_dir("m-8bit", "qwen3_5", 64)
     mlx_dir("m-big", "qwen3_5", 128)
-    mlx_dir("lag", "laguna", 64)
+    mlx_dir("lag", "gemma4", 64)
     drafter = mlx_dir("m-mtp", "qwen3_5_mtp", 64)
     found = {e["id"]: e["config"].get("draft_model_path")
              for e in importer.scan_directory(str(tmp_path))}

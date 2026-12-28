@@ -19,7 +19,7 @@ class TestImportWizardChatTemplateDetection:
     written (operator intent)."""
 
     def _make_mlx_dir(self, tmp_path, *, with_jinja=False):
-        (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4_text"}))
         (tmp_path / "model.safetensors").write_bytes(b"\x00" * 64)
         if with_jinja:
             (tmp_path / "chat_template.jinja").write_text("{{ messages }}")
@@ -30,11 +30,11 @@ class TestImportWizardChatTemplateDetection:
     # modalities/vision (the config validator detects at load), no auto
     # description/tags.
     @pytest.mark.parametrize("dirname, config, with_jinja", [
-        pytest.param("some-model", {"model_type": "llama"}, True,
+        pytest.param("some-model", {"model_type": "gemma4_text"}, True,
                      id="jinja_in_folder_is_not_materialized"),
         pytest.param("some-vision-model", {"model_type": "gemma4", "vision_config": {}}, False,
                      id="mlx_entry_is_thin"),
-        pytest.param("some-model", {"model_type": "llama"}, False,
+        pytest.param("some-model", {"model_type": "gemma4_text"}, False,
                      id="no_jinja_in_folder_leaves_source_unset"),
     ])
     def test_imported_mlx_entry_is_thin(self, tmp_path, dirname, config, with_jinja):
