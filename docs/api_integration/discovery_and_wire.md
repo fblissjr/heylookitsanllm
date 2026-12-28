@@ -59,8 +59,7 @@ Four slots a client reads directly:
   engine path reads; null = all of them — hide a control whose field is not
   listed), and on loaded autoregressive MLX models observed `runner` (always
   `"b1_runner"` since v2.0.477; `engine.cache.reuse_mode` reports `"cow_prefix"`,
-  `"cow_prefix_recurrent"`, or `"uncached"`), plus optional `pipeline`
-  and `prefix_snapshot`.
+  `"cow_prefix_recurrent"`, or `"uncached"`), plus optional `prefix_snapshot`.
 - `engine.embedding`: null on a chat or audio model; on an embedding model, its
   dimensions, prompt names and input modalities (see [§10](./audio_and_embeddings.md#10-embeddings)).
   An embedding model's `capabilities` lists `embedding` and its input

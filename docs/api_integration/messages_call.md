@@ -447,7 +447,10 @@ capability in `/v1/models`; sending `tools` to a model without it answers 400.
 
 Combining `thinking: false` (or `{"type": "disabled"}`) with a non-off
 `reasoning_effort` on a template that rejects that combination answers **400**
-before the stream opens (v2.0.316).
+before the stream opens (v2.0.316). From v2.0.590+, omitting `thinking` while
+sending an off-value `reasoning_effort` (a word in `engine.thinking.depth.off`)
+resolves `enable_thinking: false` (`performance.sampling.sources.enable_thinking = "request"`)
+and drops thinking-only model defaults (`thinking_budget_tokens`, etc.).
 
 `stop_sequences` (v2.0.151): up to 16 strings of 1-256 characters. The
 reply is cut before the first match (the thinking channel is never matched),

@@ -66,6 +66,7 @@ and null as one condition.
 | Model load failed (corrupt weights, unsupported architecture) | **500** (also on `/load` since v2.0.178, which answered some of these 400) |
 | Cannot make room — another model is resident and generating | **503**, same envelope as a full queue (v1.79.53+; a **500** carrying `MODEL_BUSY` before that) |
 | Generation queue full | **503**, body `{error:{code:"model_overloaded"}}`, plus `Retry-After` and `X-RateLimit-*` headers |
+| Transient Metal OOM on non-streaming `/v1/messages` (v2.0.590+) | **503**, body `{"detail": "..."}` (no `Retry-After` or `model_overloaded` wrapper) |
 | Misconfigured API key file (group/other permission bits or empty) | **503**, body `{error:{code:"auth_misconfigured"}}` (no `Retry-After` — fail fast, do not retry) |
 | Active generation worker stalled past `HEYLOOK_WORKER_STALL_SECONDS` (`GET`/`HEAD /health`, v2.0.422) | **503**, body `{"status": "stalled"}` (unauthenticated, zero extra fields; idle never stalls) |
 | Bad request body, or a removed/misspelt/unbuilt field (see [Knobs](./messages_call.md#knobs)) | **422** naming the field |
@@ -79,7 +80,8 @@ and null as one condition.
 
 The in-band error event is the one to get right. Once a streaming response
 has flushed its headers the status code is already 200, so late refusals
-arrive as an SSE `error` event typed `invalid_request_error` (treat as a 400)
+arrive as an SSE `error` event typed `invalid_request_error` (treat as a 400),
+`overloaded_error` (transient Metal OOM mid-stream, v2.0.590+; treat as a 503),
 or `api_error` (treat as a 500). On `/v1/messages` an `error` event **ends
 the generation**. Never render `error.message` as assistant content.
 
