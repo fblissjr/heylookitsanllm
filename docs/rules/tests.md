@@ -13,6 +13,7 @@
 
 ## Backend suite
 
+- `tests/conftest.py` auto-activates the `~/.heylook/mlx/overlay` built by `scripts/build_mlx.py` before any test imports `mlx` (no-op when absent; pass `HEYLOOK_OVERLAYS=0` to test against `.venv` PyPI `mlx`).
 - `--timeout` is not installed. Invocation order is not load-bearing on Apple hardware.
 - Never apply an MLX `sys.modules` mock at module level with `.start()`; use `patch.dict` or `mock_mlx`. `helpers.mlx_mock` mocks only dotted paths imported at module level.
 - `test_mlx_provider.py` segfaults at GC teardown in near-isolation; run batched. `Fatal Python error: gilstate_tss_set` (exit 134 after pass count) is a mocked-MLX teardown artifact. Real-MLX failures poison later tests in the same process — chase the first failure.
